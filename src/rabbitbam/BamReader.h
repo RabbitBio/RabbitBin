@@ -6,6 +6,7 @@
 #include "BamCompleteBlock.h"
 #include "BamCompress.h"
 #include <thread>
+#include <string>
 
 
 class BamReader {

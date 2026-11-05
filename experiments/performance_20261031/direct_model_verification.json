@@ -1,0 +1,167 @@
+[
+  {
+    "dataset": "marine",
+    "differences": 0,
+    "history": [
+      {
+        "iteration": 1,
+        "changed": 130639,
+        "assigned": 222221,
+        "components": 535,
+        "calibration_parents": 20000,
+        "fragment_own_score_p01": 62.94045533271654
+      },
+      {
+        "iteration": 2,
+        "changed": 19991,
+        "assigned": 241593,
+        "components": 535,
+        "calibration_parents": 20000,
+        "fragment_own_score_p01": 62.483392621797556
+      },
+      {
+        "iteration": 3,
+        "changed": 14520,
+        "assigned": 255212,
+        "components": 535,
+        "calibration_parents": 20000,
+        "fragment_own_score_p01": 61.98686235946092
+      },
+      {
+        "iteration": 4,
+        "changed": 10946,
+        "assigned": 264614,
+        "components": 535,
+        "calibration_parents": 20000,
+        "fragment_own_score_p01": 61.620501213986124
+      },
+      {
+        "iteration": 5,
+        "changed": 6244,
+        "assigned": 269692,
+        "components": 535,
+        "calibration_parents": 20000,
+        "fragment_own_score_p01": 61.61855900307256
+      },
+      {
+        "iteration": 6,
+        "changed": 4068,
+        "assigned": 272636,
+        "components": 535,
+        "calibration_parents": 20000,
+        "fragment_own_score_p01": 62.26822977421306
+      }
+    ],
+    "wall_s": 6.780243495479226
+  },
+  {
+    "dataset": "plant_associated",
+    "differences": 0,
+    "history": [
+      {
+        "iteration": 1,
+        "changed": 33076,
+        "assigned": 48708,
+        "components": 152,
+        "calibration_parents": 11686,
+        "fragment_own_score_p01": 65.49595893015898
+      },
+      {
+        "iteration": 2,
+        "changed": 9077,
+        "assigned": 57610,
+        "components": 152,
+        "calibration_parents": 16846,
+        "fragment_own_score_p01": 64.76199850908223
+      },
+      {
+        "iteration": 3,
+        "changed": 6095,
+        "assigned": 62931,
+        "components": 152,
+        "calibration_parents": 19403,
+        "fragment_own_score_p01": 65.06591670360129
+      },
+      {
+        "iteration": 4,
+        "changed": 6377,
+        "assigned": 68706,
+        "components": 152,
+        "calibration_parents": 20000,
+        "fragment_own_score_p01": 65.45407523578085
+      },
+      {
+        "iteration": 5,
+        "changed": 6558,
+        "assigned": 74310,
+        "components": 152,
+        "calibration_parents": 20000,
+        "fragment_own_score_p01": 65.76655144113087
+      },
+      {
+        "iteration": 6,
+        "changed": 6166,
+        "assigned": 79497,
+        "components": 152,
+        "calibration_parents": 20000,
+        "fragment_own_score_p01": 65.8407442319497
+      }
+    ],
+    "wall_s": 4.8696130234748125
+  },
+  {
+    "dataset": "strain_madness",
+    "differences": 1,
+    "history": [
+      {
+        "iteration": 1,
+        "changed": 4756,
+        "assigned": 15060,
+        "components": 1019,
+        "calibration_parents": 9993,
+        "fragment_own_score_p01": 67.5879148790461
+      },
+      {
+        "iteration": 2,
+        "changed": 3178,
+        "assigned": 17837,
+        "components": 1019,
+        "calibration_parents": 13765,
+        "fragment_own_score_p01": 64.32452023939982
+      },
+      {
+        "iteration": 3,
+        "changed": 1908,
+        "assigned": 19299,
+        "components": 1015,
+        "calibration_parents": 15701,
+        "fragment_own_score_p01": 63.8073893358684
+      },
+      {
+        "iteration": 4,
+        "changed": 1268,
+        "assigned": 20124,
+        "components": 995,
+        "calibration_parents": 16663,
+        "fragment_own_score_p01": 63.368974956987074
+      },
+      {
+        "iteration": 5,
+        "changed": 831,
+        "assigned": 20625,
+        "components": 977,
+        "calibration_parents": 17162,
+        "fragment_own_score_p01": 63.57608807133764
+      },
+      {
+        "iteration": 6,
+        "changed": 551,
+        "assigned": 20915,
+        "components": 964,
+        "calibration_parents": 17463,
+        "fragment_own_score_p01": 63.93879053329652
+      }
+    ],
+    "wall_s": 1.9534228164702654
+  }
+]

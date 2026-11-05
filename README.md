@@ -1,5 +1,10 @@
 # RabbitBin
 
+The `marker` branch includes the marker-guided ensemble entry point at
+[`experiments/performance_20261031/run_pipeline.py`](experiments/performance_20261031/run_pipeline.py).
+See its [build instructions and performance report](experiments/performance_20261031/README.md)
+for dependencies, complete assembly + BAM runs, and marker equivalence checks.
+
 Fast, sketch-based metagenome binning. The default RabbitBin pipeline uses
 canonical 4-mer ProbMinHash (PMH) sketches weighted by enrichment relative to
 each contig's own base composition to construct a

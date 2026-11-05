@@ -1,0 +1,19 @@
+{
+  "source_commit": "7d67e05dc3f8a75b31b51d8204f2ea1be15651ea",
+  "binary_sha256": "858a65c94af65095c7c93c205b8b73a5a310cfc717dfab53b61b325371019183",
+  "binary": "/home/user_home/zt/Binning/RabbitBin/experiments/architecture_search_20261030/bin/rabbitbin-baseline",
+  "threads": 64,
+  "seed": 42,
+  "results": "/home/bigssd/zt/runs/rabbitbin_architecture_20261030",
+  "goal": {
+    "metric": "HQ: completeness >0.90, purity >0.95, predicted bin >=200000 bp",
+    "runtime_limit_ratio": 2.0,
+    "runtime_target_ratio": 1.5,
+    "datasets": [
+      "marine",
+      "plant_associated",
+      "strain_madness"
+    ]
+  },
+  "protocol": "Same configuration across all three datasets; gold only in evaluation, never fitting, initialization, thresholds or triggers. Cached mechanism timing is not end-to-end timing."
+}

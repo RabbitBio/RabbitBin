@@ -1,0 +1,26 @@
+[
+  {
+    "wall_s": 0.24326391983777285,
+    "candidate_bins": 5173,
+    "accepted_bins": 553,
+    "dataset": "marine",
+    "identical_members": true,
+    "cached_diagnostic_only": true
+  },
+  {
+    "wall_s": 0.09409660380333662,
+    "candidate_bins": 1738,
+    "accepted_bins": 127,
+    "dataset": "plant_associated",
+    "identical_members": true,
+    "cached_diagnostic_only": true
+  },
+  {
+    "wall_s": 0.02184111624956131,
+    "candidate_bins": 9290,
+    "accepted_bins": 209,
+    "dataset": "strain_madness",
+    "identical_members": true,
+    "cached_diagnostic_only": true
+  }
+]

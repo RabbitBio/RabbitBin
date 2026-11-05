@@ -1,0 +1,13 @@
+PASS: existing output directory rejected at mkdir before child startup; membership hash and mtime unchanged.
+Traceback (most recent call last):
+  File "/home/user_home/zt/Binning/RabbitBin/experiments/performance_20261031/run_pipeline.py", line 267, in <module>
+    run(args)
+    ~~~^^^^^^
+  File "/home/user_home/zt/Binning/RabbitBin/experiments/performance_20261031/run_pipeline.py", line 30, in run
+    directory.mkdir(parents=True,exist_ok=False)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/user_home/zt/miniconda3/lib/python3.13/pathlib/_local.py", line 722, in mkdir
+    os.mkdir(self, mode)
+    ~~~~~~~~^^^^^^^^^^^^
+FileExistsError: [Errno 17] File exists: '/home/bigssd/zt/runs/rabbitbin_performance_20261031/cold_optimization/final_owned_composition/marine_cold_1'
+

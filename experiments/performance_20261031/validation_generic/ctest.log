@@ -1,0 +1,46 @@
+Internal ctest changing into directory: /home/user_home/zt/Binning/RabbitBin/build
+Test project /home/user_home/zt/Binning/RabbitBin/build
+      Start  1: test_silhouette
+ 1/20 Test  #1: test_silhouette ............................   Passed    0.00 sec
+      Start  2: test_recruitment
+ 2/20 Test  #2: test_recruitment ...........................   Passed    0.00 sec
+      Start  3: test_fisher_cdf
+ 3/20 Test  #3: test_fisher_cdf ............................   Passed    0.32 sec
+      Start  4: test_core_dots
+ 4/20 Test  #4: test_core_dots .............................   Passed    0.03 sec
+      Start  5: test_label_history
+ 5/20 Test  #5: test_label_history .........................   Passed    0.02 sec
+      Start  6: test_bgzf_cursor
+ 6/20 Test  #6: test_bgzf_cursor ...........................   Passed    0.12 sec
+      Start  7: test_abundance_filter
+ 7/20 Test  #7: test_abundance_filter ......................   Passed    0.03 sec
+      Start  8: test_bam_aux
+ 8/20 Test  #8: test_bam_aux ...............................   Passed    0.04 sec
+      Start  9: test_candidates
+ 9/20 Test  #9: test_candidates ............................   Passed    0.40 sec
+      Start 10: test_research_io
+10/20 Test #10: test_research_io ...........................   Passed    1.00 sec
+      Start 11: test_coverage_edges
+11/20 Test #11: test_coverage_edges ........................   Passed    0.43 sec
+      Start 12: test_abundance_filter_graph
+12/20 Test #12: test_abundance_filter_graph ................   Passed   25.33 sec
+      Start 13: test_fragment_depth
+13/20 Test #13: test_fragment_depth ........................   Passed    0.73 sec
+      Start 14: test_bam_depth_equivalence
+14/20 Test #14: test_bam_depth_equivalence .................   Passed    3.63 sec
+      Start 15: test_depths
+15/20 Test #15: test_depths ................................   Passed    0.15 sec
+      Start 16: test_depths_gc_window_longer_than_contig
+16/20 Test #16: test_depths_gc_window_longer_than_contig ...   Passed    0.07 sec
+      Start 17: test_depths_malformed_softclip_only
+17/20 Test #17: test_depths_malformed_softclip_only ........   Passed    0.04 sec
+      Start 18: test_rabbitbin
+18/20 Test #18: test_rabbitbin .............................   Passed    0.17 sec
+      Start 19: test_min_bin_size_strict
+19/20 Test #19: test_min_bin_size_strict ...................   Passed    0.04 sec
+      Start 20: run_rabbitbin.sh
+20/20 Test #20: run_rabbitbin.sh ...........................   Passed    0.21 sec
+
+100% tests passed, 0 tests failed out of 20
+
+Total Test time (real) =  32.78 sec

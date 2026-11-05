@@ -1,0 +1,74 @@
+[
+  {
+    "dataset": "marine",
+    "wall_s": 8.045454095117748,
+    "raw_label_id_differences": {
+      "baseline": 0,
+      "initial": 0,
+      "split": 0,
+      "native_edge80": 86449,
+      "native_edge90": 36990,
+      "native_split50": 111127,
+      "native_power2": 40379
+    },
+    "normalized_partition_differences": {
+      "baseline": 0,
+      "initial": 0,
+      "split": 0,
+      "native_edge80": 0,
+      "native_edge90": 0,
+      "native_split50": 0,
+      "native_power2": 0
+    },
+    "cached_diagnostic_only": true,
+    "note": "Native model archives use first-appearance label IDs. Comparison after this same normalization was exact for every candidate listed. Wall time includes validation I/O; it is not pipeline runtime."
+  },
+  {
+    "dataset": "plant_associated",
+    "wall_s": 3.6910905791446567,
+    "raw_label_id_differences": {
+      "baseline": 0,
+      "initial": 0,
+      "split": 0,
+      "native_edge80": 18009,
+      "native_edge90": 9359,
+      "native_split50": 20836,
+      "native_power2": 19258
+    },
+    "normalized_partition_differences": {
+      "baseline": 0,
+      "initial": 0,
+      "split": 0,
+      "native_edge80": 0,
+      "native_edge90": 0,
+      "native_split50": 0,
+      "native_power2": 0
+    },
+    "cached_diagnostic_only": true,
+    "note": "Native model archives use first-appearance label IDs. Comparison after this same normalization was exact for every candidate listed. Wall time includes validation I/O; it is not pipeline runtime."
+  },
+  {
+    "dataset": "strain_madness",
+    "wall_s": 4.578268811106682,
+    "raw_label_id_differences": {
+      "baseline": 0,
+      "initial": 0,
+      "split": 0,
+      "native_edge80": 10931,
+      "native_edge90": 7208,
+      "native_split50": 12452,
+      "native_power2": 11081
+    },
+    "normalized_partition_differences": {
+      "baseline": 0,
+      "initial": 0,
+      "split": 0,
+      "native_edge80": 0,
+      "native_edge90": 0,
+      "native_split50": 0,
+      "native_power2": 0
+    },
+    "cached_diagnostic_only": true,
+    "note": "Native model archives use first-appearance label IDs. Comparison after this same normalization was exact for every candidate listed. Wall time includes validation I/O; it is not pipeline runtime."
+  }
+]

@@ -1,0 +1,6 @@
+Six cold runs: same source/binary hashes; same per-dataset output hashes.
+Current build and fresh input audit match those source hashes.
+Derived inputs and markers exactly match prior version for all three datasets.
+Marine/Strain native and final labels match prior version. Plant native_power2 and two final contigs differ; quality deltas are recorded.
+All statistical model iteration histories match the previous version.
+20 CTest + 10 Python tests passed. Existing-output guard passed.

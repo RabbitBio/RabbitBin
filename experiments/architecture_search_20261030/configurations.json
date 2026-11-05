@@ -1,0 +1,656 @@
+{
+  "recruit_gaussian": {
+    "recruit_only": true,
+    "iterations": 1
+  },
+  "recruit_balanced": {
+    "recruit_only": true,
+    "iterations": 1,
+    "balanced": true
+  },
+  "recruit_calibrated": {
+    "recruit_only": true,
+    "iterations": 1,
+    "balanced": true,
+    "reject": true
+  },
+  "recruit_constant_noise": {
+    "recruit_only": true,
+    "iterations": 1,
+    "balanced": true,
+    "length_noise": false
+  },
+  "recruit_global_noise": {
+    "recruit_only": true,
+    "iterations": 1,
+    "balanced": true,
+    "noise": false
+  },
+  "reassign_once": {
+    "iterations": 1,
+    "balanced": true
+  },
+  "mixture_soft": {
+    "iterations": 6,
+    "balanced": true
+  },
+  "mixture_hard": {
+    "iterations": 6,
+    "balanced": true,
+    "soft": false
+  },
+  "mixture_anchors": {
+    "iterations": 6,
+    "balanced": true,
+    "anchors": true
+  },
+  "mixture_marker": {
+    "iterations": 6,
+    "balanced": true,
+    "markers": true
+  },
+  "mixture_proto": {
+    "iterations": 6,
+    "balanced": true,
+    "floor": 20000
+  },
+  "mixture_preserve": {
+    "iterations": 6,
+    "balanced": true,
+    "preserve": true,
+    "reject": true
+  },
+  "mixture_unbalanced": {
+    "iterations": 6
+  },
+  "mixture_warm": {
+    "iterations": 6,
+    "balanced": true,
+    "temperature": 3.0,
+    "min_p": 0.7
+  },
+  "merge_strict": {
+    "algorithm": "merge",
+    "merge_distance": 0.5,
+    "floor": 20000
+  },
+  "merge_relaxed": {
+    "algorithm": "merge",
+    "merge_distance": 1.0,
+    "floor": 20000
+  },
+  "merge_marker": {
+    "algorithm": "merge",
+    "merge_distance": 1.0,
+    "floor": 20000,
+    "markers": true
+  },
+  "merge_mixture": {
+    "algorithm": "merge_mixture",
+    "merge_distance": 0.5,
+    "floor": 20000,
+    "iterations": 6,
+    "balanced": true,
+    "preserve": true
+  },
+  "propagate_hard": {
+    "algorithm": "propagation",
+    "width": 1,
+    "min_p": 0.0
+  },
+  "propagate_soft": {
+    "algorithm": "propagation",
+    "width": 4,
+    "min_p": 0.8
+  },
+  "propagate_hard_anchors": {
+    "algorithm": "propagation",
+    "width": 1,
+    "min_p": 0.0,
+    "anchor": "long"
+  },
+  "propagate_soft_anchors": {
+    "algorithm": "propagation",
+    "width": 4,
+    "min_p": 0.8,
+    "anchor": "long"
+  },
+  "propagate_soft_restart": {
+    "algorithm": "propagation",
+    "width": 4,
+    "min_p": 0.8,
+    "restart": 0.1
+  },
+  "propagate_soft_marker": {
+    "algorithm": "propagation",
+    "width": 4,
+    "min_p": 0.8,
+    "anchor": "marker"
+  },
+  "swdpgmm_full": {
+    "algorithm": "upstream",
+    "iterations": 6
+  },
+  "swdpgmm_compact": {
+    "algorithm": "upstream",
+    "iterations": 6,
+    "compact": true
+  },
+  "swdpgmm_independent": {
+    "algorithm": "upstream",
+    "iterations": 6,
+    "compact": true,
+    "independent": true
+  },
+  "encoder_fixed": {
+    "algorithm": "neural"
+  },
+  "encoder_dec_frozen": {
+    "algorithm": "neural",
+    "feedback": true
+  },
+  "encoder_dec_centers": {
+    "algorithm": "neural",
+    "feedback": true,
+    "move_centers": true
+  },
+  "merge_marker_recruit": {
+    "algorithm": "merge_mixture",
+    "merge_distance": 1.0,
+    "floor": 20000,
+    "markers": true,
+    "recruit_only": true,
+    "iterations": 1,
+    "balanced": true,
+    "reject": true
+  },
+  "merge_marker_refine": {
+    "algorithm": "merge_mixture",
+    "merge_distance": 1.0,
+    "floor": 20000,
+    "markers": true,
+    "iterations": 6,
+    "balanced": true,
+    "anchors": true,
+    "reject": true
+  },
+  "mixture_joint_candidates": {
+    "iterations": 6,
+    "balanced": true,
+    "anchors": true,
+    "candidates": "joint"
+  },
+  "ensemble_small": {
+    "algorithm": "ensemble",
+    "pool": [
+      "baseline",
+      "recruit_calibrated",
+      "mixture_preserve",
+      "merge_marker"
+    ]
+  },
+  "ensemble_small_whole": {
+    "algorithm": "ensemble",
+    "whole_only": true,
+    "pool": [
+      "baseline",
+      "recruit_calibrated",
+      "mixture_preserve",
+      "merge_marker"
+    ]
+  },
+  "ensemble_broad": {
+    "algorithm": "ensemble",
+    "pool": [
+      "baseline",
+      "recruit_calibrated",
+      "recruit_global_noise",
+      "mixture_preserve",
+      "mixture_anchors",
+      "mixture_proto",
+      "merge_marker",
+      "propagate_soft_marker"
+    ]
+  },
+  "seeded_balanced": {
+    "algorithm": "seeded",
+    "coverage_weight": 0.5
+  },
+  "seeded_coverage": {
+    "algorithm": "seeded",
+    "coverage_weight": 0.75
+  },
+  "seeded_auto": {
+    "algorithm": "seeded",
+    "auto_weight": true
+  },
+  "ensemble_repaired": {
+    "algorithm": "ensemble",
+    "pool": [
+      "baseline",
+      "recruit_calibrated",
+      "mixture_preserve",
+      "merge_marker_recruit",
+      "merge_marker_refine",
+      "mixture_anchors"
+    ]
+  },
+  "discriminative_strict": {
+    "algorithm": "discriminative",
+    "fpr": 0.01
+  },
+  "discriminative_relaxed": {
+    "algorithm": "discriminative",
+    "fpr": 0.05
+  },
+  "discriminative_merged": {
+    "algorithm": "discriminative",
+    "fpr": 0.01,
+    "merge": true
+  },
+  "short_recruit": {
+    "recruit_only": true,
+    "iterations": 1,
+    "balanced": true,
+    "reject": true,
+    "short_fragments": true
+  },
+  "short_conditional": {
+    "recruit_only": true,
+    "iterations": 1,
+    "balanced": true,
+    "reject": true,
+    "conditional_reject": true,
+    "short_fragments": true
+  },
+  "short_merge_marker": {
+    "algorithm": "merge_mixture",
+    "merge_distance": 1.0,
+    "floor": 20000,
+    "markers": true,
+    "recruit_only": true,
+    "iterations": 1,
+    "balanced": true,
+    "reject": true,
+    "conditional_reject": true,
+    "short_fragments": true
+  },
+  "short_discriminative": {
+    "algorithm": "discriminative",
+    "fpr": 0.01,
+    "short_fragments": true
+  },
+  "recursive_baseline": {
+    "algorithm": "recursive",
+    "source": "baseline"
+  },
+  "recursive_repaired": {
+    "algorithm": "recursive",
+    "source": "merge_marker_recruit"
+  },
+  "recursive_diagonal": {
+    "algorithm": "recursive",
+    "source": "merge_marker_recruit",
+    "covariance": "diag"
+  },
+  "native_edge80": {
+    "algorithm": "native",
+    "edge": 80
+  },
+  "native_edge90": {
+    "algorithm": "native",
+    "edge": 90
+  },
+  "native_power2": {
+    "algorithm": "native",
+    "power": 2
+  },
+  "native_split50": {
+    "algorithm": "native",
+    "split": 0.5
+  },
+  "native_edge80_calibrated": {
+    "algorithm": "native",
+    "edge": 80,
+    "calibrated": true
+  },
+  "native_edge90_calibrated": {
+    "algorithm": "native",
+    "edge": 90,
+    "calibrated": true
+  },
+  "ensemble_multiresolution": {
+    "algorithm": "ensemble",
+    "pool": [
+      "baseline",
+      "recruit_calibrated",
+      "mixture_preserve",
+      "merge_marker",
+      "native_edge80",
+      "native_edge90",
+      "native_power2",
+      "native_split50",
+      "native_edge80_calibrated",
+      "native_edge90_calibrated"
+    ]
+  },
+  "edge_composition_gate": {
+    "algorithm": "edge",
+    "fusion": "gate"
+  },
+  "edge_composition_joint": {
+    "algorithm": "edge",
+    "fusion": "geometric"
+  },
+  "edge_composition_calibrated": {
+    "algorithm": "edge",
+    "fusion": "geometric",
+    "calibrated": true
+  },
+  "edge_coverage_supplement": {
+    "algorithm": "edge",
+    "fusion": "gate",
+    "supplement": true
+  },
+  "edge_supplement_calibrated": {
+    "algorithm": "edge",
+    "fusion": "gate",
+    "supplement": true,
+    "calibrated": true
+  },
+  "wide400": {
+    "algorithm": "wide",
+    "edges": 400
+  },
+  "wide400_calibrated": {
+    "algorithm": "wide",
+    "edges": 400,
+    "calibrated": true
+  },
+  "ensemble_all_mechanisms": {
+    "algorithm": "ensemble",
+    "pool": [
+      "baseline",
+      "recruit_gaussian",
+      "recruit_balanced",
+      "recruit_calibrated",
+      "recruit_constant_noise",
+      "recruit_global_noise",
+      "reassign_once",
+      "mixture_soft",
+      "mixture_hard",
+      "mixture_anchors",
+      "mixture_marker",
+      "mixture_proto",
+      "mixture_preserve",
+      "mixture_unbalanced",
+      "mixture_warm",
+      "merge_strict",
+      "merge_relaxed",
+      "merge_marker",
+      "merge_mixture",
+      "propagate_hard",
+      "propagate_soft",
+      "propagate_hard_anchors",
+      "propagate_soft_anchors",
+      "propagate_soft_restart",
+      "propagate_soft_marker",
+      "swdpgmm_full",
+      "swdpgmm_compact",
+      "swdpgmm_independent",
+      "encoder_fixed",
+      "encoder_dec_frozen",
+      "encoder_dec_centers",
+      "merge_marker_recruit",
+      "merge_marker_refine",
+      "mixture_joint_candidates",
+      "seeded_balanced",
+      "seeded_coverage",
+      "seeded_auto",
+      "discriminative_strict",
+      "discriminative_relaxed",
+      "discriminative_merged",
+      "short_recruit",
+      "short_conditional",
+      "short_merge_marker",
+      "short_discriminative",
+      "recursive_baseline",
+      "recursive_repaired",
+      "recursive_diagonal",
+      "native_edge80",
+      "native_edge90",
+      "native_power2",
+      "native_split50",
+      "native_edge80_calibrated",
+      "native_edge90_calibrated",
+      "edge_composition_gate",
+      "edge_composition_joint",
+      "edge_composition_calibrated",
+      "edge_coverage_supplement",
+      "edge_supplement_calibrated"
+    ]
+  },
+  "ensemble_consensus": {
+    "algorithm": "ensemble",
+    "pool": [
+      "baseline",
+      "recruit_calibrated",
+      "mixture_preserve",
+      "merge_marker",
+      "native_edge80",
+      "native_edge90",
+      "native_power2",
+      "native_split50",
+      "native_edge80_calibrated",
+      "native_edge90_calibrated"
+    ],
+    "consensus": 0.2,
+    "whole_only": true
+  },
+  "ensemble_consensus_all": {
+    "algorithm": "ensemble",
+    "pool": [
+      "baseline",
+      "recruit_gaussian",
+      "recruit_balanced",
+      "recruit_calibrated",
+      "recruit_constant_noise",
+      "recruit_global_noise",
+      "reassign_once",
+      "mixture_soft",
+      "mixture_hard",
+      "mixture_anchors",
+      "mixture_marker",
+      "mixture_proto",
+      "mixture_preserve",
+      "mixture_unbalanced",
+      "mixture_warm",
+      "merge_strict",
+      "merge_relaxed",
+      "merge_marker",
+      "merge_mixture",
+      "propagate_hard",
+      "propagate_soft",
+      "propagate_hard_anchors",
+      "propagate_soft_anchors",
+      "propagate_soft_restart",
+      "propagate_soft_marker",
+      "swdpgmm_full",
+      "swdpgmm_compact",
+      "swdpgmm_independent",
+      "encoder_fixed",
+      "encoder_dec_frozen",
+      "encoder_dec_centers",
+      "merge_marker_recruit",
+      "merge_marker_refine",
+      "mixture_joint_candidates",
+      "seeded_balanced",
+      "seeded_coverage",
+      "seeded_auto",
+      "discriminative_strict",
+      "discriminative_relaxed",
+      "discriminative_merged",
+      "short_recruit",
+      "short_conditional",
+      "short_merge_marker",
+      "short_discriminative",
+      "recursive_baseline",
+      "recursive_repaired",
+      "recursive_diagonal",
+      "native_edge80",
+      "native_edge90",
+      "native_power2",
+      "native_split50",
+      "native_edge80_calibrated",
+      "native_edge90_calibrated",
+      "edge_composition_gate",
+      "edge_composition_joint",
+      "edge_composition_calibrated",
+      "edge_coverage_supplement",
+      "edge_supplement_calibrated"
+    ],
+    "consensus": 0.2,
+    "whole_only": true
+  },
+  "recruit_student": {
+    "recruit_only": true,
+    "iterations": 1,
+    "balanced": true,
+    "reject": true,
+    "student_df": 4.0
+  },
+  "merge_student": {
+    "algorithm": "merge_mixture",
+    "merge_distance": 1.0,
+    "floor": 20000,
+    "markers": true,
+    "recruit_only": true,
+    "iterations": 1,
+    "balanced": true,
+    "reject": true,
+    "student_df": 4.0
+  },
+  "consensus_recruit": {
+    "recruit_only": true,
+    "iterations": 1,
+    "balanced": true,
+    "reject": true,
+    "initial_source": "ensemble_consensus",
+    "core_min_bp": 2500,
+    "floor": 20000
+  },
+  "consensus_student": {
+    "recruit_only": true,
+    "iterations": 1,
+    "balanced": true,
+    "reject": true,
+    "initial_source": "ensemble_consensus",
+    "core_min_bp": 2500,
+    "floor": 20000,
+    "student_df": 4.0
+  },
+  "consensus_all_recruit": {
+    "recruit_only": true,
+    "iterations": 1,
+    "balanced": true,
+    "reject": true,
+    "initial_source": "ensemble_consensus_all",
+    "core_min_bp": 2500,
+    "floor": 20000
+  },
+  "block_gaussian": {
+    "algorithm": "block"
+  },
+  "block_student": {
+    "algorithm": "block",
+    "student": true
+  },
+  "block_merged": {
+    "algorithm": "block",
+    "merge": true,
+    "floor": 20000
+  },
+  "ensemble_recent": {
+    "algorithm": "ensemble",
+    "pool": [
+      "baseline",
+      "recruit_calibrated",
+      "mixture_preserve",
+      "merge_marker",
+      "native_edge80",
+      "native_edge90",
+      "native_power2",
+      "native_split50",
+      "native_edge80_calibrated",
+      "native_edge90_calibrated",
+      "block_gaussian",
+      "block_merged",
+      "recruit_student",
+      "merge_student",
+      "recursive_repaired",
+      "short_recruit"
+    ]
+  },
+  "ensemble_vote_half": {
+    "algorithm": "ensemble",
+    "pool": [
+      "baseline",
+      "recruit_calibrated",
+      "mixture_preserve",
+      "merge_marker",
+      "native_edge80",
+      "native_edge90",
+      "native_power2",
+      "native_split50",
+      "native_edge80_calibrated",
+      "native_edge90_calibrated",
+      "block_gaussian",
+      "block_merged",
+      "recruit_student",
+      "merge_student",
+      "recursive_repaired",
+      "short_recruit"
+    ],
+    "vote_fraction": 0.5
+  },
+  "ensemble_vote_quarter": {
+    "algorithm": "ensemble",
+    "pool": [
+      "baseline",
+      "recruit_calibrated",
+      "mixture_preserve",
+      "merge_marker",
+      "native_edge80",
+      "native_edge90",
+      "native_power2",
+      "native_split50",
+      "native_edge80_calibrated",
+      "native_edge90_calibrated",
+      "block_gaussian",
+      "block_merged",
+      "recruit_student",
+      "merge_student",
+      "recursive_repaired",
+      "short_recruit"
+    ],
+    "vote_fraction": 0.25
+  },
+  "recruit_matched_loo": {
+    "recruit_only": true,
+    "iterations": 1,
+    "balanced": true,
+    "reject": true,
+    "matched_loo_variance": true
+  },
+  "merge_matched_loo": {
+    "algorithm": "merge_mixture",
+    "merge_distance": 1.0,
+    "floor": 20000,
+    "markers": true,
+    "recruit_only": true,
+    "iterations": 1,
+    "balanced": true,
+    "reject": true,
+    "matched_loo_variance": true
+  }
+}

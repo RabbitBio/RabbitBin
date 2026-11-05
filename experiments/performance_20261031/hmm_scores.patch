@@ -1,0 +1,108 @@
+--- a/vendor/hmmer/src/p7_domaindef.c
++++ b/vendor/hmmer/src/p7_domaindef.c
+@@ -43,6 +43,10 @@
+ #include "esl_vectorops.h"
+ 
+ #include "hmmer.h"
++
++/* Opt-in, per-thread sequence-score mode; ordinary HMMER is unchanged. */
++static _Thread_local int rb_score_only=0;
++int rb_hmm_score_only(int enabled) { int previous=rb_score_only; rb_score_only=enabled; return previous; }
+ 
+ static int is_multidomain_region  (P7_DOMAINDEF *ddef, int i, int j);
+ static int region_trace_ensemble  (P7_DOMAINDEF *ddef, const P7_OPROFILE *om, const ESL_DSQ *dsq, int ireg, int jreg, const P7_OMX *fwd, P7_OMX *wrk, int *ret_nc);
+@@ -825,6 +829,7 @@
+   int            status;
+   int            max_env_extra = 20;
+   int            orig_L;
++  const int      make_alignment = long_target || !rb_score_only;
+ 
+ 
+   if (long_target) {
+@@ -840,10 +845,26 @@
+     reparameterize_model (bg, om, sq, i, j-i+1, fwd_emissions_arr, bg_tmp->f, scores_arr);
+   }
+ 
+-  p7_Forward (sq->dsq + i-1, Ld, om,      ox1, &envsc);
+-  p7_Backward(sq->dsq + i-1, Ld, om, ox1, ox2, NULL);
+-
+-  status = p7_Decoding(om, ox1, ox2, ox2);      /* <ox2> is now overwritten with post probabilities     */
++  if (!make_alignment && null2_is_done) {
++    /* The stochastic ensemble has already supplied null2. No consumer needs
++     * this envelope's M/D/I posterior cells. Use the original F/B arithmetic
++     * with a rolling row, retaining all special states and scale factors.
++     * Preserve p7_Decoding's exact overflow guard: an overflowing envelope
++     * must still be rejected, even when no alignment display is requested.
++     */
++    float scaleproduct;
++    p7_ForwardParser (sq->dsq + i-1, Ld, om,      ox1, &envsc);
++    p7_BackwardParser(sq->dsq + i-1, Ld, om, ox1, ox2, NULL);
++    scaleproduct = 1.0 / ox2->xmx[p7X_N];
++    for (pos = 1; pos <= Ld; pos++)
++      if (ox2->has_own_scales)
++        scaleproduct *= ox1->xmx[pos*p7X_NXCELLS+p7X_SCALE] / ox2->xmx[pos*p7X_NXCELLS+p7X_SCALE];
++    status = isinf(scaleproduct) ? eslERANGE : eslOK;
++  } else {
++    p7_Forward (sq->dsq + i-1, Ld, om,      ox1, &envsc);
++    p7_Backward(sq->dsq + i-1, Ld, om, ox1, ox2, NULL);
++    status = p7_Decoding(om, ox1, ox2, ox2);    /* ox2 is overwritten with post probabilities */
++  }
+   if (status == eslERANGE) { /* rare: numeric overflow; domain is assumed to be repetitive garbage [J3/119-121] */
+     if (long_target && scores_arr) 
+       reparameterize_model(bg, om, NULL, 0, 0, fwd_emissions_arr, bg_tmp->f, scores_arr); /* revert to original bg model */
+@@ -851,13 +872,17 @@
+     goto ERROR;
+   }
+ 
+-  /* Find an optimal accuracy alignment */
+-  p7_OptimalAccuracy(om, ox2, ox1, &oasc);      /* <ox1> is now overwritten with OA scores              */
+-  p7_OATrace        (om, ox2, ox1, ddef->tr);   /* <tr>'s seq coords are offset by i-1, rel to orig dsq */
+-
+-  /* hack the trace's sq coords to be correct w.r.t. original dsq */
+-  for (z = 0; z < ddef->tr->N; z++)
+-    if (ddef->tr->i[z] > 0) ddef->tr->i[z] += i-1;
++  oasc = 0.0f;
++  if (make_alignment) {
++    /* Find an optimal accuracy alignment */
++    p7_OptimalAccuracy(om, ox2, ox1, &oasc);      /* <ox1> is now overwritten with OA scores              */
++    p7_OATrace        (om, ox2, ox1, ddef->tr);   /* <tr>'s seq coords are offset by i-1, rel to orig dsq */
++
++    /* hack the trace's sq coords to be correct w.r.t. original dsq */
++    for (z = 0; z < ddef->tr->N; z++)
++      if (ddef->tr->i[z] > 0) ddef->tr->i[z] += i-1;
++
++  }
+ 
+   /* get ptr to next empty domain structure in domaindef's results */
+   if (ddef->ndom == ddef->nalloc) {
+@@ -865,7 +890,7 @@
+     ddef->nalloc *= 2;
+   }
+   dom = &(ddef->dcl[ddef->ndom]);
+-  dom->ad             = p7_alidisplay_Create(ddef->tr, 0, om, sq, ntsq);
++  dom->ad             = make_alignment ? p7_alidisplay_Create(ddef->tr, 0, om, sq, ntsq) : NULL;
+   dom->scores_per_pos = NULL;
+ 
+ 
+@@ -958,8 +983,8 @@
+   }
+ 
+ 
+-  dom->iali          = dom->ad->sqfrom;
+-  dom->jali          = dom->ad->sqto;
++  dom->iali          = make_alignment ? dom->ad->sqfrom : 0;
++  dom->jali          = make_alignment ? dom->ad->sqto : 0;
+   dom->ienv          = i;
+   dom->jenv          = j;
+   dom->envsc         = envsc;         /* in units of NATS */
+--- a/vendor/hmmer/src/p7_tophits.c
++++ b/vendor/hmmer/src/p7_tophits.c
+@@ -764,7 +764,7 @@
+     {
+         for (d1 = 0; d1 < th->hit[h]->ndom; d1++)
+           for (d2 = d1+1; d2 < th->hit[h]->ndom; d2++)
+-            if (th->hit[h]->dcl[d1].iali == th->hit[h]->dcl[d2].iali &&
++            if (th->hit[h]->dcl[d1].ad && th->hit[h]->dcl[d2].ad && th->hit[h]->dcl[d1].iali == th->hit[h]->dcl[d2].iali &&
+                 th->hit[h]->dcl[d1].jali == th->hit[h]->dcl[d2].jali)
+             {
+                 dremoved = (th->hit[h]->dcl[d1].bitscore >= th->hit[h]->dcl[d2].bitscore) ? d2 : d1;

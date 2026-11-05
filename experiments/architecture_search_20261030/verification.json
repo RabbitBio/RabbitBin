@@ -1,0 +1,143 @@
+[
+  {
+    "dataset": "marine",
+    "method": "current_default",
+    "byte_identical": true,
+    "members_sha256": "9a9f536e1359b6d065a474464547444c2896e620b0432d7b0de983ac271f3b1f",
+    "binary_sha256": "b0e0c67477cf715c5f6667bc17f6703f9ada00c6bf16826dfb81709b1b152e41"
+  },
+  {
+    "dataset": "marine",
+    "method": "ensemble_multiresolution",
+    "byte_identical": true,
+    "wall_s": 3.480911374092102,
+    "members_sha256": "ca1504646a970b938e91e1aae0c2a65a032a916c09e8920c6369ed67fcb0670f",
+    "candidate_source_hashes": {
+      "baseline": "9a9f536e1359b6d065a474464547444c2896e620b0432d7b0de983ac271f3b1f",
+      "recruit_calibrated": "320d027c592bd737bf1db2fe519821a7b24c4528070c041948497523ff7c2de6",
+      "mixture_preserve": "168f3d2055fe18ee9791bc6a2322c8a77c3d304fc38e906ff1c6bdd45be1f36c",
+      "merge_marker": "38d674ce3b52005929673ad821eca6677bf849fa1670db9a7207be5b0f69ab29",
+      "native_edge80": "798bdf229911740c0bed7c77c5c5c49115facfd9a8aa33502b1288f582d4abe3",
+      "native_edge90": "05a0ae3bdd7103c4e75ea5510ac224c9b7526091a5a4d4081ea0b58d369bc53d",
+      "native_power2": "fa098a4af73ddd15569208fa6594fd14d431845b2414466c45583752d1b345af",
+      "native_split50": "f17ed51d522d1ac4e226bae11d7bdaa3656661245670d3b384d7f143906047a4",
+      "native_edge80_calibrated": "541c67d7731d151c23605476965532208a49a2e42eaab03d4af02fe07c4cd56a",
+      "native_edge90_calibrated": "ecff86656b261462e00aeae1b672ab1f592d8b9d350888c7af3ce7693ef09ba1"
+    },
+    "note": "Selection replay only. Cached candidate generation and preprocessing costs excluded."
+  },
+  {
+    "dataset": "marine",
+    "method": "ensemble_consensus",
+    "byte_identical": true,
+    "wall_s": 3.4321322413161397,
+    "members_sha256": "b2f8b064ec8fa17fee405dfde2c5953340ce78f10eee3a0265b145c81166d76b",
+    "candidate_source_hashes": {
+      "baseline": "9a9f536e1359b6d065a474464547444c2896e620b0432d7b0de983ac271f3b1f",
+      "recruit_calibrated": "320d027c592bd737bf1db2fe519821a7b24c4528070c041948497523ff7c2de6",
+      "mixture_preserve": "168f3d2055fe18ee9791bc6a2322c8a77c3d304fc38e906ff1c6bdd45be1f36c",
+      "merge_marker": "38d674ce3b52005929673ad821eca6677bf849fa1670db9a7207be5b0f69ab29",
+      "native_edge80": "798bdf229911740c0bed7c77c5c5c49115facfd9a8aa33502b1288f582d4abe3",
+      "native_edge90": "05a0ae3bdd7103c4e75ea5510ac224c9b7526091a5a4d4081ea0b58d369bc53d",
+      "native_power2": "fa098a4af73ddd15569208fa6594fd14d431845b2414466c45583752d1b345af",
+      "native_split50": "f17ed51d522d1ac4e226bae11d7bdaa3656661245670d3b384d7f143906047a4",
+      "native_edge80_calibrated": "541c67d7731d151c23605476965532208a49a2e42eaab03d4af02fe07c4cd56a",
+      "native_edge90_calibrated": "ecff86656b261462e00aeae1b672ab1f592d8b9d350888c7af3ce7693ef09ba1"
+    },
+    "note": "Selection replay only. Cached candidate generation and preprocessing costs excluded."
+  },
+  {
+    "dataset": "plant_associated",
+    "method": "current_default",
+    "byte_identical": true,
+    "members_sha256": "3b8ff2c8f4b038a38c6ea71bd4dcd5a8be09c90f411aba0e1e4193166b7ac268",
+    "binary_sha256": "b0e0c67477cf715c5f6667bc17f6703f9ada00c6bf16826dfb81709b1b152e41"
+  },
+  {
+    "dataset": "plant_associated",
+    "method": "ensemble_multiresolution",
+    "byte_identical": true,
+    "wall_s": 1.527802737429738,
+    "members_sha256": "d0080ca118c1a792f4986cd6cc3eb5f939f9a566c976ed873be45ac7319755cb",
+    "candidate_source_hashes": {
+      "baseline": "3b8ff2c8f4b038a38c6ea71bd4dcd5a8be09c90f411aba0e1e4193166b7ac268",
+      "recruit_calibrated": "9182eed7c730a7f73842d33a952f8c021f004f031cd0083876d6706eae06fe91",
+      "mixture_preserve": "e114caa8a21780f122a8112db987836f8c0c010c22ec01140cfab258618a3a0c",
+      "merge_marker": "8c61b4f2ae590ab9cded0f511835c6585d399927eb13540b9c285523143e7aa4",
+      "native_edge80": "87a656d225c5dca240eba28ab6f9c5b998ab96a42f02e572d40f5ec332bb0d1a",
+      "native_edge90": "fa3f88755984efdfb8d360f85b7f45d42abf7617ab2599edc92ee5a85efc2620",
+      "native_power2": "01da70af37126243381e90fe26aa03d60be93236357f5d00b973656971bf142c",
+      "native_split50": "562321ff9d04cfc95cff4e5a6e9ff726e994d97f0c9c0ebcf98770555902c4e6",
+      "native_edge80_calibrated": "b1fe190bd5d8ff3f7211a388cf565358c647faf8f0dbbea70e2c94f09b59ae56",
+      "native_edge90_calibrated": "0d5d0882add88be694b502f855efddaabf74701a22e53983e24ab06d9273632d"
+    },
+    "note": "Selection replay only. Cached candidate generation and preprocessing costs excluded."
+  },
+  {
+    "dataset": "plant_associated",
+    "method": "ensemble_consensus",
+    "byte_identical": true,
+    "wall_s": 1.5316953174769878,
+    "members_sha256": "34fee945da220911a26109a6187115c93373348c95f637c8827cba9a8b2baa5f",
+    "candidate_source_hashes": {
+      "baseline": "3b8ff2c8f4b038a38c6ea71bd4dcd5a8be09c90f411aba0e1e4193166b7ac268",
+      "recruit_calibrated": "9182eed7c730a7f73842d33a952f8c021f004f031cd0083876d6706eae06fe91",
+      "mixture_preserve": "e114caa8a21780f122a8112db987836f8c0c010c22ec01140cfab258618a3a0c",
+      "merge_marker": "8c61b4f2ae590ab9cded0f511835c6585d399927eb13540b9c285523143e7aa4",
+      "native_edge80": "87a656d225c5dca240eba28ab6f9c5b998ab96a42f02e572d40f5ec332bb0d1a",
+      "native_edge90": "fa3f88755984efdfb8d360f85b7f45d42abf7617ab2599edc92ee5a85efc2620",
+      "native_power2": "01da70af37126243381e90fe26aa03d60be93236357f5d00b973656971bf142c",
+      "native_split50": "562321ff9d04cfc95cff4e5a6e9ff726e994d97f0c9c0ebcf98770555902c4e6",
+      "native_edge80_calibrated": "b1fe190bd5d8ff3f7211a388cf565358c647faf8f0dbbea70e2c94f09b59ae56",
+      "native_edge90_calibrated": "0d5d0882add88be694b502f855efddaabf74701a22e53983e24ab06d9273632d"
+    },
+    "note": "Selection replay only. Cached candidate generation and preprocessing costs excluded."
+  },
+  {
+    "dataset": "strain_madness",
+    "method": "current_default",
+    "byte_identical": true,
+    "members_sha256": "cad243c696116d431fee973329723155f0c3cf3ef1adad0aa13be9824539601e",
+    "binary_sha256": "b0e0c67477cf715c5f6667bc17f6703f9ada00c6bf16826dfb81709b1b152e41"
+  },
+  {
+    "dataset": "strain_madness",
+    "method": "ensemble_multiresolution",
+    "byte_identical": true,
+    "wall_s": 0.77785615157336,
+    "members_sha256": "696ebfe7709a66709f6fa0a4e8fcfd293ce71da7894a3f299ee2a9cdf9ff610d",
+    "candidate_source_hashes": {
+      "baseline": "cad243c696116d431fee973329723155f0c3cf3ef1adad0aa13be9824539601e",
+      "recruit_calibrated": "3c35f42d7bd1a12c0ab45069846fba27ea9ceecb8664f71dadf583b2b85021f7",
+      "mixture_preserve": "d9d2c8d43de6875ce8a99ef3b0aa119a31b4101b5d9d8d1795ced2d150c8801a",
+      "merge_marker": "ce02daaa67a4c037ffd03fed279d156b8cb161fa554365d371b680631916e7da",
+      "native_edge80": "9438297bcc1d40185f352f7e8f931b0732e3eda44c11e06d854264bad78bbac7",
+      "native_edge90": "4890e8a7a0be97557d9d271a9bc8a8fd786c30964a74cb28320b132022fa296a",
+      "native_power2": "d52746316b7f7312689140638346e01f598e54401fcb07ee5254a0eace684383",
+      "native_split50": "de066a56a334abdf679135fe7a7e38318e1d3f163a5ba46e5f2b0e14d489ebd3",
+      "native_edge80_calibrated": "1226fb15195e034913f87e6f2344612286c4a0ac1181b1734a0604cfbbe23993",
+      "native_edge90_calibrated": "a5becf671303587ad4bf80c2dcc02ce1faa2442d215d7a7790302d5911dc2c0d"
+    },
+    "note": "Selection replay only. Cached candidate generation and preprocessing costs excluded."
+  },
+  {
+    "dataset": "strain_madness",
+    "method": "ensemble_consensus",
+    "byte_identical": true,
+    "wall_s": 0.773782841861248,
+    "members_sha256": "4c8cef6c48d3f22aef9bbac1e51d6418848cb74f6547968409f2830fdc477599",
+    "candidate_source_hashes": {
+      "baseline": "cad243c696116d431fee973329723155f0c3cf3ef1adad0aa13be9824539601e",
+      "recruit_calibrated": "3c35f42d7bd1a12c0ab45069846fba27ea9ceecb8664f71dadf583b2b85021f7",
+      "mixture_preserve": "d9d2c8d43de6875ce8a99ef3b0aa119a31b4101b5d9d8d1795ced2d150c8801a",
+      "merge_marker": "ce02daaa67a4c037ffd03fed279d156b8cb161fa554365d371b680631916e7da",
+      "native_edge80": "9438297bcc1d40185f352f7e8f931b0732e3eda44c11e06d854264bad78bbac7",
+      "native_edge90": "4890e8a7a0be97557d9d271a9bc8a8fd786c30964a74cb28320b132022fa296a",
+      "native_power2": "d52746316b7f7312689140638346e01f598e54401fcb07ee5254a0eace684383",
+      "native_split50": "de066a56a334abdf679135fe7a7e38318e1d3f163a5ba46e5f2b0e14d489ebd3",
+      "native_edge80_calibrated": "1226fb15195e034913f87e6f2344612286c4a0ac1181b1734a0604cfbbe23993",
+      "native_edge90_calibrated": "a5becf671303587ad4bf80c2dcc02ce1faa2442d215d7a7790302d5911dc2c0d"
+    },
+    "note": "Selection replay only. Cached candidate generation and preprocessing costs excluded."
+  }
+]

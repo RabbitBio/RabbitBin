@@ -1,0 +1,169 @@
+{
+  "reference": "/home/bigssd/zt/runs/rabbitbin_performance_20261031/generic_optimization/final",
+  "all_marker_and_final_exact": true,
+  "all_checked_features_and_native_candidates_exact": true,
+  "rows": [
+    {
+      "dataset": "marine",
+      "repeat": 1,
+      "files": {
+        "markers.tsv": true,
+        "markers.tsv.seeds": true,
+        "final.members.tsv": true,
+        "composition.f32": true,
+        "composition.halves.f32": true,
+        "composition.halves.depth.f32": true,
+        "measurements.bin": true,
+        "baseline.labels.i32": true,
+        "initial.labels.i32": true,
+        "native_edge80.labels.i32": true,
+        "native_edge80_core.labels.i32": true,
+        "native_edge90.labels.i32": true,
+        "native_edge90_core.labels.i32": true,
+        "native_power2.labels.i32": true,
+        "native_split50.labels.i32": true,
+        "split.labels.i32": true
+      },
+      "model_histories": {
+        "mixture_preserve": true,
+        "native_edge80_calibrated": true,
+        "native_edge90_calibrated": true
+      }
+    },
+    {
+      "dataset": "marine",
+      "repeat": 2,
+      "files": {
+        "markers.tsv": true,
+        "markers.tsv.seeds": true,
+        "final.members.tsv": true,
+        "composition.f32": true,
+        "composition.halves.f32": true,
+        "composition.halves.depth.f32": true,
+        "measurements.bin": true,
+        "baseline.labels.i32": true,
+        "initial.labels.i32": true,
+        "native_edge80.labels.i32": true,
+        "native_edge80_core.labels.i32": true,
+        "native_edge90.labels.i32": true,
+        "native_edge90_core.labels.i32": true,
+        "native_power2.labels.i32": true,
+        "native_split50.labels.i32": true,
+        "split.labels.i32": true
+      },
+      "model_histories": {
+        "mixture_preserve": true,
+        "native_edge80_calibrated": true,
+        "native_edge90_calibrated": true
+      }
+    },
+    {
+      "dataset": "plant_associated",
+      "repeat": 1,
+      "files": {
+        "markers.tsv": true,
+        "markers.tsv.seeds": true,
+        "final.members.tsv": true,
+        "composition.f32": true,
+        "composition.halves.f32": true,
+        "composition.halves.depth.f32": true,
+        "measurements.bin": true,
+        "baseline.labels.i32": true,
+        "initial.labels.i32": true,
+        "native_edge80.labels.i32": true,
+        "native_edge80_core.labels.i32": true,
+        "native_edge90.labels.i32": true,
+        "native_edge90_core.labels.i32": true,
+        "native_power2.labels.i32": true,
+        "native_split50.labels.i32": true,
+        "split.labels.i32": true
+      },
+      "model_histories": {
+        "mixture_preserve": true,
+        "native_edge80_calibrated": true,
+        "native_edge90_calibrated": true
+      }
+    },
+    {
+      "dataset": "plant_associated",
+      "repeat": 2,
+      "files": {
+        "markers.tsv": true,
+        "markers.tsv.seeds": true,
+        "final.members.tsv": true,
+        "composition.f32": true,
+        "composition.halves.f32": true,
+        "composition.halves.depth.f32": true,
+        "measurements.bin": true,
+        "baseline.labels.i32": true,
+        "initial.labels.i32": true,
+        "native_edge80.labels.i32": true,
+        "native_edge80_core.labels.i32": true,
+        "native_edge90.labels.i32": true,
+        "native_edge90_core.labels.i32": true,
+        "native_power2.labels.i32": true,
+        "native_split50.labels.i32": true,
+        "split.labels.i32": true
+      },
+      "model_histories": {
+        "mixture_preserve": true,
+        "native_edge80_calibrated": true,
+        "native_edge90_calibrated": true
+      }
+    },
+    {
+      "dataset": "strain_madness",
+      "repeat": 1,
+      "files": {
+        "markers.tsv": true,
+        "markers.tsv.seeds": true,
+        "final.members.tsv": true,
+        "composition.f32": true,
+        "composition.halves.f32": true,
+        "composition.halves.depth.f32": true,
+        "measurements.bin": true,
+        "baseline.labels.i32": true,
+        "initial.labels.i32": true,
+        "native_edge80.labels.i32": true,
+        "native_edge80_core.labels.i32": true,
+        "native_edge90.labels.i32": true,
+        "native_edge90_core.labels.i32": true,
+        "native_power2.labels.i32": true,
+        "native_split50.labels.i32": true,
+        "split.labels.i32": true
+      },
+      "model_histories": {
+        "mixture_preserve": true,
+        "native_edge80_calibrated": true,
+        "native_edge90_calibrated": true
+      }
+    },
+    {
+      "dataset": "strain_madness",
+      "repeat": 2,
+      "files": {
+        "markers.tsv": true,
+        "markers.tsv.seeds": true,
+        "final.members.tsv": true,
+        "composition.f32": true,
+        "composition.halves.f32": true,
+        "composition.halves.depth.f32": true,
+        "measurements.bin": true,
+        "baseline.labels.i32": true,
+        "initial.labels.i32": true,
+        "native_edge80.labels.i32": true,
+        "native_edge80_core.labels.i32": true,
+        "native_edge90.labels.i32": true,
+        "native_edge90_core.labels.i32": true,
+        "native_power2.labels.i32": true,
+        "native_split50.labels.i32": true,
+        "split.labels.i32": true
+      },
+      "model_histories": {
+        "mixture_preserve": true,
+        "native_edge80_calibrated": true,
+        "native_edge90_calibrated": true
+      }
+    }
+  ]
+}

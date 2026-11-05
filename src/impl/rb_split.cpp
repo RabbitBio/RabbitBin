@@ -362,8 +362,17 @@ static void abundance_guided_split_current(BinMap &cls) {
 // strongest-wrong-core counterfactuals supply the missing class, avoiding a
 // fixed fallback cutoff.  No reference labels are used.
 #include "rb_recruit.h"
+#include "rb_core_dots.h"
 
-static void recruit_unbinned_to_cores(BinMap &cls, size_t floor) {
+// Owned by one invocation. Profiles depend only on its immutable depth rows,
+// so all candidate refinements can share them while rebuilding their own cores.
+struct RbRecruitProfiles {
+  bool ready = false;
+  std::vector<float> depth_norms, small_unit, small_norms;
+};
+
+static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
+                                     RbRecruitProfiles *shared = nullptr) {
   if (!g_bin_recruit) return;
   if (num_depth_samples < 1) return;
   const size_t depth_columns = (size_t)num_depth_samples;
@@ -440,12 +449,13 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor) {
     return result;
   };
 
-  std::vector<float> depth_norms;
-  CoreFeatures depth_cores;
-  std::vector<float> small_unit, small_norms;
-  if (use_rank_profiles) {
+  RbRecruitProfiles local_profiles;
+  RbRecruitProfiles &profiles = shared ? *shared : local_profiles;
+  auto &depth_norms = profiles.depth_norms;
+  auto &small_unit = profiles.small_unit;
+  auto &small_norms = profiles.small_norms;
+  if (use_rank_profiles && !profiles.ready) {
     depth_norms = row_norms(g_depth_unit, nobs, samples);
-    depth_cores = build_core_features(g_depth_unit, depth_norms, samples);
 
     // Short contigs were excluded from graph construction. Build the same
     // centered unit-rank representation used by long contigs.
@@ -474,7 +484,12 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor) {
       }
     }
     small_norms = row_norms(small_unit, nobs1, samples);
+    profiles.ready = true;
   }
+
+  CoreFeatures depth_cores;
+  if (use_rank_profiles)
+    depth_cores = build_core_features(g_depth_unit, depth_norms, samples);
 
   // ── Fast per-contig scoring against every core ────────────────────────────
   // With leave_self_out=false, feature_cosine(c, ci) is just
@@ -483,9 +498,9 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor) {
   // recomputed that division inside the per-core loop, so each contig paid
   // core_count x dimension divisions (the profile's `vdivsd` hot spot).  We
   // hoist q_c out of the loop, and transpose the core sums to [k][ci] so one
-  // vector evaluates eight cores at once.  Each lane still accumulates over k
-  // in ascending order with the same FMA the scalar loop contracted to, so
-  // every core's dot product keeps its original summation order and value.
+  // block evaluates eight cores at once. Each column still accumulates over k
+  // in ascending order; ordinary C++ lets the compiler use its native vector
+  // width without selecting an ISA in this code.
   std::vector<double> coreSumsT;  // samples x core_count
   std::vector<double> coreDenom;  // sqrt(norm^2), 0 marks "unusable core"
   if (use_rank_profiles) {
@@ -522,23 +537,7 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor) {
   // out[ci] = depth_score(c, ci, /*leave_self_out=*/false) for every core.
   auto score_all_cores = [&](const double *q, double *out) {
     const double ninf = -std::numeric_limits<double>::infinity();
-    const double *T = coreSumsT.data();
-    size_t ci = 0;
-#if defined(__AVX512F__)
-    for (; ci + 8 <= core_count; ci += 8) {
-      __m512d acc = _mm512_setzero_pd();
-      for (size_t k = 0; k < samples; ++k)
-        acc = _mm512_fmadd_pd(_mm512_set1_pd(q[k]),
-                              _mm512_loadu_pd(T + k * core_count + ci), acc);
-      _mm512_storeu_pd(out + ci, acc);
-    }
-#endif
-    for (; ci < core_count; ++ci) {
-      double dot = 0.0;
-      const double *col = T + ci;
-      for (size_t k = 0; k < samples; ++k) dot += q[k] * col[k * core_count];
-      out[ci] = dot;
-    }
+    rb_core_dots(q, coreSumsT.data(), samples, core_count, out);
     for (size_t x = 0; x < core_count; ++x) {
       const double d = coreDenom[x];
       out[x] = (d > 0.0) ? std::max(-1.0, std::min(1.0, out[x] / d)) : ninf;

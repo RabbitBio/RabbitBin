@@ -1,0 +1,21 @@
+{
+  "mode": "linear",
+  "seconds": 20.21761643886566,
+  "candidates": 73914,
+  "hits": 43916,
+  "differences": [],
+  "difference_count": 0,
+  "timing_use": "isolated diagnostic, not end-to-end",
+  "score_fields": [
+    "score",
+    "pre_score",
+    "sum_score",
+    "reported",
+    "included"
+  ],
+  "reference": "installed unmodified PyHMMER 0.12.3",
+  "backend_libraries": {
+    "liblibeasel.so": "0635e313dd598cb121e79b8f2af2946d92ca8fc9a539921a22cf9efd2077a4ec",
+    "liblibhmmer.so": "0316d4711b4729ada40c6d37cc74d83ad3fec67c961c4d6943dc589966b05e5f"
+  }
+}

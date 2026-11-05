@@ -98,6 +98,15 @@ static std::string g_validate_pmh_gold;
 static std::string g_validate_pmh_out;
 static size_t      g_validate_pmh_queries = 1000;
 static size_t      g_validate_pmh_top     = 400;
+// Opt-in research interfaces: validate row identities before replacing LPA.
+static std::string g_research_labels;
+static std::string g_research_graph;
+static std::string g_research_graph_input;
+static std::string g_candidate_output_dir;
+static std::string g_model_features;
+static std::string g_phase_thread_budget_file;
+static std::string g_fragment_depth_prefix;
+static size_t g_fragment_min_length = 1000;
 
 // Gold-aware audit of the production candidate and retained graphs.  Like the
 // PMH representation diagnostic above, this never contributes to binning.
@@ -3253,6 +3262,8 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
       int iter = 0;
       for (; iter < 200; ++iter) {
         bool changed = false;
+        std::fill(csum.begin(), csum.end(), 0.0);
+        std::fill(ccnt.begin(), ccnt.end(), 0);
         for (size_t r = 0; r < n; ++r) {
           const float *xr = X + r * d;
           double bd = std::numeric_limits<double>::infinity(); int bl = 0;
@@ -3261,13 +3272,10 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
             if (s < bd) { bd = s; bl = c; }
           }
           if (labels[r] != bl) { labels[r] = bl; changed = true; }
-        }
-        std::fill(csum.begin(), csum.end(), 0.0);
-        std::fill(ccnt.begin(), ccnt.end(), 0);
-        for (size_t r = 0; r < n; ++r) {
-          const float *xr = X + r * d;
-          double *sc = csum.data() + (size_t)labels[r] * d;
-          ccnt[(size_t)labels[r]]++;
+          // Centers remain immutable for the whole assignment sweep. Fusing
+          // accumulation preserves each center's original ascending row order.
+          double *sc = csum.data() + (size_t)bl * d;
+          ccnt[(size_t)bl]++;
           for (size_t i = 0; i < d; ++i) sc[i] += xr[i];
         }
         for (int c = 0; c < k; ++c)
@@ -3340,6 +3348,8 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
     int iter = 0;
     for (; iter < 200; ++iter) {
       bool changed = false;
+      std::fill(csum.begin(), csum.end(), 0.0);
+      std::fill(ccnt.begin(), ccnt.end(), 0);
       for (size_t r = 0; r < n; ++r) {
         const float *xr = X + r * d;
         double bd = std::numeric_limits<double>::infinity(); int bl = 0;
@@ -3348,13 +3358,8 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
           if (s < bd) { bd = s; bl = c; }
         }
         if (labels[r] != bl) { labels[r] = bl; changed = true; }
-      }
-      std::fill(csum.begin(), csum.end(), 0.0);
-      std::fill(ccnt.begin(), ccnt.end(), 0);
-      for (size_t r = 0; r < n; ++r) {
-        const float *xr = X + r * d;
-        double *sc = csum.data() + (size_t)labels[r] * d;
-        ccnt[labels[r]]++;
+        double *sc = csum.data() + (size_t)bl * d;
+        ccnt[bl]++;
         for (size_t i = 0; i < d; ++i) sc[i] += xr[i];
       }
       for (int c = 0; c < k; ++c)
@@ -3393,6 +3398,9 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
 // ── cache I/O (before main; used by both the save hook and the load path) ──
 #include "impl/rb_cache.cpp"
 
+#include "impl/rb_research.cpp"
+#include "impl/rb_candidates.cpp"
+
 // bin subcommand (also the legacy default entry point)
 // ═══════════════════════════════════════════════════════════════════════════
 static int rb_cmd_bin(int ac, char *av[]) {
@@ -3405,6 +3413,14 @@ static int rb_cmd_bin(int ac, char *av[]) {
       ("depth,d", po::value<std::string>(&depth_file), "Coverage depth TSV")
       ("save-cache", po::value<std::string>(&cache_save_file), "Write a re-binning cache after the similarity graph is built, then continue normally")
       ("load-cache", po::value<std::string>(&cache_load_file), "Re-bin from a cache (skips parse/sketch/depth/graph); only cheap params (min-bin-size, split-silhouette, min-edge-score, ...) take effect")
+      ("export-model-features", po::value<std::string>(&g_model_features), "Experimental: export raw measurements produced by this invocation")
+      ("export-candidates", po::value<std::string>(&g_candidate_output_dir), "Experimental: emit the fixed ensemble candidate partitions in one invocation")
+      ("phase-thread-budget-file", po::value<std::string>(&g_phase_thread_budget_file), "Experimental: read this invocation's available thread budget at phase boundaries (capped by --threads)")
+      ("research-labels", po::value<std::string>(&g_research_labels), "Experimental: replace LPA with validated index/name/cluster TSV; negative cluster starts unassigned (refinement still applies)")
+      ("research-graph", po::value<std::string>(&g_research_graph), "Experimental: export the scored graph and node identity table")
+      ("research-graph-input", po::value<std::string>(&g_research_graph_input), "Experimental: import validated sorted RBEDGE1 weights before label propagation")
+      ("export-fragment-depth", po::value<std::string>(&g_fragment_depth_prefix), "Experimental: count real coverage of non-overlapping contig halves in the same BAM scan")
+      ("fragment-min-length", po::value<size_t>(&g_fragment_min_length)->default_value(1000), "Minimum length of each exported half; independent of graph contig cutoff")
       ("add-depth", po::value<std::string>(&g_add_depth_file), "Incremental multi-sample: with --load-cache, append this depth file's samples as NEW samples on the cached composition graph (no re-sketch)")
       ("min-contig,m", po::value<size_t>(&minContig)->default_value(2500), "Minimum contig length (>=1500)")
       ("min-small-contig", po::value<size_t>(&min_small_contig)->default_value(1000), "Min length for small-contig recruiting")
@@ -3589,7 +3605,40 @@ static int rb_cmd_bin(int ac, char *av[]) {
     return vm.count("help") ? 0 : 1;
   }
 
+  if (!g_candidate_output_dir.empty() &&
+      (no_gold || getenv("RABBIT_REUSE_SWEEP") || g_auto_select || g_ensemble || g_autotune ||
+       g_certify || g_emit_confidence || !g_research_labels.empty() ||
+       !g_research_graph_input.empty() || !marker_seed_file.empty() ||
+       g_purify || !g_resolutions.empty() || !g_gfa_file.empty() ||
+       getenv("RABBIT_SEED_ENSEMBLE") || rb_env_snn_on() || rb_env_edge_cut_mode() != 0)) {
+    cerr << "[Error!] fixed candidate export requires the standard graph/refinement path\n";
+    return 1;
+  }
+
   // ── Cache-mode mutual exclusions ──────────────────────────────────────────
+  if (!g_fragment_depth_prefix.empty()) {
+#ifdef RABBITBIN_FUSE
+    if (fuse_bams.empty() || !cache_load_file.empty() || g_strain_scan ||
+        !g_reference_file.empty() || fuse_dual_depth <= 0 || g_fragment_min_length < 100) {
+      cerr << "[Error!] fragment export needs fresh dual-depth BAM input, "
+              "no SNV/reference mode, and fragment-min-length >= 100\n";
+      return 1;
+    }
+#else
+    cerr << "[Error!] fragment export requires a fused BAM build\n";
+    return 1;
+#endif
+  }
+  if ((!g_research_labels.empty() || !g_research_graph.empty() || !g_research_graph_input.empty()) &&
+      (no_gold || getenv("RABBIT_REUSE_SWEEP") || g_auto_select || g_ensemble || g_autotune)) {
+    cerr << "[Error!] research interfaces require the single-partition path; "
+            "disable automatic partition selection\n";
+    return 1;
+  }
+  if ((!g_research_labels.empty() || !g_research_graph_input.empty()) && (g_emit_confidence || g_certify)) {
+    cerr << "[Error!] research labels do not support --confidence or --certify\n";
+    return 1;
+  }
   if (!cache_load_file.empty()) {
     if (!cache_save_file.empty()) {
       cerr << "[Error!] --load-cache and --save-cache are mutually exclusive\n";
@@ -3693,6 +3742,19 @@ static int rb_cmd_bin(int ac, char *av[]) {
     else
       numThreads = std::min(numThreads, hw); // explicit -t: cap to online CPUs
   }
+  const size_t requested_threads=numThreads;
+  auto apply_phase_thread_budget=[&](const char *phase) {
+    if (g_phase_thread_budget_file.empty()) return;
+    std::ifstream budget_file(g_phase_thread_budget_file);
+    size_t budget=0;
+    if (!(budget_file>>budget) || budget==0 || budget>requested_threads) {
+      throw std::runtime_error("invalid phase thread budget: "+g_phase_thread_budget_file);
+    }
+    numThreads=budget;
+    omp_set_num_threads((int)numThreads);
+    verbose_message("Phase thread budget: %s = %zu (request %zu)\n",phase,numThreads,requested_threads);
+  };
+  apply_phase_thread_budget("input");
   // Pin the OpenMP default and override any inherited OMP_NUM_THREADS so the
   // num_threads(numThreads) clauses and bare parallel regions all use it.
   omp_set_num_threads((int)numThreads);
@@ -3832,6 +3894,8 @@ static int rb_cmd_bin(int ac, char *av[]) {
         DepthAsyncResult result;
         // CRAM/generic still goes through the TSV (no structured path there).
         if (any_cram) {
+          if (!g_fragment_depth_prefix.empty())
+            throw std::runtime_error("fragment export does not support CRAM");
           std::string tsv = compute_depth_tsv_generic(
               bams, pctid, mcl, (float)mcd, medge,
               /*includeEdgeBases=*/false, /*intraDepthVariance=*/true, nt, ref);
@@ -3843,6 +3907,8 @@ static int rb_cmd_bin(int ac, char *av[]) {
         // builds a non-owning name->row index after FASTA parsing, avoiding a
         // separately allocated vector of sample values for every contig.
         auto cols = std::make_unique<DepthMatrixOut>();
+        cols->fragment_output_prefix = g_fragment_depth_prefix;
+        cols->fragment_min_length = g_fragment_min_length;
         // intraDepthVariance=false: the structured fill computes per-sample means
         // directly from the raw depth sums (identical to variance.mean), so the
         // full num_bams × n_targets variance matrix (~1 GB on million-contig
@@ -4732,6 +4798,7 @@ static int rb_cmd_bin(int ac, char *av[]) {
   }
   }  // end else (non-cache feature construction)
   rb_phase("depth merge done");
+  apply_phase_thread_budget("graph");
   g_bin_recruit = has_depth && !no_recruit && rb_env_bin_recruit();
 
   verbose_message("Number of target contigs: %d of large (>= %d) and %d of "
@@ -4840,7 +4907,7 @@ static int rb_cmd_bin(int ac, char *av[]) {
   // cache (g_large_means/g_depth_raw cached, depth_matrix already ranked) so it
   // is skipped entirely.
   if (!from_cache) {
-  if ((!marker_seed_file.empty() || g_split_abundance ||
+  if ((!g_model_features.empty() || !marker_seed_file.empty() || g_split_abundance ||
        (g_bin_recruit && low_sample_coverage())) &&
       num_depth_samples >= 1) {
     g_large_means.assign((size_t)nobs * num_depth_samples, 0.0f);
@@ -4952,6 +5019,7 @@ static int rb_cmd_bin(int ac, char *av[]) {
                   (g_coverage_samples >= 3 ? " + Spearman" : ""),
                   getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
   if (g_coverage_samples >= 3) verbose_message("Calculated spearman for large contigs\n");
+  if (!g_model_features.empty()) rb_export_model_features(g_model_features);
 
   rb_phase("parse+sketch done");
   if (!from_cache) rb_seq_integrity_check("post-parse");
@@ -5069,6 +5137,7 @@ static int rb_cmd_bin(int ac, char *av[]) {
   }
 
   BinMap cls;
+  RbRecruitProfiles recruit_profiles;
   do {
     std::vector<size_t> mems;
     {
@@ -5101,9 +5170,13 @@ static int rb_cmd_bin(int ac, char *av[]) {
         verbose_message("Writing re-binning cache to %s [%.1fGb / %.1fGb]\n",
                         cache_save_file.c_str(), getUsedPhysMem(),
                         getTotalPhysMem() / 1024 / 1024);
-        if (rb_write_cache(cache_save_file, g, has_depth))
+        if (rb_write_cache(cache_save_file, g, has_depth)) {
           verbose_message("Cache written (%zu edges).\n", g.getEdgeCount());
-        else
+          if (!g_candidate_output_dir.empty()) {
+            std::ofstream ready(cache_save_file + ".ready");
+            ready << "complete\n";
+          }
+        } else
           cerr << "[Warn] failed to write cache: " << cache_save_file << "\n";
       }
 
@@ -5595,6 +5668,10 @@ static int rb_cmd_bin(int ac, char *av[]) {
       }
 
       // ── 4. Build incidence list ────────────────────────────────────────
+      if (!g_research_graph_input.empty() && !rb_research_import_graph(g, g_research_graph_input)) {
+        cerr << "[Error!] invalid research graph: " << g_research_graph_input << "\n";
+        return 1;
+      }
       // Clamp edgeScore to (0, 1-eps): Boost 1.66 cdf(chi_squared, x) throws when
       // x = -2*LOG(1-edgeScore) is non-finite (LOG(0) = -inf when edgeScore >= 1.0).
       static constexpr StoredDistance SSCR_MAX = 1.0f - 1e-6f;
@@ -5625,6 +5702,10 @@ static int rb_cmd_bin(int ac, char *av[]) {
       // maintaining a separate unordered_set (which cost ~2·|E| hash inserts).
       size_t n_connected = 0;
       for (size_t i = 0; i < nobs; ++i) if (!g.incs[i].empty()) ++n_connected;
+      if (!g_research_graph.empty() && !rb_research_export(g, g_research_graph)) {
+        cerr << "[Error!] failed to export research graph\n";
+        return 1;
+      }
 
       // g.sComp (raw composition similarity, 4·E bytes) has no reader left on the
       // production path now that edgeScore + incidence exist: LP, confidence and
@@ -5632,7 +5713,7 @@ static int rb_cmd_bin(int ac, char *av[]) {
       // earlier, before edgeScore.  Release it before LP to avoid carrying both
       // sComp + edgeScore (8·E) through propagation.  --certify re-derives
       // edgeScore from sComp, so keep it in that case.
-      if (!g_certify) std::vector<StoredDistance>().swap(g.sComp);
+      if (!g_certify && g_candidate_output_dir.empty()) std::vector<StoredDistance>().swap(g.sComp);
 
       // ── 5. Label propagation ───────────────────────────────────────────
       verbose_message("Starting Label Propagation. connected=%zu nobs=%d "
@@ -5652,7 +5733,12 @@ static int rb_cmd_bin(int ac, char *av[]) {
       // remains the original single seeded pass.
       int seed_ens_n = 0;
       if (const char *se = getenv("RABBIT_SEED_ENSEMBLE")) seed_ens_n = std::atoi(se);
-      if (seed_ens_n > 1) {
+      if (!g_research_labels.empty()) {
+        if (!rb_research_load(g_research_labels, membership)) {
+          cerr << "[Error!] invalid research labels: " << g_research_labels << "\n";
+          return 1;
+        }
+      } else if (seed_ens_n > 1) {
         const size_t E = g.getEdgeCount();
         std::vector<uint32_t> agree(E, 0);
         std::vector<char> was_positive(E, 0);
@@ -5713,10 +5799,21 @@ static int rb_cmd_bin(int ac, char *av[]) {
 
       // ── 6. Collect bins ────────────────────────────────────────────────
       for (size_t i = 0; i < nobs; ++i) {
-        if (!g.incs[i].empty())
+        if ((!g.incs[i].empty() || !g_research_labels.empty()) &&
+            membership[i] != std::numeric_limits<size_t>::max())
           cls[membership[i]].push_back(i);
       }
       mems = membership;
+      if (!g_candidate_output_dir.empty()) {
+        rb_export_candidates(g, cls, has_depth, g_candidate_output_dir, recruit_profiles);
+        // The coordinated ensemble gives the model the released graph budget.
+        // Keep its final native refinement within the candidate-stage budget.
+        if (!g_phase_thread_budget_file.empty()) {
+          numThreads=std::min(size_t(16),numThreads);
+          omp_set_num_threads((int)numThreads);
+          verbose_message("Phase thread budget: refinement = %zu\n",numThreads);
+        }
+      }
 
       // Stability certification (feature #6): perturb the tail on this reused
       // graph and score per-contig stability.  Runs last (it clobbers
@@ -5762,7 +5859,7 @@ static int rb_cmd_bin(int ac, char *av[]) {
     }
     rb_phase("  split: abundance");
     if (g_bin_recruit) {
-      recruit_unbinned_to_cores(c, min_bin_bp);
+      recruit_unbinned_to_cores(c, min_bin_bp, &recruit_profiles);
       rb_phase("  recruit: long+short post-split cores");
     }
     if (g_purify) {
@@ -5788,6 +5885,8 @@ static int rb_cmd_bin(int ac, char *av[]) {
     rb_phase("refinement start");
     do_refine(cls);
     rb_phase("refinement done");
+    if (!g_candidate_output_dir.empty())
+      rb_candidate_labels(g_candidate_output_dir + "/baseline.labels.i32", cls, min_bin_bp);
     verbose_message("Outputting bins\n");
     output_bins(cls);
   } else {

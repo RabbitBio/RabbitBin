@@ -1,0 +1,70 @@
+{
+  "timestamp_utc": "2026-10-30T16:24:20.927793+00:00",
+  "source_commit": "7d67e05dc3f8a75b31b51d8204f2ea1be15651ea",
+  "note": "Final working-tree snapshot, not a claim that every historical exploratory run used this exact code.",
+  "python": "3.13.12",
+  "platform": "Linux-4.18.0-513.24.1.el8_9.x86_64-x86_64-with-glibc2.28",
+  "dependencies": {
+    "numpy": "2.5.3",
+    "scipy": "1.18.1",
+    "scikit-learn": "1.9.1",
+    "faiss-cpu": "1.15.1",
+    "threadpoolctl": "3.7.0"
+  },
+  "source_sha256": {
+    "experiments/architecture_search_20261030/advanced.py": "74a9f7a9fc1033a623f9d91eb226959a2feabc2c6437801706e16e2f632bb1bc",
+    "experiments/architecture_search_20261030/baseline.py": "6e2eb34f5cda7f322c4fbaedcf45ea72a72b8f4e9d465890de26db7404e53393",
+    "experiments/architecture_search_20261030/block_model.py": "ef34d05145cc85d40c184156b84ed6a9d183a3005dd1548d59026bbc5e19cf2e",
+    "experiments/architecture_search_20261030/build_helpers.sh": "8adafb7f311fe87ddb11cc10bc13487554154a9841bf7f3463408ccc2121e7d8",
+    "experiments/architecture_search_20261030/data.py": "a237683645d97d7d40277aed2de3e764ce0cf496bc21d9b2a0ebdb11741e17e4",
+    "experiments/architecture_search_20261030/discriminative.py": "898fc8d9d882896fa2ce14715f2ae8717c197c2bd3bf899516810e85aa94baa5",
+    "experiments/architecture_search_20261030/edge_models.py": "20de433188a3c0d6757f085fefe3545f69bfe25391edaf4c653035b40f3e1f16",
+    "experiments/architecture_search_20261030/ensemble.py": "37fb3eef3c5b85f7e105cc00655a4ade0520abb9d4f4c21c799cec4d44f0300e",
+    "experiments/architecture_search_20261030/evaluate_selected.py": "7fac8eb3b2451e6daae2daf61bf182e4cc9ebe71076b7405bcb7fee65a121821",
+    "experiments/architecture_search_20261030/fast_markers.py": "609a98a5cc1d535e94f5781d2383a88ec61dafe94bc9419745a283ebb57c716f",
+    "experiments/architecture_search_20261030/k4_features.cpp": "9c891d5f8204bf066b7182ca5845ff43cd96e1dfd7f54b5cf6d5bfaf765109fb",
+    "experiments/architecture_search_20261030/models.py": "94b8bab46cfd98f9770605b4caca5de5c6a2fd2c690ad118c2e95edffd3dc7ef",
+    "experiments/architecture_search_20261030/native.py": "5b3bbe0b1c43fb56e56c98efa0ac4adc5a8d6b41269f232b0185f9927bf76be7",
+    "experiments/architecture_search_20261030/propagation.py": "b24d768174a20df484c352d52a62cb5bc85b1013985641efca7e63f305026264",
+    "experiments/architecture_search_20261030/recursive.py": "822e0f082b56e25253597e62bc9242747cde776a0292677f08a83deed037e8b0",
+    "experiments/architecture_search_20261030/requirements.txt": "12e6cdb2a69a3ebffed8348b174bb777f77ae3dd3e86093f37c88aa05e95bfea",
+    "experiments/architecture_search_20261030/run.py": "95f0edddd0e920e93b75c825e56314503b071010e6282cd2570096a7e56b2a38",
+    "experiments/architecture_search_20261030/seeded.py": "23914fd0fa837a9def9ea6efc0f9bd173879ca4116cc5fd6fd5c12b3a1781bc7",
+    "experiments/architecture_search_20261030/short_fragments.py": "22ef0e26f2ff537189cf2cc8a76afc8171042ede19f7eba8f36e3dba0a676cb6",
+    "experiments/architecture_search_20261030/soft_propagation.cpp": "9bbf414a8c41410584d2e1ba58c3cf68f90ec33591121f3fe170d439e1895637",
+    "experiments/architecture_search_20261030/summarize.py": "9181dc5ca5d79903c1f4ec148a94e4467939f8d0503cd4f73375321827c37cd5",
+    "experiments/architecture_search_20261030/test_models.py": "9b36c8bf37538bf930a4704cb7aab3e4fc53fcc80310aa9aa974aa9b08a02a05",
+    "experiments/architecture_search_20261030/verify_selected.py": "eba27938f307cb64a0a378deb19d8aab30515faf6137659a6d6c4aa44023f71f",
+    "experiments/architecture_search_20261030/wide.py": "37a7d420d2104bcfce1f5e822b6eec9b90affadea9315643c4b0a3ed69ea4ba1",
+    "src/impl/rb_fragment_depth.h": "0e0d4e0dcadb5fd49d2fe8163f4365538a2b882c3e9d2318f11e878d03e22671",
+    "src/impl/rb_research.cpp": "32b66007ab1a6d793a366981f90a3b157a356961d9960a39d4f14ea838fd6e4a",
+    "src/rabbit_depth.cpp": "4f5591daa2c687ad2d7bb095eeab27333035c41227d14f1072e3e2658c796954",
+    "src/rabbit_depth_fuse.h": "44bbeab572d3fe1237233591ab6dd96176814dc63d3ae7cd87b13d0c2fbaddf5",
+    "src/rabbitbin.cpp": "66a92aeacf172db1192673fa2431a504e6e0dbbd2fe12c494a9c606a52ffb9b2",
+    "test/CMakeLists.txt": "b6a64fc2106f690f72eba29432ee6d73c6f487b58f24deb069df6268c4838f21",
+    "test/test_fragment_depth.py": "c63fa50fb7ed6806872c232a5ff44d56699e34afe6d9e97bb25c8afbdfe3a631",
+    "test/test_research_io.py": "0d72c7d2c76dd9545138419d6157096286b6b6112f7b4a1ce2845cd012be1f72"
+  },
+  "binaries": {
+    "build/src/rabbitbin": "b0e0c67477cf715c5f6667bc17f6703f9ada00c6bf16826dfb81709b1b152e41",
+    "experiments/architecture_search_20261030/bin/rabbitbin-baseline": "858a65c94af65095c7c93c205b8b73a5a310cfc717dfab53b61b325371019183",
+    "experiments/architecture_search_20261030/bin/k4_features": "2a28c6ae03c3205fc300c60ca115ba4b57a8545e4a585df83b33e8dece286ccb",
+    "experiments/architecture_search_20261030/bin/soft_propagation.so": "7311393426e455a1febcd94cbabe46c3538168310480d0b7cdafcf0b02b3103c"
+  },
+  "verification": {
+    "ctest_passed": 15,
+    "ctest_total": 15,
+    "ctest_log": "/home/bigssd/zt/runs/rabbitbin_architecture_20261030/validation/ctest-final.log",
+    "ctest_log_sha256": "76474e7478f329a3d0cea6c4cc1c61322d3e1693458da4f8ae070fe49ede41dd",
+    "python_tests_passed": 11,
+    "python_command": "python -m unittest discover -s experiments/architecture_search_20261030 -p test_models.py",
+    "default_member_parity_datasets": 3,
+    "ensemble_replay_memberships": 6,
+    "diff_check_passed": true
+  },
+  "experiment_counts": {
+    "variants": 80,
+    "datasets": 3,
+    "quality_records_including_baseline": 243
+  }
+}

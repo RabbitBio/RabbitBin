@@ -1,0 +1,23 @@
+[
+  {
+    "dataset": "marine",
+    "pool_union_hq_genomes": 350,
+    "selected_hq": 341,
+    "lost_from_union": 9,
+    "scope": "gold-only diagnostic; union is not a valid nonoverlapping binning or achievable gain"
+  },
+  {
+    "dataset": "plant_associated",
+    "pool_union_hq_genomes": 97,
+    "selected_hq": 95,
+    "lost_from_union": 2,
+    "scope": "gold-only diagnostic; union is not a valid nonoverlapping binning or achievable gain"
+  },
+  {
+    "dataset": "strain_madness",
+    "pool_union_hq_genomes": 52,
+    "selected_hq": 50,
+    "lost_from_union": 2,
+    "scope": "gold-only diagnostic; union is not a valid nonoverlapping binning or achievable gain"
+  }
+]

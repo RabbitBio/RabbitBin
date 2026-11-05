@@ -1,0 +1,126 @@
+{
+  "stream_hash_scope": "all candidate payload bytes, excluding timing/report trailer and chunk framing",
+  "protocol": "isolated old/new seed-screen regression; prior generated seeds are used only here; not a runtime measurement",
+  "rows": [
+    {
+      "dataset": "marine",
+      "exact": true,
+      "results": {
+        "before": {
+          "command": [
+            "/home/bigssd/zt/runs/rabbitbin_performance_20261103/marker_exact/source_before/marker_seed",
+            "/home/bigssd/zt/cami2/marine/CAMI2_marine_GoldStandardAssembly.fasta",
+            "/home/bigssd/zt/runs/rabbitbin_performance_20261103/marker_exact/final/marine_cold_1/markers.tsv.seeds",
+            "/home/bigssd/zt/runs/rabbitbin_performance_20261103/marker_exact/candidate_regression_v2/marine_before",
+            "1000",
+            "8",
+            "2",
+            "--stream"
+          ],
+          "binary_sha256": "3947a06030ccc82a06aec4b165095e3472354b193a31119fa449f327f98b8ece",
+          "stream_sha256": "761d72e581e65461cdd630072c3eaebcebce305d930ea7a152754967b64c8077",
+          "stream_bytes": 33300516,
+          "candidate_regions": 86113,
+          "names_sha256": "323bedbd69e5b97c352fa4ec1a1a7780fba486f95f6fccb0ab864b840f15460a"
+        },
+        "after": {
+          "command": [
+            "/home/user_home/zt/Binning/RabbitBin/experiments/performance_20261031/bin/marker_seed",
+            "/home/bigssd/zt/cami2/marine/CAMI2_marine_GoldStandardAssembly.fasta",
+            "/home/bigssd/zt/runs/rabbitbin_performance_20261103/marker_exact/final/marine_cold_1/markers.tsv.seeds",
+            "/home/bigssd/zt/runs/rabbitbin_performance_20261103/marker_exact/candidate_regression_v2/marine_after",
+            "1000",
+            "8",
+            "2",
+            "--stream"
+          ],
+          "binary_sha256": "a908e112ad34256c1851f3b4afb91771475cc356e2d5fd8a9bafad7827dedbe6",
+          "stream_sha256": "761d72e581e65461cdd630072c3eaebcebce305d930ea7a152754967b64c8077",
+          "stream_bytes": 33300516,
+          "candidate_regions": 86113,
+          "names_sha256": "323bedbd69e5b97c352fa4ec1a1a7780fba486f95f6fccb0ab864b840f15460a"
+        }
+      }
+    },
+    {
+      "dataset": "plant_associated",
+      "exact": true,
+      "results": {
+        "before": {
+          "command": [
+            "/home/bigssd/zt/runs/rabbitbin_performance_20261103/marker_exact/source_before/marker_seed",
+            "/home/bigssd/zt/cami2/plant_associated/CAMI2_plant_associated_GoldStandardAssembly.fasta",
+            "/home/bigssd/zt/runs/rabbitbin_performance_20261103/marker_exact/final/plant_associated_cold_1/markers.tsv.seeds",
+            "/home/bigssd/zt/runs/rabbitbin_performance_20261103/marker_exact/candidate_regression_v2/plant_associated_before",
+            "1000",
+            "8",
+            "2",
+            "--stream"
+          ],
+          "binary_sha256": "3947a06030ccc82a06aec4b165095e3472354b193a31119fa449f327f98b8ece",
+          "stream_sha256": "23d618b357e649334aef8d0415fc97c136e63d7c70111bb20612b6fc33c497b2",
+          "stream_bytes": 9378021,
+          "candidate_regions": 23323,
+          "names_sha256": "2dde6e3e64be22987adf93aa6cb7409edcd9070d9ca9681947a59e65a9002e6b"
+        },
+        "after": {
+          "command": [
+            "/home/user_home/zt/Binning/RabbitBin/experiments/performance_20261031/bin/marker_seed",
+            "/home/bigssd/zt/cami2/plant_associated/CAMI2_plant_associated_GoldStandardAssembly.fasta",
+            "/home/bigssd/zt/runs/rabbitbin_performance_20261103/marker_exact/final/plant_associated_cold_1/markers.tsv.seeds",
+            "/home/bigssd/zt/runs/rabbitbin_performance_20261103/marker_exact/candidate_regression_v2/plant_associated_after",
+            "1000",
+            "8",
+            "2",
+            "--stream"
+          ],
+          "binary_sha256": "a908e112ad34256c1851f3b4afb91771475cc356e2d5fd8a9bafad7827dedbe6",
+          "stream_sha256": "23d618b357e649334aef8d0415fc97c136e63d7c70111bb20612b6fc33c497b2",
+          "stream_bytes": 9378021,
+          "candidate_regions": 23323,
+          "names_sha256": "2dde6e3e64be22987adf93aa6cb7409edcd9070d9ca9681947a59e65a9002e6b"
+        }
+      }
+    },
+    {
+      "dataset": "strain_madness",
+      "exact": true,
+      "results": {
+        "before": {
+          "command": [
+            "/home/bigssd/zt/runs/rabbitbin_performance_20261103/marker_exact/source_before/marker_seed",
+            "/home/bigssd/zt/cami2/strain_madness/CAMI2_strain_madness_GoldStandardAssembly.fasta",
+            "/home/bigssd/zt/runs/rabbitbin_performance_20261103/marker_exact/final/strain_madness_cold_1/markers.tsv.seeds",
+            "/home/bigssd/zt/runs/rabbitbin_performance_20261103/marker_exact/candidate_regression_v2/strain_madness_before",
+            "1000",
+            "8",
+            "2",
+            "--stream"
+          ],
+          "binary_sha256": "3947a06030ccc82a06aec4b165095e3472354b193a31119fa449f327f98b8ece",
+          "stream_sha256": "e9637a90c3465c0d55c5e83889ae934da30eead119ca9a55c548a0ef2e3a9558",
+          "stream_bytes": 28204701,
+          "candidate_regions": 65914,
+          "names_sha256": "4f9c89b3b515ff3a201824bbb99417f2a0dde2e467ee5ffcb6b9ca56ba859e96"
+        },
+        "after": {
+          "command": [
+            "/home/user_home/zt/Binning/RabbitBin/experiments/performance_20261031/bin/marker_seed",
+            "/home/bigssd/zt/cami2/strain_madness/CAMI2_strain_madness_GoldStandardAssembly.fasta",
+            "/home/bigssd/zt/runs/rabbitbin_performance_20261103/marker_exact/final/strain_madness_cold_1/markers.tsv.seeds",
+            "/home/bigssd/zt/runs/rabbitbin_performance_20261103/marker_exact/candidate_regression_v2/strain_madness_after",
+            "1000",
+            "8",
+            "2",
+            "--stream"
+          ],
+          "binary_sha256": "a908e112ad34256c1851f3b4afb91771475cc356e2d5fd8a9bafad7827dedbe6",
+          "stream_sha256": "e9637a90c3465c0d55c5e83889ae934da30eead119ca9a55c548a0ef2e3a9558",
+          "stream_bytes": 28204701,
+          "candidate_regions": 65914,
+          "names_sha256": "4f9c89b3b515ff3a201824bbb99417f2a0dde2e467ee5ffcb6b9ca56ba859e96"
+        }
+      }
+    }
+  ]
+}

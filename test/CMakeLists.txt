@@ -7,6 +7,20 @@ add_test(NAME test_silhouette COMMAND test_silhouette)
 add_executable(test_recruitment test_recruitment.cpp)
 add_test(NAME test_recruitment COMMAND test_recruitment)
 
+add_executable(test_fisher_cdf test_fisher_cdf.cpp)
+add_test(NAME test_fisher_cdf COMMAND test_fisher_cdf)
+
+add_executable(test_core_dots test_core_dots.cpp)
+add_test(NAME test_core_dots COMMAND test_core_dots)
+add_executable(test_label_history test_label_history.cpp)
+add_test(NAME test_label_history COMMAND test_label_history)
+if(HTSlib_FOUND)
+  add_executable(test_bgzf_cursor test_bgzf_cursor.cpp)
+  target_include_directories(test_bgzf_cursor PRIVATE ${HTSlib_INCLUDE_DIRS})
+  target_link_libraries(test_bgzf_cursor ${HTSlib_LIBRARIES})
+  add_test(NAME test_bgzf_cursor COMMAND test_bgzf_cursor)
+endif()
+
 add_executable(test_abundance_filter test_abundance_filter.cpp)
 add_test(NAME test_abundance_filter COMMAND test_abundance_filter)
 
@@ -25,6 +39,16 @@ add_test(NAME test_bam_aux COMMAND test_bam_aux)
 
 find_package(PythonInterp 3 QUIET)
 if(PYTHONINTERP_FOUND)
+  add_test(NAME test_candidates
+           COMMAND ${PYTHON_EXECUTABLE}
+                   ${CMAKE_CURRENT_SOURCE_DIR}/test_candidates.py
+                   ${CMAKE_BINARY_DIR}/src/rabbitbin
+                   ${CMAKE_BINARY_DIR}/test-candidates)
+  add_test(NAME test_research_io
+           COMMAND ${PYTHON_EXECUTABLE}
+                   ${CMAKE_CURRENT_SOURCE_DIR}/test_research_io.py
+                   ${CMAKE_BINARY_DIR}/src/rabbitbin
+                   ${CMAKE_BINARY_DIR}/test-research-io)
   add_test(NAME test_coverage_edges
            COMMAND ${PYTHON_EXECUTABLE}
                    ${CMAKE_CURRENT_SOURCE_DIR}/test_coverage_edges.py
@@ -37,6 +61,12 @@ if(PYTHONINTERP_FOUND)
                    ${CMAKE_BINARY_DIR}/test-abundance-filter-graph)
   find_program(SAMTOOLS_EXECUTABLE samtools)
   if(SAMTOOLS_EXECUTABLE AND DEFLATE_LIB)
+    add_test(NAME test_fragment_depth
+             COMMAND ${PYTHON_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/test_fragment_depth.py
+                     ${CMAKE_BINARY_DIR}/src/rabbitbin
+                     ${CMAKE_BINARY_DIR}/test-fragment-depth
+                     ${SAMTOOLS_EXECUTABLE})
     add_test(NAME test_bam_depth_equivalence
              COMMAND ${PYTHON_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/test_bam_depth_equivalence.py

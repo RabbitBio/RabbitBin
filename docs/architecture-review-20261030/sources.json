@@ -1,0 +1,133 @@
+{
+  "review_date": "2026-10-30",
+  "rabbitbin": {
+    "commit": "7d67e05dc3f8a75b31b51d8204f2ea1be15651ea",
+    "historical_baseline_commit": "bf9e1013941bf7864501e1ac771c77db73525d6e",
+    "historical_baseline_note": "Frozen paper_main_286_84_33 membership outputs were generated with an uncommitted audit/export patch on bf9e101; this is not a benchmark of current HEAD."
+  },
+  "sources": [
+    {
+      "repo": "liu-congcong/MetaCAT",
+      "sha": "5de573fbce0a6549010b07002e278620a7da22b9",
+      "date": "2026-09-22T10:12:41Z",
+      "url": "https://github.com/liu-congcong/MetaCAT/tree/5de573fbce0a6549010b07002e278620a7da22b9",
+      "files_sha256": {
+        "MetaCAT/__init__.py": "c8a4386ea33b9e7d3aa670c9e4c6a612f5eec7b32dfbf1f011574003fa9fe1fc",
+        "MetaCAT/abundance.py": "d93ba3bf056942c63fd5e48740a6344b39ea83ba6c2c6b01dc74ed3145cbd79d",
+        "MetaCAT/abundance_test.py": "09d6a49386052ab3f678a97487346ee7a2e6c45c8e7946a560df1aae1e6440b8",
+        "MetaCAT/affinity_model.py": "3572e4bb57055a2b8759ac93e17862d801116629d42afacb718666b1310f988d",
+        "MetaCAT/bam.py": "3324a0df083d904adf72cf80d3cfdacf28e4b6f4c4fa5b42c033543c9ef9b972",
+        "MetaCAT/benchmark_gt.py": "598ad160affbada30e52a132c96c648f97859d0c7429af9c896c5896387d6e3c",
+        "MetaCAT/benchmark_rw.py": "0a5d86c2cf21b205ad81f1c7cd055fb3ade4d0c4af9885fe1e0eb75df565495f",
+        "MetaCAT/c.py": "47c2881fe267b99610e86770cd9e3083028a444eaf23ccdad76aa4aa92bf7f26",
+        "MetaCAT/checkm2.py": "440924bd18f3eea19005414f20a23a5db59c4a1f7a8dbec83907adea6c54ccc7",
+        "MetaCAT/cluster.py": "6a6aeb9c65a7adefd0fe06caf388a04d592175e19ec04dc57cd34a01830d856d",
+        "MetaCAT/cluster2mapping.py": "5a79f430745e9cbbdf995a601df7b2ff9120b09e010a5dbc25ec0c2391b425d1",
+        "MetaCAT/color.py": "f842c5e9d89e7a2e0460ad50a0cafe7a92715d2b0157ee07f2db056f26080e86",
+        "MetaCAT/coverage.py": "5dbd5350138c43f8218600cf95bfabfe5519ebb421a3a712f47d19d1a9ac01a7",
+        "MetaCAT/coverage_model.py": "6813a1223b8c5ccd0223d24ee3207296c17c5937ec06fdbaf89a8e13323e7893",
+        "MetaCAT/fasta.py": "7a34182096a2ccd39f48b61306416eda5864791f9251da883cc6adc7157a8795",
+        "MetaCAT/fastani.py": "005f8f2890d4b9daf9688fc1960676915ea29dfd654cd42c7e3986850048dd31",
+        "MetaCAT/fraggenescan.py": "55c1a14600dbbcecbf558fe122fc3f13658b111b8e08b4dc18c5da3089752d41",
+        "MetaCAT/gtdbtk.py": "faeeeeade857e6fceb3b5eab90ae4e168cbfdc07b27c23e1ff4371e2a46b0406",
+        "MetaCAT/hmm.py": "cccfcbb2208ccde2e45251b190d8a2ba1d9ff94e19f619141e3bdac14b1be48b",
+        "MetaCAT/hook.py": "3e0b05e1d63d1274c968d16382a9fe86e10a5a262c415307239367d42fecefd9",
+        "MetaCAT/index_bam.py": "0b4a879528515e463739f4caaff5ba9bc36da7c688e929ac336323223475f3b6",
+        "MetaCAT/io_test.py": "9578acda80c1017a1dc1c1ac9b97466fadc88b005fd022ae76d3dcbaa2419b8e",
+        "MetaCAT/kmer.py": "3e58abd454233e61ccfd689495e6f943fd64c8451a8dc78ff2ddebc1d0b20ac6",
+        "MetaCAT/kmer_frequency_model.py": "a395a75dd889405401a2a165cc9c608506128ada431ada9de868730a2fd93b9d",
+        "MetaCAT/label_propagation.py": "059dd97306d7db6e8fdbf21daea068bc43180f5a1c1790d075bb8e42f9d5bedf",
+        "MetaCAT/mapping2cluster.py": "3f05147affc60fd4072e94bef7467a0638a9f7062c54300a2a08930eac902ff7",
+        "MetaCAT/marker.py": "93fc55aadf03cbd518c096846dfabd0d21b5a8dc75a04d2c98b01753cef86404",
+        "MetaCAT/mash.py": "94a5ed1d0704c40ef9045c07033eb78d0c6567f01fe59d533afb872cc05973be",
+        "MetaCAT/mwas.py": "8002ff195397f98927e0e34547b5731810bd64cbd50aa8d1b6cc49f179be7421",
+        "MetaCAT/plot_mwas.py": "b11a37b4964a600ae23d3e965656fbd72af97cb26a3f0f20c24b074e9d6fa042",
+        "MetaCAT/processbar.py": "65a9fdfd55fac465de7170eb84a0452e50cff3f955a7aef4ba3012e2eb88ed78",
+        "MetaCAT/representative.py": "652439956f30b3432f756adf8bac05524ab468471627a75c63cdeba1bd951618",
+        "MetaCAT/score_model.py": "5399be2866d9c2afb568da31cdda5fdb31c864a7d577628cc198c56993a37f31",
+        "MetaCAT/seed.py": "741f0f7c2597adac1067158cc8bd300b8badf7fde497784979fa198b3b28b658",
+        "MetaCAT/semi_supervised_model.py": "e51d2526ded5c2f01ece890b5c58f93a399c30cfa8fea658d761cc00c5e6e4b9",
+        "MetaCAT/skani.py": "ee6743f8fd45fba2e252656fb3c4d21f07956acb3c7db2f66611fcb371b40f29",
+        "MetaCAT/swdpgmm_cpu.py": "22718dfcdcf9ef5235b40850f6e49bd7585713eee4a541ae8abb1a5f298bff6a",
+        "MetaCAT/swdpgmm_gpu.py": "c8e46e1f6ecbaaaec71e4c0d6430febb1a8cdd3ec068dd891624fceaa88dd994",
+        "MetaCAT/variant.py": "c0dcde9d3557bd5fe9c36595617b508faf177930abb170739525c0e71a7cde9a",
+        "README.md": "7b19ef4fc535aa801bd86c3bd658e4a2f5abbdf28bd0f0e6a26b8e1e79fd7f5e"
+      }
+    },
+    {
+      "repo": "LorMeBioAI/DecBin",
+      "sha": "1b17670a7752c4415240801541de81e7cb567148",
+      "date": "2026-07-25T06:59:14Z",
+      "url": "https://github.com/LorMeBioAI/DecBin/tree/1b17670a7752c4415240801541de81e7cb567148",
+      "files_sha256": {
+        "README.md": "44761fe7f7b7eafb9b25ccc745937cae024738d3e116ad0287c2a93b06f68693",
+        "decbin/__init__.py": "10e15c44e2daeaa027fd274bbd3be58afdcd181816c8a0844c776245eeee2969",
+        "decbin/dec_train.py": "857d6d7d02f0fe02797edc875260ad2059d149abbd77217795b2034d06e10462",
+        "decbin/mbcclr_utils/__init__.py": "7937f6f62271c5e309cb225b0326b490fc6881e439cfd5addd0f7c26474ba3af",
+        "decbin/mbcclr_utils/runners_utils.py": "84c4b18232ff9bee1c18e0a1dcbf20a25e8e2c387fa58cb30f030e8a108648f9",
+        "decbin/pipelines.py": "082315dfd23294e9ffcd9922f98f4dde0ab980a106d6de8f9ad1a45da3b5a0f4",
+        "decbin/vae_dec/DEC.py": "80cc8d44ed2cb9bb9df0171c970179e80906f096e06d42e4d3fc9cce5569104a",
+        "decbin/vae_dec/__init__.py": "360756b295bcee9b0be0ab4088721deb1fbaad33de601bb60a641d89a0e3e23f",
+        "decbin/vae_dec/ae_utils.py": "a8aae3c23bed6e2aaf8803610ca5a21b6a7e08fdc94f05a86fbdc79da2fdc5dd",
+        "decbin/vae_dec/dec_utils.py": "19635fe311a9639092362d00c001ac63574da729c0104463dcd326af964b9bac",
+        "decbin/vae_dec/eval.py": "f561f7904d654526ba3410c141ba8bab5b99f0f56ee6f950c57b0ff6cc87aa48",
+        "decbin/vae_dec/hyper_params.json": "938330b5ebb7f9704c64957895967cd7889fdbafa346d960053ee6759ad4f198",
+        "decbin/vae_dec/metrics.py": "50b59e13eab94bc9dd448d28186f99ecdbabdb10f1cab1be4cb1dc0f8c93ccb2",
+        "decbin/vae_pretrain.py": "f0d28bb0066ad3bf6adf21ffccd277885b4f18d221b0a0171406f01adcd6999a",
+        "setup.py": "fe17f2129f0bd1a16ceefa3c029be5de73a912f9efcef538d8ba1a3d68754d5a"
+      }
+    },
+    {
+      "repo": "liu-congcong/MetaDecoder",
+      "sha": "f0b4d33c6fcb92b2b5c3861795837319c7003302",
+      "date": "2026-08-05T08:55:39Z",
+      "url": "https://github.com/liu-congcong/MetaDecoder/tree/f0b4d33c6fcb92b2b5c3861795837319c7003302",
+      "role": "Mechanistic comparison with MetaCAT predecessor; no new CAMI2 benchmark or accuracy ranking claimed.",
+      "files_sha256": {
+        "README.md": "c7beb412ddda47105e0516622d190936724bc38f0de6eb77bf6cedf6a72be0da",
+        "metadecoder/__init__.py": "04cf996068dcd91376bef5eb9e329b1085f339a76ec4f9fa120d03535753a75b",
+        "metadecoder/bam.py": "c2dc48d100e5038f704453ce3a78901d7e9fed9fb3c1b465dbd68c0c09708e54",
+        "metadecoder/c.py": "8a01ba7edd78f49f2d8d8583596ce0edb7c7bf731cfdfa080e5a420a95e891c5",
+        "metadecoder/coverage_model.py": "c7e1425e9d4e33e248f6cd7cadbf432b17e0c64cf298f802f1308742438ec873",
+        "metadecoder/detect_permission.py": "bcc65a16b9ac4cd76c250fb76928f78565e1acb05a08e715ea0fe7f976a1ac74",
+        "metadecoder/dirichlet_process_gaussian_mixture.py": "8b1a7f9ead834281e8cb67cde3252c516a04c3504e9a480d4cd1c6f533ad4a05",
+        "metadecoder/dirichlet_process_gaussian_mixture_gpu.py": "3a859eb6aae6b5b32fa3fa7959494707c1ca34e2854823141e36835569cecffb",
+        "metadecoder/fasta_utility.py": "69c9f540227c97a166e3c403d5b00a9ed0b66f606994dc288f5a67a35d75f2bb",
+        "metadecoder/hook.py": "3089b92cc06fe5a159679db3b6d44eeeee23dbd424d7b61a2806cf4ef734829b",
+        "metadecoder/isolation_forest.py": "649462fb8d3c6a509947cbee88618d1c708c6d10c8c7ac55a733ecb20ff732e0",
+        "metadecoder/kmer_frequency_model.py": "ed25622647f087ecd7d1739ea64584ba9f35a0ef46dbdd0e456459d1fce524f5",
+        "metadecoder/make_file.py": "d155193f1b1e7e26361d3fa84ed4519548a978a3f86667002d421c74e7990484",
+        "metadecoder/metadecoder_cluster.py": "e8d385519452ecafe02e1e4c47e104f9292f1149494a7d7d1a7501785f9c2bae",
+        "metadecoder/metadecoder_coverage.py": "1ebd1316d409bb9b0c0b0c3146e43e757c0a94882a864069a78339b8091097a4",
+        "metadecoder/metadecoder_seed.py": "82c6859937af89ce9efad6dcefc75b87457f26393d8cf6a39fbfef0a1cc487ea",
+        "metadecoder/plot.py": "f0ffb660fccb6c7901961aa3658274077a0fd7188705bd9cfdb2dbd16ad1d477",
+        "metadecoder/run_subprocess.py": "66b9a27fe9d9e0415d3f74b708617279f062ff177f75cf6040316e10ca639089",
+        "metadecoder/seed_selection.py": "70f7b7dbe4efcff1cce577406074975531637d3326b6990ec4ebec1c378135cb"
+      }
+    }
+  ],
+  "decbin_paper": {
+    "doi": "10.1093/bib/bbag571",
+    "requested_url": "https://academic.oup.com/bib/article/27/5/bbag571/8915111",
+    "fulltext_url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC13662220/",
+    "retrieved_xml_url": "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13662220/fullTextXML",
+    "xml_sha256": "1c3a02ce37e622c5cf6f078961bc3de5748801c8ebece179af51665b79c366e0"
+  },
+  "decbin_wheel": {
+    "path": "dist/decbin-0.0.1-py3-none-any.whl",
+    "sha256": "fb557c2315e24ce2945d0ecbb2f57ea1426f193a37b3ca4f11d7b49a44ff8f51",
+    "checked_equal_to_source": [
+      "decbin/vae_dec/dec_utils.py",
+      "decbin/vae_dec/DEC.py",
+      "decbin/dec_train.py",
+      "decbin/vae_dec/ae_utils.py"
+    ]
+  },
+  "historical_metacat": {
+    "version": "1.0.6",
+    "commit": "548213c2eb39428913a8f0d9a1fa6022726d306b",
+    "threads": 128,
+    "quality_table": "../../MetaCAT/benchmark_cami2/comparison.tsv"
+  },
+  "access_note": "Web connector was unavailable (401); public GitHub REST/raw endpoints and Europe PMC full text were retrieved directly. No third-party executable was run."
+}
