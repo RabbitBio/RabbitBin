@@ -1,6 +1,35 @@
 # Marker performance and accuracy
 
-## Shared workers on CAMI2
+## Interleaved BAM reads on CAMI2
+
+Build `cec5c08` schedules byte ranges from different BAM files together.
+It keeps the boundaries and the merge order within each file. This spreads
+concurrent reads across files without assigning a fixed worker count to a BAM.
+
+The times below are the mean of two end-to-end cold-input runs in seconds.
+The default includes fresh marker extraction. All builds used 64 threads,
+seed 42, a 1,000 bp input floor and a 200,000 bp inclusive bin floor.
+The build used GCC 8.5, Release mode and `RABBITBIN_NATIVE_ARCH=OFF`.
+
+| CAMI2 | Control | Default | Default overhead | Control HQ | Default HQ |
+|---|---:|---:|---:|---:|---:|
+| Marine | 7.656 | 10.817 | +41.3% | 286 | 341 |
+| Plant Associated | 10.904 | 12.241 | +12.3% | 84 | 96 |
+| Strain Madness | 21.214 | 22.397 | +5.6% | 33 | 51 |
+| Total | 39.774 | 45.454 | +14.3% | 403 | 488 |
+
+Compared with the shared-worker build (`bf65a14`), the combined default
+time changed from 50.263 to 45.454 seconds (-9.6%). On Plant Associated
+the default's mean kernel CPU time changed from 221.9 to 32.9 CPU seconds.
+These timings depend on filesystem and storage behaviour. The sample is small.
+
+The [individual runs](marker-cold.tsv) started with zero resident FASTA
+and BAM pages and a separate empty marker cache. Per mode, membership
+and AMBER per-bin tables matched `72ab079` and `bf65a14` byte for byte.
+The bin summaries matched after excluding file paths. Marker hits matched
+after excluding the executable-specific cache header.
+
+## Earlier shared-worker measurements on CAMI2
 
 The portable build of `bf65a14` uses a shared input queue and OpenMP tasks
 for independent partitions and model fits. Each time is the mean of two
