@@ -1,5 +1,6 @@
 """Regression tests for buffered FASTA parsing and streamed HMM confirmation."""
 
+import json
 import os
 import struct
 import subprocess
@@ -13,11 +14,16 @@ HERE = Path(__file__).resolve().parent
 
 class MarkerStreamTests(unittest.TestCase):
     def test_hmm_sequence_scores_and_thread_local_mode(self):
-        # A fresh process loads the owned backend before PyHMMER. Compare
-        # against ordinary alignment-producing searches on the same library.
+        # The private score and alignment paths share SIMD kernels. Also
+        # run a separate process with the unmodified PyHMMER installation.
         code = """
+import json,sys
 from concurrent.futures import ThreadPoolExecutor
-from hmm_backend import pyhmmer,search_scores,_set_score_only
+stock = sys.argv[1] == 'stock'
+if stock:
+    import pyhmmer
+else:
+    from hmm_backend import pyhmmer,search_scores,_set_score_only
 from markers import profile_database
 hmms,thresholds,_=profile_database()
 amino=pyhmmer.easel.Alphabet.amino()
@@ -33,6 +39,8 @@ def check(p):
     pipe=pyhmmer.plan7.Pipeline(amino,T=cutoff,incT=cutoff,Z=1)
     hits=pipe.search_hmm(hmm,block)
     expected=[(h.name,h.score,bool(h.reported)) for h in hits]
+    if stock:
+        return expected
     for hit in hits:
         for domain in hit.domains:
             assert domain.alignment.target_sequence is not None
@@ -40,8 +48,11 @@ def check(p):
         pipe.clear()
         assert search_scores(pipe,hmm,block,full,strict)==expected, (p,full,strict)
         assert _set_score_only(0)==0
+    return expected
 with ThreadPoolExecutor(max_workers=4) as pool:
-    list(pool.map(check,range(len(hmms))))
+    print(json.dumps(list(pool.map(check,range(len(hmms))))))
+if stock:
+    sys.exit(0)
 try:
     search_scores(None, None, None)
 except AttributeError:
@@ -56,7 +67,26 @@ else:
             OMP_NUM_THREADS="1",
             MALLOC_ARENA_MAX="2",
         )
-        subprocess.run([sys.executable, "-c", code], env=environment, check=True, timeout=120)
+
+        def results(mode):
+            raw = subprocess.check_output(
+                [sys.executable, "-c", code, mode], env=environment, timeout=120
+            )
+            return json.loads(raw)
+
+        stock = results("stock")
+        private = results("private")
+        self.assertEqual(len(stock), len(private))
+        for profile, (reference, observed) in enumerate(zip(stock, private)):
+            with self.subTest(profile=profile):
+                self.assertEqual(len(reference), len(observed))
+                for (name, score, flag), (got_name, got_score, got_flag) in zip(
+                    reference, observed
+                ):
+                    self.assertEqual((name, flag), (got_name, got_flag))
+                    # Wheels may use different compiler flags. Compare the
+                    # exact score consumed by marker assignment across builds.
+                    self.assertEqual(round(score, 1), round(got_score, 1))
 
     def test_exact_seed_index_over_full_key_space(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -162,6 +192,10 @@ int main(int argc,char**argv) {
             "iupac_ambiguous": "RYSWKMBDHV" * 300,
             "too_short": coding[:999],
         }
+        # Force several independent tasks and repeat the same hits beyond
+        # a packed 1024-word chunk boundary on both sides of ambiguous codons.
+        for i in range(24):
+            sequences[f"chunk{i}"] = "GCT" * 1023 + "NNN" + coding[3:] + "GCT" * 1150
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             assembly = root / "assembly.fa"
@@ -189,7 +223,7 @@ int main(int argc,char**argv) {
                     "--output",
                     str(output),
                     "--threads",
-                    "4",
+                    "6",
                 ]
                 if mode == "serial":
                     command += ["--serial-hmm", "--fresh-hmm"]
@@ -207,6 +241,9 @@ int main(int argc,char**argv) {
                     command, env=environment, capture_output=True, check=True, timeout=30
                 )
                 outputs.append(output.read_bytes())
+                report = json.loads(Path(str(output) + ".json").read_text())
+                self.assertGreater(report["unique_candidates"], 0)
+                self.assertLess(report["unique_candidates"], report["candidate_regions"])
             self.assertEqual((root / "load.txt").read_text().strip(), "0")
             for output in outputs[1:]:
                 self.assertEqual(outputs[0], output)
@@ -228,6 +265,8 @@ int main(int argc,char**argv) {
             self.assertNotIn("ambiguous", observed)
             self.assertNotIn("iupac_ambiguous", observed)
             self.assertNotIn("too_short", observed)
+            for i in range(24):
+                self.assertIn(marker_hash[hmm.accession], observed[f"chunk{i}"])
 
 
 if __name__ == "__main__":

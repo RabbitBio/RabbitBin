@@ -427,7 +427,7 @@ struct CompareEdge {
 };
 
 void promote_singleton_bins(BinMap &cls);
-void output_bins(BinMap &cls);
+void output_bins(BinMap &cls, bool ordered = false);
 // Cache mode I/O (impl/rb_cache.cpp). rb_write_cache snapshots the post-graph
 // state; rb_load_cache restores it into the globals + the graph staging arrays.
 bool rb_write_cache(const std::string &path, const Graph &g, bool has_depth);

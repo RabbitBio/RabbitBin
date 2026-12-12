@@ -9,12 +9,25 @@ import ensemble
 import kernels
 import models
 import numpy as np
-from prepare import prepare, prepare_composition
+from prepare import load_markers, prepare, prepare_composition
 
 HERE = Path(__file__).resolve().parent
 
 
 class KernelTests(unittest.TestCase):
+    def test_sparse_marker_table_follows_native_order(self):
+        data = {"names": np.array(["no_hit", "b", "a"])}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "markers.tsv"
+            path.write_text("a\t119\nb\t0\t12\na\t7\t7\nabsent\t3\n")
+            load_markers(path, data)
+            expected = np.zeros((3, 120), np.uint8)
+            expected[1, [0, 12]] = expected[2, [7, 119]] = 1
+            np.testing.assert_array_equal(data["markers"], expected)
+            path.write_text("")
+            load_markers(path, data)
+            self.assertFalse(data["markers"].any())
+
     def test_candidate_rows_keep_exact_ids_and_duplicate_positions(self):
         import faiss
         import fast_models

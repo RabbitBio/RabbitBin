@@ -239,7 +239,6 @@ def prepare(directory, threads=8, composition_tables=None, preprojected=None):
         fragments=fragments,
         fragment_lengths=fragment_lengths,
         parents=np.array(parents, np.int32),
-        markers=np.zeros((len(names), 120), np.uint8),
     )
     stages["noise"] = time.monotonic() - fragment_done
     return data, dict(
@@ -254,12 +253,15 @@ def prepare(directory, threads=8, composition_tables=None, preprojected=None):
 
 
 def load_markers(path, data):
-    lookup = {name: i for i, name in enumerate(data["names"])}
-    marker = np.zeros((len(lookup), 120), np.uint8)
+    # Only contigs with hits need a dictionary entry. Allocate the dense
+    # matrix once, in native row order, for the merge and selection kernels.
+    hits = {}
     with Path(path).open() as f:
         for line in f:
             fields = line.rstrip().split("\t")
-            i = lookup.get(fields[0])
-            if i is not None:
-                marker[i, list(map(int, fields[1:]))] = 1
+            hits.setdefault(fields[0], []).extend(map(int, fields[1:]))
+    marker = np.zeros((len(data["names"]), 120), np.uint8)
+    for i, name in enumerate(data["names"]):
+        for group in hits.get(name, ()):
+            marker[i, group] = 1
     data["markers"] = marker

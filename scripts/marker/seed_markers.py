@@ -45,9 +45,11 @@ def build_seeds(hmms, output, alternatives=True):
         # Integer operations preserve exactly the original five-residue seeds.
         ordered = np.sort(words, axis=1)
         valid = np.count_nonzero(np.diff(ordered, axis=1), axis=1) >= 2
-        keys = words[valid] @ powers
-        rows.append(np.column_stack((keys, np.full(len(keys), p, np.uint32), positions[valid] + 4)))
-    rows = np.unique(np.concatenate(rows), axis=0)
+        # Sort one numeric key per seed in the same lexicographic order as
+        # (word, profile, position). Avoid a structured three-column sort.
+        keys = (words[valid] @ powers).astype(np.uint64)
+        rows.append((keys << 32) | (p << 16) | (positions[valid] + 4))
+    rows = np.unique(np.concatenate(rows))
     background = np.asarray(
         pyhmmer.plan7.Background(pyhmmer.easel.Alphabet.amino()).residue_frequencies
     )
@@ -74,8 +76,9 @@ def build_seeds(hmms, output, alternatives=True):
         packed = np.empty(
             len(rows), dtype=[("key", "<u4"), ("profile", "<u2"), ("position", "<u2")]
         )
-        for i, name in enumerate(packed.dtype.names):
-            packed[name] = rows[:, i]
+        packed["key"] = rows >> 32
+        packed["profile"] = (rows >> 16) & 0xFFFF
+        packed["position"] = rows & 0xFFFF
         f.write(packed.tobytes())
     return len(rows)
 
@@ -109,9 +112,16 @@ def run(
     prepared = time.monotonic()
     screen_threads = max(1, threads // 3) if stream else threads
     initial_hmm_threads = max(1, threads - screen_threads) if stream else threads
+    if stream and load_file is not None:
+        # The coordinated runner also has BAM work ready. Let it borrow the
+        # spare slots while the reader and HMM workers drain the stream in
+        # parallel. At EOF the HMM queue can use the entire marker budget.
+        initial_hmm_threads = min(initial_hmm_threads, screen_threads)
     permits = threading.Semaphore(initial_hmm_threads)
     amino = pyhmmer.easel.Alphabet.amino()
-    aliases = {}
+    # Only repeated proteins need an alias list. Keep the profile implicit
+    # in the outer index to avoid a tuple and a list per singleton.
+    aliases = [{} for _ in hmms]
     unique = [{} for _ in hmms]
     pending = [[] for _ in hmms]
     residues = [0] * len(hmms)
@@ -132,7 +142,11 @@ def run(
         if load_file is None:
             return
         outstanding = {job for job in outstanding if not job.done()}
-        load = min(threads, (screen_threads if screening else 0) + len(outstanding))
+        # Queued futures waiting on the semaphore do not use a CPU slot.
+        if screening:
+            load = screen_threads + min(initial_hmm_threads, len(outstanding))
+        else:
+            load = min(threads, len(outstanding))
         if load != previous_load:
             temporary = load_file.with_suffix(".tmp")
             temporary.write_text(str(load) + "\n")
@@ -189,15 +203,23 @@ def run(
         pending[p] = []
         residues[p] = 0
 
-    def accept(p, seq, pool):
+    # The scanner emits only canonical uppercase residues and X. Derive
+    # the byte mapping from the loaded alphabet and deduplicate before
+    # constructing a PyHMMER object. The serial diagnostic already has one.
+    symbols = amino.symbols.encode("ascii")
+    digitize = bytes.maketrans(symbols, bytes(range(len(symbols))))
+
+    def accept(p, name, key, pool, seq=None):
         profile_counts[p] += 1
-        key = bytes(seq.sequence)
-        name = seq.name.decode() if isinstance(seq.name, bytes) else seq.name
-        if key in unique[p]:
-            aliases[p, unique[p][key]].append(name)
+        primary = unique[p].get(key)
+        if primary is not None:
+            if primary not in aliases[p]:
+                aliases[p][primary] = [primary]
+            aliases[p][primary].append(name)
         else:
             unique[p][key] = name
-            aliases[p, name] = [name]
+            if seq is None:
+                seq = pyhmmer.easel.DigitalSequence(amino, name=name, sequence=key)
             pending[p].append(seq)
             residues[p] += len(seq)
             # Bound work by profile length as well as target residues. Large
@@ -250,10 +272,7 @@ def run(
                         raise RuntimeError("invalid marker batch records")
                     for i in range(0, len(lines), 2):
                         profile, name = lines[i][1:].split(b":", 1)
-                        seq = pyhmmer.easel.TextSequence(
-                            name=name.decode(), sequence=lines[i + 1].decode()
-                        ).digitize(amino)
-                        accept(int(profile), seq, pool)
+                        accept(int(profile), name.decode(), lines[i + 1].translate(digitize), pool)
                     publish_load(True)
                 report = json.loads(process.stdout.readline())
                 status = process.wait()
@@ -283,8 +302,11 @@ def run(
                     continue
                 with pyhmmer.easel.SequenceFile(str(path), digital=True, alphabet=amino) as source:
                     for seq in source:
-                        accept(p, seq, pool)
+                        name = seq.name.decode() if isinstance(seq.name, bytes) else seq.name
+                        accept(p, name, bytes(seq.sequence), pool, seq)
         screened = time.monotonic()
+        unique_count = sum(map(len, unique))
+        unique.clear()
         # Schedule expensive partial chunks first to reduce the final tail.
         for p in sorted(
             range(len(hmms)), key=lambda p: hmms[p].M * sum(map(len, pending[p])), reverse=True
@@ -326,7 +348,7 @@ def run(
             profile_timings[p]["candidates"] += count
             profile_timings[p]["seconds"] += seconds
             for primary, marker, score in hits:
-                for name in aliases[p, primary]:
+                for name in aliases[p].get(primary, (primary,)):
                     if name not in best or (score, -p) > (best[name][1], -best[name][2]):
                         best[name] = (marker, score, p)
     confirmed = time.monotonic()
@@ -348,7 +370,7 @@ def run(
         marker_contigs=len(marker_map),
         gold_used=False,
         alternatives=alternatives,
-        unique_candidates=sum(map(len, unique)),
+        unique_candidates=unique_count,
         seeds_sha256=hashlib.sha256(Path(seeds).read_bytes()).hexdigest(),
         profile_database_sha256=hashlib.sha256((METACAT / "markers.gz").read_bytes()).hexdigest(),
         hmm_backend_manifest_sha256=hashlib.sha256(
@@ -376,6 +398,7 @@ if __name__ == "__main__":
     p.add_argument("--assembly", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--threads", type=int, default=32)
+    p.add_argument("--cache-dir", type=Path, help=argparse.SUPPRESS)
     p.add_argument("--seeds", type=Path)
     p.add_argument("--load-file", type=Path, help=argparse.SUPPRESS)
     p.add_argument("--consensus-only", action="store_true")
@@ -406,16 +429,34 @@ if __name__ == "__main__":
     args = p.parse_args()
     if args.hmm_work_limit < 0:
         p.error("HMM work limit must not be negative")
-    run(
-        args.assembly,
-        args.output,
-        args.threads,
-        args.seeds,
-        not args.consensus_only,
-        not args.serial_hmm,
-        not args.fresh_hmm,
-        args.hmm_work_limit,
-        args.full_hmm_alignments,
-        args.strict_hmm,
-        args.load_file,
-    )
+
+    def extract():
+        return run(
+            args.assembly,
+            args.output,
+            args.threads,
+            args.seeds,
+            not args.consensus_only,
+            not args.serial_hmm,
+            not args.fresh_hmm,
+            args.hmm_work_limit,
+            args.full_hmm_alignments,
+            args.strict_hmm,
+            args.load_file,
+        )
+
+    if args.cache_dir is None:
+        extract()
+    else:
+        from marker_cache import cached_extraction
+
+        if (
+            args.seeds
+            or args.consensus_only
+            or args.serial_hmm
+            or args.fresh_hmm
+            or args.full_hmm_alignments
+            or args.hmm_work_limit != p.get_default("hmm_work_limit")
+        ):
+            p.error("diagnostic extraction modes require a fresh marker run")
+        cached_extraction(args.cache_dir, args.assembly, args.output, args.strict_hmm, extract)

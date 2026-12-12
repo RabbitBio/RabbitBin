@@ -8,10 +8,12 @@ and dependencies.
 ## Build once
 
 Start in the repository root with a [source build](../../README.md#installation)
-of the current branch. Use `--rabbitbin PATH` if the executable is outside
-`build/src/rabbitbin`. The helper programs were tested on Linux x86-64 with
+of the current branch. The helper programs were tested on Linux x86-64 with
 Python 3.12, GCC, OpenMP, CMake, GNU patch and GNU time at `/usr/bin/time`.
-Build on the target CPU because the helpers use `-march=native`.
+The default build uses portable compiler flags. On x86-64 the HMM backend
+uses SSE2. The scanner checks for AVX2 and AVX-512 at runtime and supplies
+a scalar implementation. The native bin command also works without the
+marker environment when the flag is absent.
 
 ```bash
 python3.12 -m venv scripts/marker/venv
@@ -26,13 +28,60 @@ The builders verify SHA-256 checksums. The private HMMER libraries, reference
 files and native helpers stay under `scripts/marker/bin/`. No system HMMER
 installation is changed. The installed reference works offline.
 
+The executable in `build/src/` finds this directory relative to its own
+location. For a different build layout or an installed binary, set
+`RABBITBIN_MARKER_HOME` to the absolute path of this built `scripts/marker`
+directory. The launcher looks for `venv/bin/python` there and otherwise
+uses `python3` from the environment.
+
 ## Run
 
-Supply an uncompressed FASTA with unique sequence names, one coordinate-sorted
-BAM per sample mapped against that assembly, and a **new** output directory.
-Use the [RabbitBin BAM list format](../../README.md#input-requirements).
-The model needs at least one matched contig of 5,000 bp or longer to estimate
-noise from its two halves. The thread setting must be at least four.
+Use the usual output prefix and either `--bam-list` or `--bam`. Supply an
+uncompressed FASTA with unique sequence names and one coordinate-sorted
+BAM per sample aligned against that assembly. See the
+[RabbitBin input format](../../README.md#input-requirements). At least
+one matched contig must be 5,000 bp or longer for estimating noise from
+its halves. Use four or more threads.
+
+```bash
+build/src/rabbitbin bin --assembly assembly.fa --bam-list bam.list \
+    --threads 16 --output results/out --marker
+```
+
+The selector sends one integer label per contig back to the same native
+process. Its regular writer emits `results/out.members.tsv` (including
+`TotalDepth`) and `results/out.bins.tsv`. Add `--bin-fasta` for sequences
+or `--bioboxes` for CAMI output. The temporary working directory is removed
+afterward. Marker mode defaults to seed 42, accepts an explicit `--seed`,
+and uses a fixed inclusive minimum of **200,000 bp**. The separate
+`--markers FILE` option is for the existing QC and refinement modes.
+
+### Reusing features
+
+The first run computes hits from this assembly with the HMMs under
+`bin/reference/`. RabbitBin stores only the contig-to-marker table and
+validation hashes under `$XDG_CACHE_HOME/rabbitbin/markers/` (normally
+`~/.cache/rabbitbin/markers/`). Use `--marker-cache-dir DIR` to choose another
+location. `--no-marker-cache` bypasses both lookup and saving.
+
+File metadata helps rule out a hit quickly. Reuse requires a full SHA-256
+check of the assembly, matching reference and implementation fingerprints,
+and an intact table. Replacing a file, moving it to another filesystem,
+or rebuilding the backend can trigger a fresh extraction. The cache is
+disposable. Every invocation rescans the BAMs, builds the graph, creates
+candidate partitions and reruns selection. The cache contains no bin
+assignments or reference genome labels. Keep the directory private because
+the table includes contig names.
+
+The log reports whether hits were computed or reused, how much wall time the
+stage took, how long the merge waited for it, and the time to load the table.
+A zero wait can still accompany CPU contention with the BAM scan.
+
+### Retaining the diagnostic files
+
+To keep the intermediate partitions and timing report, run the Python
+entry point with a **new** directory. It recomputes hits unless you supply
+`--marker-cache-dir DIR`. Use `--rabbitbin PATH` for a nonstandard build.
 
 ```bash
 scripts/marker/venv/bin/python scripts/marker/run_pipeline.py \
@@ -77,20 +126,24 @@ and cannot be attributed to marker hits alone.
 
 ## Performance and checks
 
-The [benchmark report](../../docs/marker-benchmark.md) gives timings against
-both original branches, RabbitBin AMBER scores and the limits of the transfer
-check on CAMI3 Toy Human Gut.
+See the [current measurements](../../docs/marker-performance.md) for fresh and
+repeated runs. The [initial benchmark](../../docs/marker-benchmark.md) also
+compares the original marker branch and describes a transfer check on CAMI3.
 
 One BAM scan provides both whole-contig and half-contig depth. The native
 partitions share a graph and recruitment profiles. Screening and HMM confirmation
 overlap with BAM processing, and the scan can use idle HMM workers between
 shards. The statistical models share their first iteration and compute
-probabilities in bounded blocks. Each new invocation recomputes the marker map
-and candidate partitions.
+probabilities in bounded blocks. A compact bitmap rejects absent five-residue
+words before reading their positions. HMM scoring overlaps the first delete
+recurrence with match and insert calculations. It keeps one rolling backward
+row for posterior expectations and reuses completed forward rows. Repeated
+trace cells cache cumulative probabilities within a single region. Every
+sample still draws its own random numbers.
 
 The sequence-score backend skips unused alignment displays. On x86, its default
 scoring mode flushes subnormal floating-point values to zero on HMM workers and
-restores the previous floating-point mode on return. Add `--strict-hmm` to keep
+restores the previous floating-point mode on return. Add `--strict-hmm` to the Python runner to keep
 the original subnormal handling when checking a new sample. Scores close to a
 cutoff could give different decisions. Use separate output directories to
 compare `markers.tsv` and `final.members.tsv`.

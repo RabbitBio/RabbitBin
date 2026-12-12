@@ -165,3 +165,53 @@ for name in ("baseline", *options):
     }
     assert actual == expected, name
 print("Atomic binary handoffs preserve every row identity and label ID")
+
+# Feed the final selector's row format directly to the native writer, without
+# requiring the optional Python stack, a model download or any labeled data.
+selected = work / "selected"
+selected.mkdir(exist_ok=True)
+command = [
+    str(binary),
+    "bin",
+    "--threads",
+    "2",
+    "--load-cache",
+    str(cache),
+    "--export-candidates",
+    str(selected),
+    "--output",
+    str(work / "marker-result"),
+    "--bioboxes",
+]
+# Reverse the IDs to ensure output order is independent of hash traversal.
+assignment = [2 - (i % 3) if i < 120 else -1 for i in range(len(ordered_names))]
+payload = struct.pack("=" + len(assignment) * "i", *assignment)
+
+
+def pipe_result(data):
+    return subprocess.run(
+        command,
+        env=dict(env, RABBITBIN_MARKER_PIPE="1"),
+        input=data,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+    )
+
+
+for broken in (payload[:-4], payload + b"x", struct.pack("=i", -2) + payload[4:]):
+    assert pipe_result(broken).returncode != 0
+result = pipe_result(payload)
+assert result.returncode == 0, result.stderr
+with (work / "marker-result.members.tsv").open() as f:
+    reader = csv.DictReader(f, delimiter="\t")
+    assert reader.fieldnames == ["BinNum", "SequenceName", "TotalDepth"]
+    assert {r["SequenceName"]: int(r["BinNum"]) for r in reader} == {
+        name: label + 1 for name, label in zip(ordered_names, assignment) if label >= 0
+    }
+with (work / "marker-result.bins.tsv").open() as f:
+    bins = list(csv.DictReader(f, delimiter="\t"))
+    assert [int(b["BinNum"]) for b in bins] == [1, 2, 3]
+    assert all(int(b["TotalLength"]) >= 200000 for b in bins)
+assert (work / "marker-result.binning").is_file()
+print("Native marker output preserves labels, format and size floor and rejects broken pipes")

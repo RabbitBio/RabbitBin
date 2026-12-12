@@ -495,10 +495,9 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
   // and q_c depends only on the contig, not on the core.  The original
   // recomputed that division inside the per-core loop, so each contig paid
   // core_count x dimension divisions (the profile's `vdivsd` hot spot).  We
-  // hoist q_c out of the loop, and transpose the core sums to [k][ci] so one
-  // vector evaluates eight cores at once.  Each lane still accumulates over k
-  // in ascending order with the same FMA the scalar loop contracted to, so
-  // every core's dot product keeps its original summation order and value.
+  // hoist q_c out of the loop and transpose the core sums to [k][ci] so
+  // independent cores can be scored together. Each core accumulates over
+  // samples in ascending order.
   std::vector<double> coreSumsT;  // samples x core_count
   std::vector<double> coreDenom;  // sqrt(norm^2), 0 marks "unusable core"
   if (use_rank_profiles) {
@@ -536,8 +535,8 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
   auto score_all_cores = [&](const double *q, double *out) {
     const double ninf = -std::numeric_limits<double>::infinity();
     const double *T = coreSumsT.data();
-    size_t ci = 0;
 #if defined(__AVX512F__)
+    size_t ci = 0;
     for (; ci + 8 <= core_count; ci += 8) {
       __m512d acc = _mm512_setzero_pd();
       for (size_t k = 0; k < samples; ++k)
@@ -545,13 +544,24 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
                               _mm512_loadu_pd(T + k * core_count + ci), acc);
       _mm512_storeu_pd(out + ci, acc);
     }
-#endif
     for (; ci < core_count; ++ci) {
       double dot = 0.0;
       const double *col = T + ci;
       for (size_t k = 0; k < samples; ++k) dot += q[k] * col[k * core_count];
       out[ci] = dot;
     }
+#else
+    // Walk the transposed matrix contiguously. Reuse this thread's score
+    // buffer across samples and let the compiler choose the vector width.
+    std::fill_n(out, core_count, 0.0);
+    for (size_t k = 0; k < samples; ++k) {
+      const double *row = T + k * core_count;
+      const double value = q[k];
+#pragma omp simd
+      for (size_t ci = 0; ci < core_count; ++ci)
+        out[ci] += value * row[ci];
+    }
+#endif
     for (size_t x = 0; x < core_count; ++x) {
       const double d = coreDenom[x];
       out[x] = (d > 0.0) ? std::max(-1.0, std::min(1.0, out[x] / d)) : ninf;

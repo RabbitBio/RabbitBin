@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Marker-guided ensemble for an uncompressed assembly FASTA and sorted BAM files.
 
-Every invocation uses a new output directory. No cached assembly features,
-marker map or candidate partition is accepted as an input.
+The diagnostic runner recomputes all stages by default. The bin command
+can reuse a verified marker table, never candidate partitions or final labels.
 """
 
 import argparse
@@ -14,6 +14,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import suppress
@@ -47,7 +48,15 @@ def run(args):
     candidates.mkdir()
     feature_threads = max(1, args.threads // 16)
     marker_threads = max(1, args.threads * 3 // 8)
-    bam_threads = max(1, args.threads - marker_threads - feature_threads)
+    initial_load = marker_threads
+    if args.marker_cache_dir:
+        from marker_cache import cache_path
+
+        if cache_path(args.marker_cache_dir, args.assembly, args.strict_hmm).is_file():
+            # The cache worker verifies the complete assembly digest on one
+            # core. A miss publishes its actual load through the usual channel.
+            initial_load = 1
+    bam_threads = max(1, args.threads - initial_load - feature_threads)
     model_threads = min(16, args.threads)
     calibration_threads = max(1, model_threads // 2)
     graph_threads = args.threads
@@ -101,6 +110,7 @@ def run(args):
         ]
         proc = subprocess.Popen(
             timed,
+            stdin=subprocess.PIPE if name == "baseline" and args.bin_prefix else None,
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -115,7 +125,13 @@ def run(args):
         status = proc.wait()
         log.close()
         if status:
-            raise RuntimeError(f"{name} exited {status}: see {directory / (name + '.log')}")
+            path = directory / (name + ".log")
+            if args.bin_prefix:
+                with path.open("rb") as f:
+                    f.seek(max(0, path.stat().st_size - 1600))
+                    print(f.read().decode(errors="replace"), file=sys.stderr)
+                raise RuntimeError(f"{name} exited {status}")
+            raise RuntimeError(f"{name} exited {status}: see {path}")
         timings[name] = float(
             dict(
                 field.split("=")
@@ -148,6 +164,7 @@ def run(args):
                 marker_threads,
                 "--load-file",
                 marker_load,
+                *(["--cache-dir", args.marker_cache_dir] if args.marker_cache_dir else []),
                 *(["--strict-hmm"] if args.strict_hmm else []),
             ],
             "markers",
@@ -169,24 +186,24 @@ def run(args):
                 "--bam-list",
                 args.bam_list,
                 "--output",
-                directory / "baseline",
+                args.bin_prefix or directory / "baseline",
                 "--threads",
                 args.threads,
                 "--phase-thread-budget-file",
                 native_budget,
                 "--seed",
-                42,
+                args.seed,
                 "--min-bin-size",
                 MIN_BIN_BP,
-                "--no-bin-fasta",
+                *args.bin_options,
                 "--sketch-m",
-                500,
+                args.sketch_m,
                 "--max-edges",
-                200,
+                args.max_edges,
                 "--dual-depth",
-                5,
+                args.dual_depth,
                 "--min-contig-length",
-                1000,
+                args.min_contig_length,
                 "--export-candidates",
                 candidates,
                 "--export-model-features",
@@ -197,7 +214,11 @@ def run(args):
                 FRAGMENT_MIN,
             ],
             "baseline",
-            dict(RB_DEPTH_PROF="1", RABBIT_DEPTH_SHARD_MULT="24"),
+            dict(
+                RB_DEPTH_PROF="1",
+                RABBIT_DEPTH_SHARD_MULT="24",
+                **({"RABBITBIN_MARKER_PIPE": "1"} if args.bin_prefix else {}),
+            ),
         )
 
         def share_threads():
@@ -205,7 +226,7 @@ def run(args):
             try:
                 while True:
                     finished = markers[0].poll() is not None
-                    load = marker_threads
+                    load = initial_load
                     if finished:
                         load = 0
                     elif marker_load.exists():
@@ -270,6 +291,17 @@ def run(args):
         del composition_tables, preprojected
         timings["prepare"] = prepare_detail["wall_s"]
 
+        def consume_markers():
+            if "load_markers" in timings:
+                return
+            start_wait = time.monotonic()
+            pending = markers[0].poll() is None
+            finish(markers)
+            ready = time.monotonic()
+            timings["wait_for_markers"] = ready - start_wait if pending else 0.0
+            load_markers(directory / "markers.tsv", data)
+            timings["load_markers"] = time.monotonic() - ready
+
         def read_partition(name):
             labels = np.fromfile(candidates / (name + ".labels.i32"), dtype="<i4")
             if len(labels) != len(data["names"]):
@@ -279,6 +311,10 @@ def run(args):
         def wait_partition(name):
             path = candidates / (name + ".labels.i32")
             while not path.exists():
+                # Use idle time before the split and calibration partitions
+                # arrive. Only the caller of wait_partition writes the table.
+                if "load_markers" not in timings and markers[0].poll() is not None:
+                    consume_markers()
                 if base[0].poll() is not None:
                     finish(base)
                     if not path.exists():
@@ -342,11 +378,9 @@ def run(args):
                     local[config["initial"]] = wait_partition(config["initial"])
                     labels, detail = fast_models.fit_sparse(local, config)
                     results.append((name, labels, detail))
-                # Once the marker table is complete, overlap the marker-aware
-                # merge with the remaining EM iterations. This task exclusively
-                # owns its marker matrix until both fitting tasks have joined.
-                finish(markers)
-                load_markers(directory / "markers.tsv", data)
+                # The merge is the first consumer that must wait for markers.
+                # The other fitting task uses only the non-marker features.
+                consume_markers()
                 labels, detail = models.merge_bins(
                     data, dict(merge_distance=1.0, floor=20000, markers=True)
                 )
@@ -379,8 +413,12 @@ def run(args):
                     details[name] = detail
                     timings[name] = detail["wall_s"]
                     save_partition(name, labels)
-            finish(base)
-            partitions["baseline"] = read_partition("baseline")
+            if args.bin_prefix:
+                # Native output waits for one final label per measurement row.
+                partitions["baseline"] = wait_partition("baseline")
+            else:
+                finish(base)
+                partitions["baseline"] = read_partition("baseline")
             for name in ("native_edge80", "native_edge90", "native_power2", "native_split50"):
                 save_partition(name, read_partition(name))
             budget_worker.join()
@@ -389,7 +427,14 @@ def run(args):
             final, detail = select_bins(data, {name: partitions[name] for name in POOL})
             details["selection"] = detail
             timings["selection"] = detail["wall_s"]
-            write_labels(directory / "final.members.tsv", data["names"], data["lengths"], final)
+            if args.bin_prefix:
+                with base[0].stdin as pipe:
+                    pipe.write(np.ascontiguousarray(final, dtype=np.int32).tobytes())
+                finish(base)
+                membership = Path(str(args.bin_prefix) + ".members.tsv")
+            else:
+                membership = directory / "final.members.tsv"
+                write_labels(membership, data["names"], data["lengths"], final)
         marker_detail = json.loads((directory / "markers.tsv.json").read_text())
         marker_detail.pop("profile_timings", None)
         source_paths = [
@@ -425,12 +470,12 @@ def run(args):
                 min_small_contig=1000,
                 min_half=FRAGMENT_MIN,
                 min_bin=MIN_BIN_BP,
-                sketch_m=500,
-                max_edges=200,
-                dual_mapq=5,
-                seed=42,
+                sketch_m=args.sketch_m,
+                max_edges=args.max_edges,
+                dual_mapq=args.dual_depth,
+                seed=args.seed,
             ),
-            output_mode="membership table, same as RabbitBin default",
+            output_mode="native bin output" if args.bin_prefix else "membership table",
             total_wall_s=time.monotonic() - start,
             stages_s=timings,
             details=details,
@@ -462,18 +507,26 @@ def run(args):
             commands=commands,
             end_to_end=True,
             gold_used=False,
-            input_contract="assembly + existing BAMs + fixed public HMM profiles; fresh output directory required",
-            timing_contract="elapsed time from pipeline start through membership output, including marker extraction and candidate generation",
-            intermediate_reuse=False,
+            input_contract="assembly, sorted BAMs and fixed public HMM profiles",
+            timing_contract="pipeline start through membership output, including marker extraction or verification and candidate generation",
+            intermediate_reuse=marker_detail.get("cache_hit", False),
             assembly=str(args.assembly),
             bam_list=str(args.bam_list),
-            membership_sha256=hashlib.sha256(
-                (directory / "final.members.tsv").read_bytes()
-            ).hexdigest(),
+            membership_sha256=hashlib.sha256(membership.read_bytes()).hexdigest(),
         )
         (directory / "run.json").write_text(json.dumps(report, indent=2) + "\n")
+        if args.bin_prefix:
+            status = "hit" if report["intermediate_reuse"] else "computed"
+            print(
+                f"[marker] {status}  stage={timings['markers']:.2f}s  "
+                f"wait={timings['wait_for_markers']:.3f}s  "
+                f"load={timings['load_markers']:.3f}s  "
+                f"total={report['total_wall_s']:.2f}s",
+                file=sys.stderr,
+            )
+            print(Path(str(args.bin_prefix) + ".bins.tsv"))
         print(f"Selected {details['selection']['accepted_bins']} bins >= {MIN_BIN_BP} bp")
-        print(directory / "final.members.tsv")
+        print(membership)
     finally:
         features_done.set()
         for job in jobs:
@@ -490,10 +543,23 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--assembly", required=True, type=Path)
-    parser.add_argument("--bam-list", required=True, type=Path)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--bam-list", type=Path)
+    inputs.add_argument("--input-bam", action="append", help=argparse.SUPPRESS)
+    parser.add_argument("--marker-cache-dir", type=Path)
+    parser.add_argument("--no-marker-cache", action="store_true")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--sketch-m", type=int, default=500)
+    parser.add_argument("--max-edges", type=int, default=200)
+    parser.add_argument("--dual-depth", type=int, default=5)
+    parser.add_argument("--min-contig-length", type=int, default=1000)
     parser.add_argument(
+        "--bin-options", nargs=argparse.REMAINDER, default=[], help=argparse.SUPPRESS
+    )
+    destinations = parser.add_mutually_exclusive_group(required=True)
+    destinations.add_argument("--bin-prefix", type=Path, help=argparse.SUPPRESS)
+    destinations.add_argument(
         "--output",
-        required=True,
         type=Path,
         help="new directory for final.members.tsv and intermediate results",
     )
@@ -508,17 +574,25 @@ if __name__ == "__main__":
         "--strict-hmm", action="store_true", help="retain subnormal numbers during HMM scoring"
     )
     args = parser.parse_args()
-    if args.output.exists():
+    if args.output and args.output.exists():
         parser.error("output directory already exists")
     args.threads = min(args.threads, os.cpu_count() or args.threads)
     if args.threads < 4:
         parser.error("at least four threads required by this pipeline")
     args.assembly = args.assembly.resolve()
-    args.bam_list = args.bam_list.resolve()
+    if args.bam_list:
+        args.bam_list = args.bam_list.resolve()
+        if not args.bam_list.is_file():
+            parser.error(f"missing file: {args.bam_list}")
+    if args.no_marker_cache and args.marker_cache_dir:
+        parser.error("incompatible cache options")
+    if args.bin_prefix and not args.no_marker_cache and not args.marker_cache_dir:
+        from marker_cache import default_directory
+
+        args.marker_cache_dir = default_directory()
     args.rabbitbin = args.rabbitbin.resolve()
     for source in (
         args.assembly,
-        args.bam_list,
         args.rabbitbin,
         HERE / "bin/features",
         HERE / "bin/marker_seed",
@@ -530,4 +604,18 @@ if __name__ == "__main__":
     with args.assembly.open("rb") as assembly:
         if assembly.read(2) == b"\x1f\x8b":
             parser.error("marker ensemble requires an uncompressed FASTA file")
-    run(args)
+    if args.bin_prefix:
+        args.bin_prefix = args.bin_prefix.absolute()
+        args.bin_prefix.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".rabbitbin-", dir=args.bin_prefix.parent) as temp:
+            args.output = Path(temp) / "run"
+            if args.input_bam:
+                if any("\n" in name or "\r" in name for name in args.input_bam):
+                    parser.error("BAM paths cannot contain line separators")
+                args.bam_list = Path(temp) / "bam.list"
+                args.bam_list.write_text("\n".join(args.input_bam) + "\n")
+            run(args)
+    else:
+        if args.input_bam or args.bin_options:
+            parser.error("supply --bam-list to the standalone runner")
+        run(args)

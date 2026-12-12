@@ -2,9 +2,10 @@
 
 Domain discovery, stochastic sampling and null2 correction are retained.
 Unused optimal-accuracy alignments are omitted. Once stochastic null2 is
-available, isolated-domain rescoring uses the original linear-memory F/B
-engines and the original decoding overflow check, without a posterior matrix.
-The ordinary HMMER path remains available for exact regression comparisons.
+available, isolated-domain rescoring needs only rolling rows. Otherwise
+the fast SSE path reuses forward storage and one backward row to compute
+null2 expectations. Strict scores and full alignments remain available for
+regression comparisons.
 """
 
 import ctypes

@@ -20,7 +20,7 @@ HERE = Path(__file__).resolve().parent
 VERSION = "0.12.3"
 ARCHIVE_SHA = "0a4b2f5d8c6c106fce8eb77603387aff94ad8ff8ff1c8094f30fb18cb7694d6e"
 ARCHIVE_URL = "https://files.pythonhosted.org/packages/07/b5/7d102e032dbe4ae8f7a85780428a483485ff6b1a18b56b7e4026bc4a1315/pyhmmer-0.12.3.tar.gz"
-FLAGS = "-O3 -march=native -DNDEBUG -ffp-contract=off"
+FLAGS = "-O3 -DNDEBUG -ffp-contract=off"
 
 
 def sha(path):
@@ -98,6 +98,9 @@ def main():
             "-DSKBUILD_PROJECT_NAME=pyhmmer",
             "-DSKBUILD_PROJECT_VERSION=" + VERSION,
             "-DBUILD_SHARED_LIBS=ON",
+            # PyHMMER otherwise enables SSE4.1 whenever the compiler accepts it.
+            # Keep the x86-64 baseline at SSE2 and allow upstream non-x86 backends.
+            "-DHAVE_SSE4=OFF",
             "-DCMAKE_BUILD_TYPE=Release",
             "-DCMAKE_C_COMPILER=" + compiler,
             "-DCMAKE_C_FLAGS_RELEASE=" + FLAGS,

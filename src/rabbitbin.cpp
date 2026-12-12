@@ -1292,8 +1292,11 @@ static inline uint32_t pmh_match_count(const uint32_t *__restrict__ a,
   s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(2, 3, 0, 1)));
   cnt = (uint32_t)_mm_cvtsi128_si32(s128);
 #endif
-  for (; k < m; ++k)
-    cnt += (a[k] != 0 && a[k] == b[k]) ? 1u : 0u;
+  // Both arrays are valid through m. Evaluate both predicates so a
+  // portable build can count independent matches without short-circuiting.
+#pragma omp simd reduction(+ : cnt)
+  for (uint32_t i = k; i < m; ++i)
+    cnt += uint32_t(a[i] != 0) & uint32_t(a[i] == b[i]);
   return cnt;
 }
 
@@ -1339,8 +1342,11 @@ static inline uint32_t pmh_match_count16(const uint16_t *__restrict__ a,
   _mm256_store_si256((__m256i *)tmp, acc);
   for (int t = 0; t < 16; ++t) cnt += (uint32_t)tmp[t];
 #endif
-  for (; k < m; ++k)
-    cnt += (a[k] != 0 && a[k] == b[k]) ? 1u : 0u;
+  // Both arrays are valid through m. Evaluate both predicates so a
+  // portable build can count independent matches without short-circuiting.
+#pragma omp simd reduction(+ : cnt)
+  for (uint32_t i = k; i < m; ++i)
+    cnt += uint32_t(a[i] != 0) & uint32_t(a[i] == b[i]);
   return cnt;
 }
 
@@ -3399,6 +3405,7 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
 #include "impl/rb_cache.cpp"
 
 #include "impl/rb_candidates.cpp"
+#include "impl/rb_marker_runner.cpp"
 
 // bin subcommand (also the legacy default entry point)
 // ═══════════════════════════════════════════════════════════════════════════
@@ -3465,6 +3472,9 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       ("bin-fasta", po::value<bool>(&binFastaWanted)->zero_tokens(), "Also write per-bin FASTA files (keeps sequences in RAM)")
       ("no-sample-depths", po::value<bool>(&noSampleDepths)->zero_tokens(), "Omit per-sample depths in headers")
       ("seed", po::value<unsigned long long>(&seed)->default_value(0), "Random seed (0=time)")
+      ("marker", "Use the marker ensemble with local profiles and automatic hit reuse (sorted BAMs)")
+      ("marker-cache-dir", po::value<std::string>(), "Marker hit cache directory (default: user cache)")
+      ("no-marker-cache", "Recompute markers without reading or writing the hit cache")
       ("marker-seed", po::value<std::string>(&marker_seed_file)->default_value(""), "Optional marker seed file")
       ("split-max-k", po::value<int>(&splitMaxK)->default_value(6), "Max sub-clusters per split bin")
       ("split-kmeans-restarts", po::value<int>(&splitKmeansRestarts)->default_value(10), "K-means initializations per candidate K")
@@ -3600,6 +3610,16 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     }
     return vm.count("help") ? 0 : 1;
   }
+
+  if (vm.count("marker")) {
+#ifdef RABBITBIN_FUSE
+    return rb_launch_marker(vm);
+#else
+    throw std::runtime_error("--marker requires a fused BAM build");
+#endif
+  }
+  if (vm.count("marker-cache-dir") || vm.count("no-marker-cache"))
+    throw std::runtime_error("marker cache options require --marker");
 
   if (!g_candidate_output_dir.empty() &&
       (no_gold || getenv("RABBIT_REUSE_SWEEP") || g_auto_select || g_ensemble || g_autotune ||
@@ -5857,8 +5877,11 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     rb_phase("refinement done");
     if (!g_candidate_output_dir.empty())
       rb_candidate_labels(g_candidate_output_dir + "/baseline.labels.i32", cls, min_bin_bp);
+    const bool selected = !g_candidate_output_dir.empty() &&
+                          std::getenv("RABBITBIN_MARKER_PIPE") != nullptr;
+    if (selected) rb_read_marker_selection(cls);
     verbose_message("Outputting bins\n");
-    output_bins(cls);
+    output_bins(cls, selected);
   } else {
     // Multi-resolution (feature #9): emit several bin sets from ONE graph.
     // Spec: "name:min_bin_bp:split_sil,name2:min2:sil2,...".

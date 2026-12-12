@@ -6,9 +6,13 @@
 #include <queue>
 #include <tuple>
 #include <vector>
-#if defined(__AVX2__) && defined(__GLIBC__)
+#if defined(__x86_64__) && defined(__GLIBC__) && (defined(__GNUC__) || defined(__clang__)) &&      \
+    !defined(RB_MARKER_NO_SIMD)
+#if __GLIBC_PREREQ(2, 22)
+#define RB_VECTOR_LOG 1
 #include <immintrin.h>
 extern "C" __m256d _ZGVdN4v_log(__m256d);
+#endif
 #endif
 
 // Hard-label sufficient statistics in the same row order as CSR transpose
@@ -131,12 +135,38 @@ extern "C" void rb_combine_candidates(int64_t n, int a, int b, int active_count,
   }
 }
 
+#ifdef RB_VECTOR_LOG
+// glibc's vector log uses an AVX2 ABI. Dispatch outside the vector loop so
+// the rest of this shared library can run on machines without AVX2.
+__attribute__((target("avx2"))) static int rb_log_terms(int d, const float *x, const float *means,
+                                                        const float *intrinsic, const float *noise,
+                                                        double measurement, double *terms) {
+  int q = 0;
+  const __m256d measure = _mm256_set1_pd(measurement);
+  for (; q + 4 <= d; q += 4) {
+    const __m128 delta = _mm_sub_ps(_mm_loadu_ps(x + q), _mm_loadu_ps(means + q));
+    const __m256d squared = _mm256_cvtps_pd(_mm_mul_ps(delta, delta));
+    const __m256d variance =
+        _mm256_add_pd(_mm256_cvtps_pd(_mm_loadu_ps(intrinsic + q)),
+                      _mm256_mul_pd(measure, _mm256_cvtps_pd(_mm_loadu_ps(noise + q))));
+    const __m256d term =
+        _mm256_mul_pd(_mm256_set1_pd(-.5),
+                      _mm256_add_pd(_ZGVdN4v_log(variance), _mm256_div_pd(squared, variance)));
+    _mm256_storeu_pd(terms + q, term);
+  }
+  return q;
+}
+#endif
+
 // Fuse the sparse Gaussian E-step without materializing N x K x D tensors.
 // Keep NumPy's float32 residual/square and float64 variance arithmetic.
 extern "C" void rb_score(int64_t n, int d, int k, const float *x, const uint64_t *lengths,
                          const int32_t *candidates, const float *means, const float *intrinsic,
                          const float *noise, int balanced, int length_noise, int threads,
                          float *scores) {
+#ifdef RB_VECTOR_LOG
+  const bool vector_log = __builtin_cpu_supports("avx2");
+#endif
 #pragma omp parallel num_threads(threads)
   {
     std::vector<double> terms(d);
@@ -151,20 +181,10 @@ extern "C" void rb_score(int64_t n, int d, int k, const float *x, const uint64_t
         }
         double comp = 0., coverage = 0.;
         int q = 0;
-#if defined(__AVX2__) && defined(__GLIBC__)
-        const __m256d measure = _mm256_set1_pd(measurement);
-        for (; q + 4 <= d; q += 4) {
-          const __m128 delta =
-              _mm_sub_ps(_mm_loadu_ps(x + i * d + q), _mm_loadu_ps(means + int64_t(label) * d + q));
-          const __m256d squared = _mm256_cvtps_pd(_mm_mul_ps(delta, delta));
-          const __m256d variance =
-              _mm256_add_pd(_mm256_cvtps_pd(_mm_loadu_ps(intrinsic + int64_t(label) * d + q)),
-                            _mm256_mul_pd(measure, _mm256_cvtps_pd(_mm_loadu_ps(noise + q))));
-          const __m256d term =
-              _mm256_mul_pd(_mm256_set1_pd(-.5), _mm256_add_pd(_ZGVdN4v_log(variance),
-                                                               _mm256_div_pd(squared, variance)));
-          _mm256_storeu_pd(terms.data() + q, term);
-        }
+#ifdef RB_VECTOR_LOG
+        if (vector_log)
+          q = rb_log_terms(d, x + i * d, means + int64_t(label) * d, intrinsic + int64_t(label) * d,
+                           noise, measurement, terms.data());
 #endif
         for (; q < d; ++q) {
           const float delta = x[i * d + q] - means[int64_t(label) * d + q];

@@ -136,9 +136,16 @@ identical to supplying an ordinary mean-depth table; see
 
 ## Quick start
 
-For the optional [marker-guided ensemble](scripts/marker/README.md), use the
-source build and the separate runner. It generates marker hits from the assembly,
-reads the sorted BAMs once and keeps bins of at least 200,000 bp.
+After the [one-time marker setup](scripts/marker/README.md), add `--marker`
+to a sorted-BAM run to use the marker-guided ensemble. It writes the usual
+`.members.tsv` and `.bins.tsv` and keeps bins of at least 200,000 bp.
+The local profiles work offline. Repeat runs verify and reuse only marker
+hits for the same assembly. Omit the flag for ordinary binning.
+
+```bash
+rabbitbin bin --assembly contigs.fa --bam-list bams.txt \
+  --output results/out --threads 8 --marker
+```
 
 The examples assume `rabbitbin --version` works. Replace the input paths with
 your own. `--threads 8` is a resource choice; `--seed 1` fixes the random seed

@@ -1,2 +1,2 @@
-# Unified diff context preserves upstream whitespace, even on empty lines.
-hmm_scores.patch whitespace=-blank-at-eol
+# Unified diff context adds a space before upstream tabs and on empty lines.
+hmm_scores.patch whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof

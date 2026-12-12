@@ -1,4 +1,8 @@
-# Marker ensemble benchmark on CAMI2 and CAMI3 Toy
+# Initial marker ensemble benchmark on CAMI2 and CAMI3 Toy
+
+These results describe the initial integration at `f089401`. See the
+[current CLI measurements](marker-performance.md) for the portable build,
+fresh marker extraction and validated reuse.
 
 The integrated [marker runner](../scripts/marker/README.md) yielded **488 HQ bins**
 across three CAMI2 datasets. The original main branch yielded **403**. The original

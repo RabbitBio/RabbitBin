@@ -98,6 +98,9 @@ rabbitbin amber \
 | `--split-max-k` | 6 | Maximum sub-clusters per split bin |
 | `--split-kmeans-restarts` | 10 | K-means initializations tested for each K |
 | `--percent-identity` | 97 | Min read identity when reading BAMs |
+| `--marker` | off | [Marker-guided ensemble](../scripts/marker/README.md) with local reference profiles, sorted BAM input and a 200,000 bp output floor |
+| `--marker-cache-dir` | user cache | Directory for verified per-assembly hits with `--marker` |
+| `--no-marker-cache` | off | With `--marker`, recompute all hits and bypass the cache |
 | `--markers` | — | Contig→marker map, required by `--qc`/`--purify`/`--auto`/`--autotune` |
 | `--qc` | off | Annotate `bins.tsv` with SCG completeness/contamination + MIMAG tier |
 | `--bioboxes` | off | Also write a CAMI bioboxes `<prefix>.binning` |
@@ -108,7 +111,8 @@ rabbitbin amber \
 Run `rabbitbin <command> --help` for the full option list, including the `qc`
 and `refine` subcommands.
 
-To generate a marker map, install Prodigal, HMMER's `hmmsearch`, and a
+The separate `--markers FILE` option above takes an existing map for QC or the other listed modes.
+To generate that marker map, install Prodigal, HMMER's `hmmsearch`, and a
 single-copy marker HMM collection. Set `RABBITBIN_MARKER_HMM` to that HMM file,
 then run `rabbitbin_markers.sh contigs.fa contigs.markers.tsv 32`.
 These external tools are not needed if you already have a compatible marker

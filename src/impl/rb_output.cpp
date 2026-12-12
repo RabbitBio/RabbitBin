@@ -1,6 +1,6 @@
 // RabbitBin module: rb_output.cpp
 
-void output_bins(BinMap &cls) {
+void output_bins(BinMap &cls, bool ordered) {
 #pragma omp parallel
   {
 #pragma omp single
@@ -74,7 +74,10 @@ void output_bins(BinMap &cls) {
       std::vector<size_t> clsMap(nobs + nobs1, 0);
 
       size_t bin_id = 1;
-      for (auto it = cls.begin(); it != cls.end(); ++it) {
+      size_t next_label = 0;
+      for (auto entry = cls.begin(); entry != cls.end(); ++entry) {
+        // The marker selector publishes dense IDs in selection order.
+        const auto it = ordered ? cls.find(int(next_label++)) : entry;
         size_t kk = it->first;
         size_t numContigs = 0, totalLength = 0;
         double lengthWeightedAvgCoverage = 0;
