@@ -362,7 +362,15 @@ static void abundance_guided_split_current(BinMap &cls) {
 // fixed fallback cutoff.  No reference labels are used.
 #include "rb_recruit.h"
 
-static void recruit_unbinned_to_cores(BinMap &cls, size_t floor) {
+// Owned by one invocation. Profiles depend only on its immutable depth rows,
+// so all candidate refinements can share them while rebuilding their own cores.
+struct RbRecruitProfiles {
+  bool ready = false;
+  std::vector<float> depth_norms, small_unit, small_norms;
+};
+
+static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
+                                     RbRecruitProfiles *shared = nullptr) {
   if (!g_bin_recruit) return;
   if (num_depth_samples < 1) return;
   const size_t depth_columns = (size_t)num_depth_samples;
@@ -439,12 +447,13 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor) {
     return result;
   };
 
-  std::vector<float> depth_norms;
-  CoreFeatures depth_cores;
-  std::vector<float> small_unit, small_norms;
-  if (use_rank_profiles) {
+  RbRecruitProfiles local_profiles;
+  RbRecruitProfiles &profiles = shared ? *shared : local_profiles;
+  auto &depth_norms = profiles.depth_norms;
+  auto &small_unit = profiles.small_unit;
+  auto &small_norms = profiles.small_norms;
+  if (use_rank_profiles && !profiles.ready) {
     depth_norms = row_norms(g_depth_unit, nobs, samples);
-    depth_cores = build_core_features(g_depth_unit, depth_norms, samples);
 
     // Short contigs were excluded from graph construction. Build the same
     // centered unit-rank representation used by long contigs.
@@ -473,7 +482,12 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor) {
       }
     }
     small_norms = row_norms(small_unit, nobs1, samples);
+    profiles.ready = true;
   }
+
+  CoreFeatures depth_cores;
+  if (use_rank_profiles)
+    depth_cores = build_core_features(g_depth_unit, depth_norms, samples);
 
   // ── Fast per-contig scoring against every core ────────────────────────────
   // With leave_self_out=false, feature_cosine(c, ci) is just

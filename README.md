@@ -136,6 +136,10 @@ identical to supplying an ordinary mean-depth table; see
 
 ## Quick start
 
+For the optional [marker-guided ensemble](scripts/marker/README.md), use the
+source build and the separate runner. It generates marker hits from the assembly,
+reads the sorted BAMs once and keeps bins of at least 200,000 bp.
+
 The examples assume `rabbitbin --version` works. Replace the input paths with
 your own. `--threads 8` is a resource choice; `--seed 1` fixes the random seed
 for reproducibility. Neither changes the default thresholds.

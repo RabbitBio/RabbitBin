@@ -25,6 +25,11 @@ add_test(NAME test_bam_aux COMMAND test_bam_aux)
 
 find_package(Python3 3.6 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+  add_test(NAME test_candidates
+           COMMAND ${Python3_EXECUTABLE}
+                   ${CMAKE_CURRENT_SOURCE_DIR}/test_candidates.py
+                   ${CMAKE_BINARY_DIR}/src/rabbitbin
+                   ${CMAKE_BINARY_DIR}/test-candidates)
   add_test(NAME test_coverage_edges
            COMMAND ${Python3_EXECUTABLE}
                    ${CMAKE_CURRENT_SOURCE_DIR}/test_coverage_edges.py
@@ -37,6 +42,12 @@ if(Python3_Interpreter_FOUND)
                    ${CMAKE_BINARY_DIR}/test-abundance-filter-graph)
   find_program(SAMTOOLS_EXECUTABLE samtools)
   if(SAMTOOLS_EXECUTABLE AND DEFLATE_LIB)
+    add_test(NAME test_fragment_depth
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/test_fragment_depth.py
+                     ${CMAKE_BINARY_DIR}/src/rabbitbin
+                     ${CMAKE_BINARY_DIR}/test-fragment-depth
+                     ${SAMTOOLS_EXECUTABLE})
     add_test(NAME test_bam_depth_equivalence
              COMMAND ${Python3_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/test_bam_depth_equivalence.py
