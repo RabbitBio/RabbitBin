@@ -1,3 +1,4 @@
+#include "kernels.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

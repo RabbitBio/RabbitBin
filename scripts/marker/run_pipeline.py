@@ -181,6 +181,7 @@ def run(args):
             [
                 args.rabbitbin,
                 "bin",
+                "--no-marker",
                 "--assembly",
                 args.assembly,
                 "--bam-list",

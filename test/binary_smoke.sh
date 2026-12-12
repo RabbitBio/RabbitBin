@@ -26,4 +26,5 @@ for members in bam.members.tsv gz.members.tsv ./*.rabbitbin-*/out.members.tsv; d
   test "$(wc -l < "$members")" -eq 2
   awk -F '\t' 'NR==2 {if ($1 != 1 || $NF <= 0) exit 1}' "$members"
 done
+bash "$package/test/marker_smoke.sh" "$package/bin/rabbitbin"
 printf 'Binary smoke tests passed: %s\n' "$work"

@@ -5,6 +5,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
+        libssl3t64 \
         libgomp1 \
         libhts3t64 \
         libboost-filesystem1.83.0 \
@@ -23,6 +24,8 @@ ARG RABBITBIN_SOURCE_REVISION=unknown
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
+        patch \
+        libssl-dev \
         build-essential \
         autoconf \
         automake \

@@ -8,7 +8,7 @@ source build, a system-compiler build, or Docker. You do not need all four.
 | Purpose | Dependencies |
 |---------|--------------|
 | Run the precompiled release | Linux x86-64, glibc 2.28+; non-glibc runtime libraries are bundled |
-| Compile from source | CMake 3.16+, C++17 compiler with OpenMP (GCC 7+ or recent Clang), Make, Git, pkg-config; Boost 1.66+, zlib 1.2.11+, HTSlib 1.13+, libdeflate development libraries |
+| Compile from source | CMake 3.20+, C++17 compiler with OpenMP (GCC 7+ or recent Clang), Make, Git, pkg-config, GNU patch, OpenSSL development headers, Boost 1.66+, zlib 1.2.11+, HTSlib 1.13+, libdeflate development libraries |
 | Build missing libraries automatically | Also Autoconf, Automake, Libtool, and network access |
 | Run the optional full regression suite | Also Python 3.6+ and external `samtools`; see [testing](docs/testing.md) |
 | Generate a marker map for optional QC/purification | Prodigal, HMMER (`hmmsearch`), and a single-copy-marker HMM collection |
@@ -16,13 +16,25 @@ source build, a system-compiler build, or Docker. You do not need all four.
 Normal BAM/depth binning requires **neither Python nor external `samtools`**.
 HTSlib is a C library linked into RabbitBin, not the `samtools` executable.
 Optional Python/Perl helper scripts need their respective interpreters only
-when invoked. Marker tools and databases are not downloaded or used by the
-normal binning pipeline.
+when invoked.
+
+The default Linux x86-64 and AArch64 builds include a native marker ensemble.
+The repository carries the [two reference files](data/marker/README.md) and
+[HMMER C sources](thirdparty/README.md). CMake checks their SHA-256 digests
+and uses local copies first. Only missing files trigger a download at configure
+time. With the system libraries installed, a complete checkout builds offline.
+The installed program never downloads marker data.
+
+Keep `share/rabbitbin/marker/` beside the installation's `bin/` directory.
+If the two reference files are missing, reinstall the package or use
+`--no-marker`. Use `-DRABBITBIN_ENABLE_MARKER=OFF` to build without this
+feature and its extra build dependencies. For an existing build, use
+`rabbitbin bin --help` to check the available options.
 
 ## Precompiled Linux release
 
 Follow the [README download commands](README.md#option-a-precompiled-binary-no-compilation).
-Keep `bin/` and `lib/` together, verify the accompanying SHA-256 file, then run
+Keep `bin/`, `lib/` and any `share/` directory together, verify the accompanying SHA-256 file, then run
 `bin/rabbitbin --version`. The package includes tiny test inputs and
 `bash test/binary_smoke.sh` for an optional offline check requiring only
 Bash, ordinary Unix utilities, and gzip.
@@ -69,7 +81,7 @@ sudo apt-get update
 sudo apt-get install -y --no-install-recommends build-essential cmake git pkg-config \
   libboost-program-options-dev libboost-filesystem-dev libboost-system-dev \
   libboost-graph-dev libboost-serialization-dev libboost-iostreams-dev \
-  libboost-regex-dev zlib1g-dev libhts-dev libdeflate-dev
+  libboost-regex-dev zlib1g-dev libhts-dev libdeflate-dev libssl-dev patch
 ```
 
 This avoids the all-components Boost package and does not request Python or
@@ -78,7 +90,7 @@ Autotools, and allow CMake to build pinned zlib/HTSlib/libdeflate copies:
 
 ```bash
 sudo dnf install -y gcc gcc-c++ cmake git make autoconf automake libtool \
-  pkgconf-pkg-config boost-devel
+  pkgconf-pkg-config boost-devel openssl-devel patch
 ```
 
 Repository availability depends on the distribution. If packages are

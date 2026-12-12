@@ -1,5 +1,43 @@
 # Marker performance and accuracy
 
+## Native default on CAMI2
+
+A relocated Linux installation ran the ordinary BAM command, with no
+Python environment. For each input, we ran the control, a fresh extraction,
+two cache hits, a second fresh extraction and a second control. The table
+shows mean elapsed seconds for each pair. We read the FASTA and BAMs before
+each group. **Fresh means no marker cache**. Operating system page residency
+varied, as the read-block counts in the [raw results](marker-native.tsv)
+show. These numbers do not measure cold storage.
+
+| CAMI2 | `--no-marker` | Fresh | Verified reuse | Control HQ | Default HQ | Smallest default bin (bp) |
+|---|---:|---:|---:|---:|---:|---:|
+| Marine | 7.684 | 14.044 | 10.920 | 286 | 341 | 209,753 |
+| Plant Associated | 11.145 | 13.167 | 11.967 | 84 | 96 | 1,074,479 |
+| Strain Madness | 21.543 | 24.519 | 23.455 | 33 | 51 | 200,721 |
+| Total | 40.372 | 51.730 | 46.342 | 403 | 488 | |
+
+Fresh overhead was 28.1% in elapsed time and 15.9% in CPU time. With verified
+reuse those figures were 14.8% and 3.1%. The corresponding sums of CPU times
+were 2,212.26, 2,563.82 and 2,281.66 core-seconds. All 12 default runs had
+hits ready at selection. HMM work still shares cores with the input scan,
+and the additional candidate partitions cost time even with cached hits.
+
+We used the same portable toolchain, data, seed, size floor and AMBER criteria
+as the earlier measurements below. Each control matched the previous portable
+control byte for byte. Each default membership file was identical across its
+four runs. All three native marker tables matched the Python reference.
+Plant Associated and Strain Madness also had identical final assignments.
+Of the 246,338 Marine contigs previously assigned, three were unassigned
+and one changed bins. The native fitting and projection use different
+floating-point implementations. HQ counts stayed the same in all three cases.
+
+These are regression measurements on datasets used during development.
+The [marker method](../scripts/marker/README.md) explains the limits of
+the fixed bacterial and archaeal panels.
+
+## Earlier Python-coordinated build at `5bb9c7c`
+
 These measurements use the Python-coordinated implementation and the same
 portable executable for both arms. The marker option includes ten candidate
 partitions, calibration and selection. The control uses one native partition.
@@ -69,7 +107,7 @@ the measured inputs. It does not guarantee equivalence of floating-point
 results on every platform. The diagnostic runner offers `--strict-hmm` to
 retain subnormal numbers during verification.
 
-## Reproduction
+## Reproducing the native comparison
 
 The machine had 64 online CPUs (Intel Xeon Platinum 8375C). We used GCC 8.5,
 Python 3.12.9, the [pinned dependencies](../scripts/marker/requirements.txt)
@@ -86,15 +124,16 @@ comparisons. The samples were the CAMI2 gold-standard assemblies and their
 binning file. CAMI2 was used during development, so these accuracy checks
 are regression tests on familiar benchmarks.
 
-After [building the optional tools](../scripts/marker/README.md), change the
-output prefix between runs. Start with an empty marker cache directory and
-use it again for the repeat. The ordinary command omits both marker flags.
+After a standard [source build](../INSTALL.md), change the output prefix
+between runs. Use an empty marker cache directory for fresh extraction and
+the same directory for a repeat. For the control, replace `--marker-cache-dir
+results/marker-cache` with `--no-marker`.
 
 ```bash
 build/src/rabbitbin bin -a assembly.fa --bam-list bam.list -o results/fresh \
   --seed 42 --threads 64 --min-bin-size 200000 --no-bin-fasta \
   --sketch-m 500 --max-edges 200 --dual-depth 5 --min-contig-length 1000 \
-  --marker --marker-cache-dir results/marker-cache
+  --marker-cache-dir results/marker-cache
 
 build/src/rabbitbin amber --gold gold_len.binning \
   --members results/fresh.members.tsv --min-bin-size 200000 \

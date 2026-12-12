@@ -4,8 +4,13 @@
 
 ## Default pipeline
 
-Every stage below runs by default. Stages marked *(needs coverage)* are skipped
-in sequence-only mode.
+The following stages produce the base partition. Stages marked
+*(needs coverage)* are skipped in sequence-only mode. For compatible
+sorted-BAM runs, the [marker ensemble](../scripts/marker/README.md) scores
+nine additional partitions using the same topology, depths and assembly.
+It uses HMM hits to constrain merging and to choose non-overlapping bins.
+The output floor is checked again after removing overlaps. Use `--no-marker`
+to keep just the base partition.
 
 **Contig partitioning**
 

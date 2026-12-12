@@ -6,7 +6,9 @@ channels:
   - bioconda
   - nodefaults
 dependencies:
-  - cmake >=3.16
+  - cmake >=3.20
+  - patch
+  - openssl
   - make
   - c-compiler
   - cxx-compiler

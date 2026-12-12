@@ -4,6 +4,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef RB_MARKER_ZLIB
+#include <memory>
+#include <zlib.h>
+#endif
 
 // Bounded buffered line reader. Most wrapped FASTA lines are passed directly
 // from the input buffer, without getline's per-line stream setup or a copy to
@@ -17,6 +21,18 @@ void rb_fasta_lines(const char *path, Consumer consume, size_t buffer_bytes = 4u
   std::ifstream input(path, std::ios::binary);
   if (!input)
     throw std::runtime_error("cannot open FASTA input");
+#ifdef RB_MARKER_ZLIB
+  std::unique_ptr<gzFile_s, decltype(&gzclose)> compressed(nullptr, gzclose);
+  if (input.get() == 0x1f && input.get() == 0x8b) {
+    input.close();
+    compressed.reset(gzopen(path, "rb"));
+    if (!compressed)
+      throw std::runtime_error("cannot open compressed FASTA input");
+  } else {
+    input.clear();
+    input.seekg(0);
+  }
+#endif
   std::vector<char> buffer(buffer_bytes);
   std::string pending;
   auto line = [&](const char *data, size_t size) {
@@ -24,10 +40,24 @@ void rb_fasta_lines(const char *path, Consumer consume, size_t buffer_bytes = 4u
       --size;
     consume(data, size);
   };
-  while (input) {
-    input.read(buffer.data(), buffer.size());
+  for (;;) {
+    size_t bytes;
+#ifdef RB_MARKER_ZLIB
+    if (compressed) {
+      int count = gzread(compressed.get(), buffer.data(), buffer.size());
+      if (count < 0 || (!count && !gzeof(compressed.get())))
+        throw std::runtime_error("compressed FASTA read failed");
+      bytes = count;
+    } else
+#endif
+    {
+      input.read(buffer.data(), buffer.size());
+      bytes = input.gcount();
+    }
+    if (!bytes)
+      break;
     const char *cursor = buffer.data();
-    const char *end = cursor + input.gcount();
+    const char *end = cursor + bytes;
     while (cursor < end) {
       const char *newline = static_cast<const char *>(std::memchr(cursor, '\n', end - cursor));
       if (!newline) {

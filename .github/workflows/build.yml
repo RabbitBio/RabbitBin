@@ -27,7 +27,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build libboost-all-dev zlib1g-dev \
+          sudo apt-get install -y cmake ninja-build libboost-all-dev patch libssl-dev zlib1g-dev \
             libhts-dev libdeflate-dev libomp-dev python3 samtools
       - name: Configure
         env:
@@ -44,6 +44,7 @@ jobs:
         run: |
           cmake --install build
           python3 test/test_installation.py --prefix "$PWD/install" --source "$PWD"
+          bash test/marker_smoke.sh "$PWD/install/bin/rabbitbin"
 
   conda:
     name: Current Conda C/C++ toolchain
@@ -89,7 +90,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build git autoconf \
-            automake libtool pkg-config libboost-all-dev python3 samtools
+            automake libtool pkg-config libboost-all-dev patch libssl-dev python3 samtools
       - name: Export a source archive without Git metadata
         run: |
           mkdir "$RUNNER_TEMP/rabbitbin-source"
@@ -149,3 +150,5 @@ jobs:
             'ldd /usr/local/bin/rabbitbin && rabbitbin --version'
           docker run --rm --network none -v "$PWD/test:/fixtures:ro" rabbitbin:ci \
             bash /fixtures/core_smoke.sh /usr/local/bin/rabbitbin
+          docker run --rm --network none -v "$PWD/test:/fixtures:ro" rabbitbin:ci \
+            bash /fixtures/marker_smoke.sh /usr/local/bin/rabbitbin

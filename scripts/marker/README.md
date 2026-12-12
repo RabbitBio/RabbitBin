@@ -1,65 +1,42 @@
-# Optional marker-guided binning
+# Native marker-guided binning
 
-This workflow combines the native RabbitBin partition with nine other partitions
-derived from the same assembly and alignments. It uses one set of parameters for
-every dataset. The ordinary `rabbitbin bin` command keeps its existing behavior
-and dependencies.
-
-## Build once
-
-Start in the repository root with a [source build](../../README.md#installation)
-of the current branch. The helper programs were tested on Linux x86-64 with
-Python 3.12, GCC, OpenMP, CMake, GNU patch and GNU time at `/usr/bin/time`.
-The default build uses portable compiler flags. On x86-64 the HMM backend
-uses SSE2. The scanner checks for AVX2 and AVX-512 at runtime and supplies
-a scalar implementation. The native bin command also works without the
-marker environment when the flag is absent.
-
-```bash
-python3.12 -m venv scripts/marker/venv
-PYTHON="$PWD/scripts/marker/venv/bin/python"
-"$PYTHON" -m pip install -r scripts/marker/requirements.txt
-PYTHON="$PYTHON" bash scripts/marker/build.sh
-```
-
-The build fetches the pinned PyHMMER source and two
-[MetaCAT reference files](https://github.com/liu-congcong/MetaCAT/tree/5de573fbce0a6549010b07002e278620a7da22b9/MetaCAT).
-The builders verify SHA-256 checksums. The private HMMER libraries, reference
-files and native helpers stay under `scripts/marker/bin/`. No system HMMER
-installation is changed. The installed reference works offline.
-
-The executable in `build/src/` finds this directory relative to its own
-location. For a different build layout or an installed binary, set
-`RABBITBIN_MARKER_HOME` to the absolute path of this built `scripts/marker`
-directory. The launcher looks for `venv/bin/python` there and otherwise
-uses `python3` from the environment.
+A standard Linux [source build](../../INSTALL.md) compiles the scanner,
+HMMER scoring, composition projection, statistical fitting and selection
+into `rabbitbin`. The [reference files](../../data/marker/README.md)
+are installed in `share/rabbitbin/marker/`. The executable resolves them
+relative to its own location. An explicit `RABBITBIN_MARKER_HOME` may point
+to a copy of that directory. The program checks both hashes before reuse.
 
 ## Run
 
-Use the usual output prefix and either `--bam-list` or `--bam`. Supply an
-uncompressed FASTA with unique sequence names and one coordinate-sorted
-BAM per sample aligned against that assembly. See the
-[RabbitBin input format](../../README.md#input-requirements). At least
-one matched contig must be 5,000 bp or longer for estimating noise from
-its halves. Use four or more threads.
+Supply a FASTA (plain or gzip) with unique sequence names and coordinate-sorted
+BAMs aligned to that assembly. The default build needs no Python environment,
+separate helper binaries or network access at runtime.
 
 ```bash
-build/src/rabbitbin bin --assembly assembly.fa --bam-list bam.list \
-    --threads 16 --output results/out --marker
+rabbitbin bin --assembly assembly.fa --bam-list bam.list \
+    --threads 16 --output results/out
 ```
 
-The selector sends one integer label per contig back to the same native
-process. Its regular writer emits `results/out.members.tsv` (including
-`TotalDepth`) and `results/out.bins.tsv`. Add `--bin-fasta` for sequences
-or `--bioboxes` for CAMI output. The temporary working directory is removed
-afterward. Marker mode defaults to seed 42, accepts an explicit `--seed`,
-and uses a fixed inclusive minimum of **200,000 bp**. The separate
-`--markers FILE` option is for the existing QC and refinement modes.
+The usual output writer emits `results/out.members.tsv` with `TotalDepth`
+and `results/out.bins.tsv`. Add `--bin-fasta` for sequences or `--bioboxes`
+for CAMI output. Marker mode defaults to seed 42, accepts an explicit
+`--seed`, and uses a fixed inclusive minimum of **200,000 bp**.
+
+* `--no-marker` runs the ordinary base partition and bypasses the marker cache.
+* `--marker` requires compatible inputs and reports an error on conflicting options.
+* Automatic mode keeps the base workflow for depth tables, sequence-only runs,
+  graph caches, CRAM, SNV mode, disabled dual depth, a different minimum bin
+  size, or alternative graph and refinement options. The log gives the reason.
+* Calibration uses matched contigs of at least 5,000 bp. If no such pair of
+  halves is available, or if no bin has enough marker support, the program
+  keeps the native partition and reports this in the log.
+* `--markers FILE` supplies a separate contig map for QC or refinement.
 
 ### Reusing features
 
 The first run computes hits from this assembly with the HMMs under
-`bin/reference/`. RabbitBin stores only the contig-to-marker table and
+`share/rabbitbin/marker/`. RabbitBin stores only the contig-to-marker table and
 validation hashes under `$XDG_CACHE_HOME/rabbitbin/markers/` (normally
 `~/.cache/rabbitbin/markers/`). Use `--marker-cache-dir DIR` to choose another
 location. `--no-marker-cache` bypasses both lookup and saving.
@@ -74,8 +51,25 @@ assignments or reference genome labels. Keep the directory private because
 the table includes contig names.
 
 The log reports whether hits were computed or reused, how much wall time the
-stage took, how long the merge waited for it, and the time to load the table.
+stage took, how long selection waited for it, and the time to load the table.
 A zero wait can still accompany CPU contention with the BAM scan.
+
+## Optional Python reference implementation
+
+This developer workflow retains intermediate files for comparisons. It
+requires Python 3.12, GCC, OpenMP, CMake, GNU patch and GNU time. Use plain
+FASTA and at least four CPU threads for this particular runner.
+
+```bash
+python3.12 -m venv scripts/marker/venv
+PYTHON="$PWD/scripts/marker/venv/bin/python"
+"$PYTHON" -m pip install -r scripts/marker/requirements.txt
+PYTHON="$PYTHON" bash scripts/marker/build.sh
+```
+
+The reference uses the same two files and builds private helper libraries.
+The C++ and Python implementations may differ near floating-point decision
+boundaries. See the [accuracy comparison](../../docs/marker-performance.md).
 
 ### Retaining the diagnostic files
 

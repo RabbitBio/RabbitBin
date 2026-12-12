@@ -3,9 +3,13 @@
 This package is for **Linux x86-64 with glibc 2.28 or newer** (not Alpine/musl,
 macOS, Windows, or ARM). It uses the portable CPU build, not `-march=native`.
 The OS supplies glibc and the dynamic loader; the other required shared
-libraries are included in `lib/`. Keep `bin/` and `lib/` together when moving
+libraries are included in `lib/`. Keep `bin/`, `lib/` and `share/` together when moving
 the package. No root access, Conda, compiler, external samtools or Python is
 needed for the main BAM-binning executable.
+
+Standard BAM runs use the native marker ensemble automatically. Keep the
+two reference files and their license in `share/rabbitbin/marker/`.
+The program runs offline. Use `--no-marker` to disable the ensemble.
 
 ## Quick start
 

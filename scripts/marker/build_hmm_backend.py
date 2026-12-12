@@ -61,7 +61,11 @@ def main():
         ):
             print("HMM backend is current")
             return
-    archive = output / f"pyhmmer-{VERSION}.tar.gz"
+    archive = HERE.parents[1] / "thirdparty" / f"pyhmmer-{VERSION}.tar.gz"
+    if not archive.exists():
+        archive = output / archive.name
+    elif sha(archive) != ARCHIVE_SHA:
+        raise RuntimeError("bundled HMM source checksum mismatch")
     if not archive.exists() or sha(archive) != ARCHIVE_SHA:
         temporary = output / "download.tmp"
         urllib.request.urlretrieve(ARCHIVE_URL, temporary)

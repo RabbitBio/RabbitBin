@@ -1,6 +1,6 @@
 // Compact, atomically published labels use the exact same row order as this
 // invocation's raw-measurement export. IDs follow native output traversal.
-static void rb_candidate_labels(const std::string &path, const BinMap &bins, size_t minimum) {
+static std::vector<int32_t> rb_partition(const BinMap &bins, size_t minimum) {
   std::vector<int32_t> labels(nobs + nobs1, -1);
   int32_t label = 0;
   for (const auto &bin : bins) {
@@ -13,6 +13,11 @@ static void rb_candidate_labels(const std::string &path, const BinMap &bins, siz
       labels[c] = label;
     ++label;
   }
+  return labels;
+}
+
+static void rb_candidate_labels(const std::string &path, const BinMap &bins, size_t minimum) {
+  auto labels = rb_partition(bins, minimum);
   const std::string temporary = path + ".tmp";
   FILE *f = fopen(temporary.c_str(), "wb");
   if (!f)
@@ -25,7 +30,8 @@ static void rb_candidate_labels(const std::string &path, const BinMap &bins, siz
 // Reuse this invocation's features and candidate topology. No prior partition,
 // marker result or reference genome label is consumed by this interface.
 static void rb_export_candidates(Graph &g, const BinMap &raw, bool has_depth,
-                                 const std::string &directory, RbRecruitProfiles &profiles) {
+                                 const std::string &directory, RbRecruitProfiles &profiles, RbSplitChoices &choices,
+                                 const std::function<void(const char *, std::vector<int32_t>)> &sink) {
   const auto saved_min = min_bin_bp;
   const auto saved_edge = min_edge_weight;
   const auto saved_power = g_edge_power;
@@ -35,7 +41,8 @@ static void rb_export_candidates(Graph &g, const BinMap &raw, bool has_depth,
   numThreads = std::min(decltype(numThreads)(16), saved_threads);
   omp_set_num_threads((int)numThreads);
   auto emit = [&](const char *name, const BinMap &bins) {
-    rb_candidate_labels(directory + "/" + name + ".labels.i32", bins, min_bin_bp);
+    if (sink) sink(name, rb_partition(bins, min_bin_bp));
+    else rb_candidate_labels(directory + "/" + name + ".labels.i32", bins, min_bin_bp);
   };
   auto rescue = [&](BinMap &bins) {
     if (!g_no_singleton_rescue)
@@ -53,7 +60,7 @@ static void rb_export_candidates(Graph &g, const BinMap &raw, bool has_depth,
   }
   auto refine = [&](BinMap bins, const char *name, const char *core = nullptr) {
     rescue(bins);
-    abundance_guided_split_current(bins);
+    abundance_guided_split_current(bins, std::strcmp(name, "native_split50") == 0 ? &choices : nullptr);
     if (core)
       emit(core, bins);
     recruit_unbinned_to_cores(bins, min_bin_bp, &profiles);

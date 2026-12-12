@@ -277,3 +277,12 @@ endif()
 install(TARGETS ${targets}
         DESTINATION bin/
        )
+
+set(marker_default OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64)$")
+  set(marker_default ON)
+endif()
+option(RABBITBIN_ENABLE_MARKER "Build native marker-guided BAM binning" ${marker_default})
+if(RABBITBIN_ENABLE_MARKER)
+  add_subdirectory(marker)
+endif()

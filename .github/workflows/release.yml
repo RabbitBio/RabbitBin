@@ -49,7 +49,7 @@ jobs:
           dnf install -y dnf-plugins-core epel-release
           dnf config-manager --set-enabled powertools
           dnf install -y gcc gcc-c++ cmake make git autoconf automake libtool \
-            pkgconf-pkg-config boost-devel python3 samtools patchelf binutils tar gzip which findutils
+            pkgconf-pkg-config boost-devel patch openssl-devel python3 samtools patchelf binutils tar gzip which findutils
       - uses: actions/checkout@v7
       - name: Verify version and configure
         run: |

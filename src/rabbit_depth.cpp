@@ -1209,7 +1209,7 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
 
   const char *b2env = getenv("RABBIT_DEPTH_B2");
   const bool useB2 = (snv == nullptr) && (!b2env || atoi(b2env) != 0);
-  const bool fragmentsOn = outCols && !outCols->fragment_output_prefix.empty();
+  const bool fragmentsOn = outCols && (outCols->fragment_means || !outCols->fragment_output_prefix.empty());
   if (fragmentsOn && (!useB2 || !dualOn || intraDepthVariance ||
                       outCols->fragment_min_length == 0))
     throw std::runtime_error("fragment depth requires B2, dual depth, means-only structured output");
@@ -1452,7 +1452,7 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
           fragmentsOn ? &fragmentLocal[s] : nullptr);
       shardOk[s] = ok ? 1 : 0;
     };
-    if (fragmentsOn && !outCols->thread_budget_file.empty() &&
+    if (fragmentsOn && (outCols->available_threads || !outCols->thread_budget_file.empty()) &&
         outCols->thread_limit > g_full_threads) {
       // Rebalance between ranges as HMM tasks become available and complete.
       // Worker zero samples the published budget and always remains active.
@@ -1475,13 +1475,17 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
           scan_shard(s);
           if (worker == 0) {
             int budget = 0;
-            std::ifstream input(outCols->thread_budget_file);
-            if ((input >> budget) && budget > 0 && budget <= limit && budget != active.load()) {
+            if (outCols->available_threads) budget = outCols->available_threads();
+            else {
+              std::ifstream input(outCols->thread_budget_file);
+              if (!(input >> budget)) budget = 0;
+            }
+            if (budget > 0 && budget <= limit && budget != active.load()) {
               {
                 std::lock_guard<std::mutex> guard(lock);
                 active = budget;
               }
-              fprintf(stderr, "[depth] Phase thread budget: scan = %d\n", budget);
+              if (!outCols->available_threads) fprintf(stderr, "[depth] Phase thread budget: scan = %d\n", budget);
               wake.notify_all();
             }
           }
@@ -1657,15 +1661,6 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
     }
     depthProfileMark("matrix_materialize");
     if (fragmentsOn) {
-      const std::string prefix = outCols->fragment_output_prefix;
-      std::ofstream nodes(prefix + ".depth.nodes.tsv");
-      std::ofstream samples(prefix + ".depth.samples.tsv");
-      std::ofstream binary(prefix + ".depth.f32", std::ios::binary);
-      if (!nodes || !samples || !binary) throw std::runtime_error("cannot open fragment depth outputs");
-      nodes << "index\tcontig\tlength_bp\tleft_bp\tright_bp\n";
-      samples << "sample\tbam\tedge_trim\n";
-      for (int bi = 0; bi < num_bams; ++bi)
-        samples << bi << '\t' << bamFilePaths[bi] << '\t' << bamEdge[bi] << '\n';
       std::vector<float> fragmentMeans(fragmentTids.size() * 2 * outCols->num_samples);
 #pragma omp parallel for schedule(static) num_threads(g_full_threads)
       for (size_t r = 0; r < fragmentTids.size(); ++r) {
@@ -1683,15 +1678,31 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
           }
         }
       }
-      for (size_t r = 0; r < fragmentTids.size(); ++r) {
-        const int32_t t = fragmentTids[r], cl = header->target_len[t];
-        nodes << r << '\t' << header->target_name[t] << '\t' << cl << '\t'
-              << cl / 2 << '\t' << cl - cl / 2 << '\n';
+      if (outCols->fragment_means) {
+        *outCols->fragment_means = std::move(fragmentMeans);
+        outCols->fragment_names->reserve(fragmentTids.size());
+        for (int t : fragmentTids)
+          outCols->fragment_names->emplace_back(header->target_name[t]);
+      } else {
+        const std::string prefix = outCols->fragment_output_prefix;
+        std::ofstream nodes(prefix + ".depth.nodes.tsv");
+        std::ofstream samples(prefix + ".depth.samples.tsv");
+        std::ofstream binary(prefix + ".depth.f32", std::ios::binary);
+        if (!nodes || !samples || !binary) throw std::runtime_error("cannot open fragment depth outputs");
+        nodes << "index\tcontig\tlength_bp\tleft_bp\tright_bp\n";
+        samples << "sample\tbam\tedge_trim\n";
+        for (int bi = 0; bi < num_bams; ++bi)
+          samples << bi << '\t' << bamFilePaths[bi] << '\t' << bamEdge[bi] << '\n';
+        for (size_t r = 0; r < fragmentTids.size(); ++r) {
+          const int32_t t = fragmentTids[r], cl = header->target_len[t];
+          nodes << r << '\t' << header->target_name[t] << '\t' << cl << '\t'
+                << cl / 2 << '\t' << cl - cl / 2 << '\n';
+        }
+        binary.write(reinterpret_cast<const char *>(fragmentMeans.data()),
+                     fragmentMeans.size() * sizeof(float));
+        nodes.flush(); samples.flush(); binary.flush();
+        if (!nodes || !samples || !binary) throw std::runtime_error("fragment depth write failed");
       }
-      binary.write(reinterpret_cast<const char *>(fragmentMeans.data()),
-                   fragmentMeans.size() * sizeof(float));
-      nodes.flush(); samples.flush(); binary.flush();
-      if (!nodes || !samples || !binary) throw std::runtime_error("fragment depth write failed");
       depthProfileMark("fragment_depth_output");
     }
     // Self-check hook: dump the structured matrix (name, length, per-sample

@@ -5,6 +5,7 @@
 // decompression overlaps the binning FASTA/sketch pass. The returned string is
 // byte-identical to the standalone rabbit_depth depth file.
 #include <cstdint>
+#include <functional>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -92,6 +93,10 @@ struct DepthMatrixOut {
   // Experimental read-only side channel. Empty prefix leaves production
   // depth unchanged; fragment minimum length is configured independently.
   std::string fragment_output_prefix;
+  // The caller owns these sinks until the depth future has completed.
+  std::vector<std::string> *fragment_names = nullptr;
+  std::vector<float> *fragment_means = nullptr;
+  std::function<int()> available_threads;
   size_t fragment_min_length = 0;
   // A marker run can release workers while the BAM scan is still in flight.
   std::string thread_budget_file;

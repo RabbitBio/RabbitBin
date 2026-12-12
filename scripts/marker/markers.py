@@ -7,7 +7,7 @@ import hashlib
 import urllib.request
 from pathlib import Path
 
-METACAT = Path(__file__).resolve().parent / "bin/reference"
+METACAT = Path(__file__).resolve().parents[2] / "data/marker"
 SOURCE = "https://raw.githubusercontent.com/liu-congcong/MetaCAT/5de573fbce0a6549010b07002e278620a7da22b9/MetaCAT/"
 DIGESTS = {
     "marker.py": "93fc55aadf03cbd518c096846dfabd0d21b5a8dc75a04d2c98b01753cef86404",

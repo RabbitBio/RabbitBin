@@ -18,6 +18,7 @@ if [ -n "$(git -C "$source_dir" status --porcelain)" ]; then
 fi
 test "$(uname -m)" = x86_64
 grep -q '^RABBITBIN_NATIVE_ARCH:BOOL=OFF$' "$build_dir/CMakeCache.txt"
+grep -q '^RABBITBIN_ENABLE_MARKER:BOOL=ON$' "$build_dir/CMakeCache.txt"
 for dep in ZLIB HTSLIB LIBDEFLATE; do
   grep -q "^RABBITBIN_USE_SYSTEM_${dep}:BOOL=OFF$" "$build_dir/CMakeCache.txt"
 done
@@ -32,7 +33,7 @@ mkdir -p "$package/lib" "$package/licenses" "$package/test"
 # other dependencies, including transitive Boost/C++/OpenMP runtime libraries.
 is_system_lib() {
   case "$1" in
-    libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|librt.so.1|libresolv.so.2|libutil.so.1|ld-linux*) return 0 ;;
+    libc.so.6|libm.so.6|libmvec.so.1|libpthread.so.0|libdl.so.2|librt.so.1|libresolv.so.2|libutil.so.1|ld-linux*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -113,11 +114,12 @@ if command -v rpm >/dev/null; then
 fi
 cp "$source_dir/test/contigs.fa" "$source_dir/test/contigs-1000.fastq.bam" \
    "$source_dir/test/contigs_depth.txt" "$source_dir/test/test_installation.py" \
-   "$source_dir/test/binary_smoke.sh" "$package/test/"
+   "$source_dir/test/binary_smoke.sh" "$source_dir/test/marker_smoke.sh" "$package/test/"
 {
   printf 'version=%s\ncommit=%s\nbuild_utc=%s\n' "$version" "$revision" "$(date -u +%FT%TZ)"
   printf 'platform=linux-x86_64\nminimum_glibc=2.28\nobserved_glibc_symbols=%s\n' "$max_glibc"
-  printf 'native_arch=OFF\n'
+  printf 'native_arch=OFF\nmarker=ON\n'
+  (cd "$package" && sha256sum share/rabbitbin/marker/{marker.py,markers.gz})
   gcc --version | head -n 1
   cmake --version | head -n 1
   "$patchelf" --version

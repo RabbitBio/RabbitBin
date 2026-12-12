@@ -1,8 +1,8 @@
 # Additional commands and options
 
 For installation and the standard BAM/depth workflow, start with the
-[README](../README.md). These details are optional; ordinary binning needs
-neither marker tools nor reference genome labels.
+[README](../README.md). Standard BAM runs use local marker profiles.
+They need no external marker command or reference genome labels.
 
 ## Commands
 
@@ -98,9 +98,10 @@ rabbitbin amber \
 | `--split-max-k` | 6 | Maximum sub-clusters per split bin |
 | `--split-kmeans-restarts` | 10 | K-means initializations tested for each K |
 | `--percent-identity` | 97 | Min read identity when reading BAMs |
-| `--marker` | off | [Marker-guided ensemble](../scripts/marker/README.md) with local reference profiles, sorted BAM input and a 200,000 bp output floor |
-| `--marker-cache-dir` | user cache | Directory for verified per-assembly hits with `--marker` |
-| `--no-marker-cache` | off | With `--marker`, recompute all hits and bypass the cache |
+| `--marker` | automatic | Require the [native marker ensemble](../scripts/marker/README.md) with sorted BAM input and a 200,000 bp output floor |
+| `--no-marker` | off | Disable the ensemble and its cache for this run |
+| `--marker-cache-dir` | user cache | Directory for verified per-assembly hits |
+| `--no-marker-cache` | off | Recompute all hits and bypass the cache |
 | `--markers` | — | Contig→marker map, required by `--qc`/`--purify`/`--auto`/`--autotune` |
 | `--qc` | off | Annotate `bins.tsv` with SCG completeness/contamination + MIMAG tier |
 | `--bioboxes` | off | Also write a CAMI bioboxes `<prefix>.binning` |
@@ -116,7 +117,7 @@ To generate that marker map, install Prodigal, HMMER's `hmmsearch`, and a
 single-copy marker HMM collection. Set `RABBITBIN_MARKER_HMM` to that HMM file,
 then run `rabbitbin_markers.sh contigs.fa contigs.markers.tsv 32`.
 These external tools are not needed if you already have a compatible marker
-map, and neither tools nor markers are required for default binning.
+map. The automatic ensemble uses the installed profiles directly.
 
 ## Key options (`depth`)
 

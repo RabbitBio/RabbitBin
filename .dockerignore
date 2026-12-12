@@ -16,3 +16,7 @@ bin
 /.project
 /.pydevproject
 /Build (GNU)/
+
+scripts/marker/venv
+scripts/marker/bin
+**/__pycache__

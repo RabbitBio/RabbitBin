@@ -8,7 +8,9 @@ The exact source commit is embedded in `rabbitbin --version` and `BUILDINFO.txt`
 Installation fixes include explicit Conda channels and an environment file,
 GCC 15 header compatibility, dependency-prefix discovery, Git source-archive
 revision metadata, CTest fixture dependencies, and shell quoting/error handling.
-No binning algorithms, default thresholds or dataset-specific tuning changed.
+Standard BAM runs now use the built-in marker ensemble, with the same
+200,000 bp size minimum. The reference files are included in `share/`.
+Use `--no-marker` to run the base partition.
 
 Release CI builds on Rocky Linux 8 with portable CPU settings, runs the full
 CTest suite, and gates publication on unpacked-binary tests in fresh Rocky

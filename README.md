@@ -13,6 +13,10 @@ Python are **not required for normal binning**.
 
 Choose **one** of the following routes. Linux is the tested platform.
 
+For automatic marker binning, build this revision from source or use a binary
+whose `rabbitbin bin --help` lists `--no-marker`. Previously published binaries
+retain their original behavior.
+
 ### Option A: precompiled binary (no compilation)
 
 For Linux x86-64 with glibc 2.28 or newer, download the binary archive and its
@@ -30,7 +34,7 @@ cd rabbitbin-1.0.0-linux-x86_64-glibc2.28
 export PATH="$PWD/bin:$PATH"
 ```
 
-Keep the extracted `bin/` and `lib/` directories together. This route needs no
+Keep the extracted `bin/`, `lib/` and any `share/` directory together. This route needs no
 compiler, Conda, Python, or external `samtools`. An optional offline check is:
 
 ```bash
@@ -136,16 +140,23 @@ identical to supplying an ordinary mean-depth table; see
 
 ## Quick start
 
-After the [one-time marker setup](scripts/marker/README.md), add `--marker`
-to a sorted-BAM run to use the marker-guided ensemble. It writes the usual
-`.members.tsv` and `.bins.tsv` and keeps bins of at least 200,000 bp.
-The local profiles work offline. Repeat runs verify and reuse only marker
-hits for the same assembly. Omit the flag for ordinary binning.
+A standard sorted-BAM run uses the [native marker ensemble](scripts/marker/README.md)
+by default. The two [reference files](data/marker/README.md) ship with the source
+and are installed automatically. Binning works offline, without Python or a
+separate marker command.
 
 ```bash
 rabbitbin bin --assembly contigs.fa --bam-list bams.txt \
-  --output results/out --threads 8 --marker
+  --output results/out --threads 8
 ```
+
+Add `--no-marker` to use a single partition. Both modes write the usual
+`.members.tsv` and `.bins.tsv` and keep bins of at least 200,000 bp by default.
+For the same assembly, RabbitBin can reuse verified marker hits. It recomputes
+depth, the graph and bin assignments on every fresh BAM run. Depth tables,
+sequence-only runs, graph caches, custom size thresholds and incompatible
+graph options keep the single-partition workflow. The log explains the choice.
+Use `--marker` to require a compatible input mode.
 
 The examples assume `rabbitbin --version` works. Replace the input paths with
 your own. `--threads 8` is a resource choice; `--seed 1` fixes the random seed
@@ -206,8 +217,9 @@ If no bins are emitted for a tiny input, check the 200 kb minimum bin size;
 the smoke tests lower this limit **only for their tiny test fixture**.
 
 For a reproducible record, save the full command, `rabbitbin --version`, input
-files, and console output (for example, append `> run.log 2>&1`). The default
-seed is time-based (`0`), so specify a nonzero `--seed` for reported runs.
+files, and console output (for example, append `> run.log 2>&1`). The ensemble
+defaults to seed 42. Other modes use a time-based seed by default. Specify the
+same nonzero `--seed` in both arms of a comparison.
 
 ## Further documentation
 
@@ -219,8 +231,8 @@ seed is time-based (`0`), so specify a nonzero `--seed` for reported runs.
 - [Performance diagnostics and optimization checks](docs/performance.md)
 
 Run `rabbitbin bin --help` or `rabbitbin <command> --help` for all options.
-Marker-based QC/purification needs extra tools and marker data only when
-explicitly requested; default binning does not need them.
+The separate `--markers FILE` interface for QC and purification takes an
+existing contig map. The default ensemble creates its own marker features.
 RabbitBin uses [RabbitBAM](https://github.com/RabbitBio/RabbitBAM/tree/sortedbam)
 for parallel BAM I/O.
 
@@ -228,3 +240,6 @@ for parallel BAM I/O.
 
 RabbitBin is distributed under the [BSD 3-Clause license](LICENSE). Attribution
 and third-party notices are recorded in [license.txt](license.txt).
+
+The [bundled marker reference](data/marker/README.md) retains the upstream
+MetaCAT license. See also the [HMMER source and license notes](thirdparty/README.md).

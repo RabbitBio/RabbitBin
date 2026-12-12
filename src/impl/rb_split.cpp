@@ -137,7 +137,18 @@ static double fkmv_silhouette(const float *X, size_t n, size_t d,
 
 // Re-split output-sized, internally multi-modal bins using per-sample
 // log-abundance K-means, choosing K by mean silhouette.
-static void abundance_guided_split_current(BinMap &cls) {
+// The baseline and the 0.50 candidate differ only in their acceptance
+// threshold. Reuse their K-means work within this run only when the ordered
+// contigs and the RNG row index both match.
+struct RbSplitChoice {
+  ContigVector items;
+  std::vector<int> labels;
+  int k = 1;
+  double silhouette = -1.;
+};
+using RbSplitChoices = std::vector<RbSplitChoice>;
+
+static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices = nullptr) {
   if (num_depth_samples < 1) {
     verbose_message("Abundance split: needs >=1 abundance sample — skipped\n");
     return;
@@ -172,41 +183,49 @@ static void abundance_guided_split_current(BinMap &cls) {
     const size_t n = items.size();
     if (audit) audit->attempted = true;
 
-    const size_t sd = (size_t)num_depth_samples;
-    auto tk0 = std::chrono::steady_clock::now();
-    std::vector<float> X(n * sd);
-    for (size_t r = 0; r < n; ++r)
-      for (size_t i = 0; i < sd; ++i)
-        X[r * sd + i] = (float)std::log(depth_at(items[r], i) + 1.0);
-    if (g_km_prof) rb_prof_add(g_ms_feat, tk0);
+    RbSplitChoice local;
+    auto &choice = choices ? (*choices)[bi] : local;
+    auto &best_k = choice.k;
+    auto &best_sil = choice.silhouette;
+    auto &best_labels = choice.labels;
+    if (!choices || choice.items != items) {
+      if (choices) {
+        choice = RbSplitChoice{};
+        choice.items = items;
+      }
+      const size_t sd = (size_t)num_depth_samples;
+      auto tk0 = std::chrono::steady_clock::now();
+      std::vector<float> X(n * sd);
+      for (size_t r = 0; r < n; ++r)
+        for (size_t i = 0; i < sd; ++i)
+          X[r * sd + i] = (float)std::log(depth_at(items[r], i) + 1.0);
+      if (g_km_prof) rb_prof_add(g_ms_feat, tk0);
 
-    const uint64_t rng_seed =
-        (seed ? (uint64_t)seed : 1ULL) + bi * 2654435761ULL;
-    std::mt19937 rng((unsigned)rng_seed);
-    int best_k = 1;
-    double best_sil = -1.0;
-    std::vector<int> best_labels;
-    const int kmax = std::min((int)n - 1, splitMaxK);
-    for (int k = 2; k <= kmax; ++k) {
-      tk0 = std::chrono::steady_clock::now();
-      std::vector<int> lab = rb_kmeans(X.data(), n, sd, k, rng);
-      if (g_km_prof) rb_prof_add(g_ms_kmeans, tk0);
-      std::vector<char> seen((size_t)k, 0);
-      int represented = 0;
-      for (int label : lab)
-        if (!seen[(size_t)label]) {
-          seen[(size_t)label] = 1;
-          ++represented;
+      const uint64_t rng_seed =
+          (seed ? (uint64_t)seed : 1ULL) + bi * 2654435761ULL;
+      std::mt19937 rng((unsigned)rng_seed);
+      const int kmax = std::min((int)n - 1, splitMaxK);
+      for (int k = 2; k <= kmax; ++k) {
+        tk0 = std::chrono::steady_clock::now();
+        std::vector<int> lab = rb_kmeans(X.data(), n, sd, k, rng);
+        if (g_km_prof) rb_prof_add(g_ms_kmeans, tk0);
+        std::vector<char> seen((size_t)k, 0);
+        int represented = 0;
+        for (int label : lab)
+          if (!seen[(size_t)label]) {
+            seen[(size_t)label] = 1;
+            ++represented;
+          }
+        if (represented < 2) continue;
+
+        tk0 = std::chrono::steady_clock::now();
+        const double sil = fkmv_silhouette(X.data(), n, sd, lab, k, rng);
+        if (g_km_prof) rb_prof_add(g_ms_sil, tk0);
+        if (sil > best_sil) {
+          best_sil = sil;
+          best_k = k;
+          best_labels = std::move(lab);
         }
-      if (represented < 2) continue;
-
-      tk0 = std::chrono::steady_clock::now();
-      const double sil = fkmv_silhouette(X.data(), n, sd, lab, k, rng);
-      if (g_km_prof) rb_prof_add(g_ms_sil, tk0);
-      if (sil > best_sil) {
-        best_sil = sil;
-        best_k = k;
-        best_labels = std::move(lab);
       }
     }
 
@@ -228,6 +247,7 @@ static void abundance_guided_split_current(BinMap &cls) {
   bins.reserve(cls.size());
   for (auto &kv : cls) bins.push_back(&kv.second);
   const size_t nbins = bins.size();
+  if (choices) choices->resize(nbins);
 
   std::vector<size_t> order(nbins);
   for (size_t i = 0; i < nbins; ++i) order[i] = i;

@@ -20,6 +20,9 @@
 #ifdef RABBITBIN_FUSE
 // Fused build: in-process BAM→depth (defined in rabbit_depth.cpp, linked in).
 #include "rabbit_depth_fuse.h"
+#ifdef RABBITBIN_ENABLE_MARKER
+#include "marker/pipeline.h"
+#endif
 #endif
 // ── ProbMinHash4 weighted path (RabbitSketch), selectable via RABBIT_PMH=1 ──
 #include "probmh.h"
@@ -3472,7 +3475,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       ("bin-fasta", po::value<bool>(&binFastaWanted)->zero_tokens(), "Also write per-bin FASTA files (keeps sequences in RAM)")
       ("no-sample-depths", po::value<bool>(&noSampleDepths)->zero_tokens(), "Omit per-sample depths in headers")
       ("seed", po::value<unsigned long long>(&seed)->default_value(0), "Random seed (0=time)")
-      ("marker", "Use the marker ensemble with local profiles and automatic hit reuse (sorted BAMs)")
+      ("marker", "Require the marker ensemble (default for compatible sorted BAM runs)")
+      ("no-marker", "Disable the automatic marker ensemble and hit cache")
       ("marker-cache-dir", po::value<std::string>(), "Marker hit cache directory (default: user cache)")
       ("no-marker-cache", "Recompute markers without reading or writing the hit cache")
       ("marker-seed", po::value<std::string>(&marker_seed_file)->default_value(""), "Optional marker seed file")
@@ -3611,15 +3615,31 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     return vm.count("help") ? 0 : 1;
   }
 
-  if (vm.count("marker")) {
-#ifdef RABBITBIN_FUSE
-    return rb_launch_marker(vm);
-#else
-    throw std::runtime_error("--marker requires a fused BAM build");
-#endif
+  const bool require_marker = vm.count("marker") || vm.count("marker-cache-dir") || vm.count("no-marker-cache");
+  if (vm.count("no-marker") && require_marker)
+    throw std::runtime_error("--no-marker conflicts with --marker and marker cache options");
+  if (vm.count("marker-cache-dir") && vm.count("no-marker-cache"))
+    throw std::runtime_error("choose either --no-marker-cache or --marker-cache-dir");
+  bool use_marker = false;
+  std::function<void(const char *, std::vector<int32_t>)> marker_sink;
+#ifdef RABBITBIN_ENABLE_MARKER
+  std::shared_ptr<rb_marker::Pipeline> marker;
+  if (!vm.count("no-marker")) {
+    auto reason = rb_marker_incompatible(vm);
+    if (reason.empty()) {
+      use_marker = true;
+      if (!user_set_seed) seed = 42;
+      if (vm.at("min-contig-length").defaulted()) fuse_min_contig_len = 1000;
+    } else if (require_marker) {
+      throw std::runtime_error("--marker: " + reason);
+    } else if (!quiet && !vm.count("export-candidates")) {
+      cerr << "[marker] disabled, " << reason << "\n";
+    }
   }
-  if (vm.count("marker-cache-dir") || vm.count("no-marker-cache"))
-    throw std::runtime_error("marker cache options require --marker");
+#else
+  if (require_marker) throw std::runtime_error("rebuild with -DRABBITBIN_ENABLE_MARKER=ON");
+#endif
+  const bool need_candidates = use_marker || !g_candidate_output_dir.empty();
 
   if (!g_candidate_output_dir.empty() &&
       (no_gold || getenv("RABBIT_REUSE_SWEEP") || g_auto_select || g_ensemble || g_autotune ||
@@ -3748,7 +3768,23 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       numThreads = std::min(numThreads, hw); // explicit -t: cap to online CPUs
   }
   const size_t requested_threads = numThreads;
+#ifdef RABBITBIN_ENABLE_MARKER
+  if (use_marker) {
+    marker = std::make_shared<rb_marker::Pipeline>(inFile, rb_marker_reference(),
+                                                  rb_marker_cache(vm), numThreads, min_bin_bp);
+    marker_sink = [marker](const char *name, std::vector<int32_t> labels) {
+      marker->submit(name, std::move(labels));
+    };
+  }
+#endif
   auto apply_phase_thread_budget = [&](const char *phase) {
+#ifdef RABBITBIN_ENABLE_MARKER
+    if (marker) {
+      numThreads = marker->budget();
+      omp_set_num_threads((int)numThreads);
+      return;
+    }
+#endif
     if (g_phase_thread_budget_file.empty()) return;
     std::ifstream budget_file(g_phase_thread_budget_file);
     size_t budget = 0;
@@ -3916,6 +3952,14 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         cols->fragment_min_length = g_fragment_min_length;
         cols->thread_budget_file = g_phase_thread_budget_file;
         cols->thread_limit = (int)requested_threads;
+#ifdef RABBITBIN_ENABLE_MARKER
+        if (marker) {
+          cols->fragment_names = &marker->fragment_names;
+          cols->fragment_means = &marker->fragment_depth;
+          cols->fragment_min_length = 2500;
+          cols->available_threads = [marker]() { return marker->budget(); };
+        }
+#endif
         // intraDepthVariance=false: the structured fill computes per-sample means
         // directly from the raw depth sums (identical to variance.mean), so the
         // full num_bams × n_targets variance matrix (~1 GB on million-contig
@@ -4914,7 +4958,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   // cache (g_large_means/g_depth_raw cached, depth_matrix already ranked) so it
   // is skipped entirely.
   if (!from_cache) {
-  if ((!g_model_features.empty() || !marker_seed_file.empty() || g_split_abundance ||
+  if ((use_marker || !g_model_features.empty() || !marker_seed_file.empty() || g_split_abundance ||
        (g_bin_recruit && low_sample_coverage())) &&
       num_depth_samples >= 1) {
     g_large_means.assign((size_t)nobs * num_depth_samples, 0.0f);
@@ -5027,6 +5071,9 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                   getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
   if (g_coverage_samples >= 3) verbose_message("Calculated spearman for large contigs\n");
   if (!g_model_features.empty()) rb_export_model_features(g_model_features);
+#ifdef RABBITBIN_ENABLE_MARKER
+  if (marker) marker->prepare(rb_marker_inputs());
+#endif
 
   rb_phase("parse+sketch done");
   if (!from_cache) rb_seq_integrity_check("post-parse");
@@ -5145,6 +5192,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
   BinMap cls;
   RbRecruitProfiles recruit_profiles;
+  RbSplitChoices split_choices;
   do {
     std::vector<size_t> mems;
     {
@@ -5708,7 +5756,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       // earlier, before edgeScore.  Release it before LP to avoid carrying both
       // sComp + edgeScore (8·E) through propagation.  --certify re-derives
       // edgeScore from sComp, so keep it in that case.
-      if (!g_certify && g_candidate_output_dir.empty()) std::vector<StoredDistance>().swap(g.sComp);
+      if (!g_certify && !need_candidates) std::vector<StoredDistance>().swap(g.sComp);
 
       // ── 5. Label propagation ───────────────────────────────────────────
       verbose_message("Starting Label Propagation. connected=%zu nobs=%d "
@@ -5793,11 +5841,11 @@ static int rb_cmd_bin(int ac, char *av[]) try {
           cls[membership[i]].push_back(i);
       }
       mems = membership;
-      if (!g_candidate_output_dir.empty()) {
-        rb_export_candidates(g, cls, has_depth, g_candidate_output_dir, recruit_profiles);
+      if (need_candidates) {
+        rb_export_candidates(g, cls, has_depth, g_candidate_output_dir, recruit_profiles, split_choices, marker_sink);
         // The coordinated ensemble gives the model the released graph budget.
         // Keep its final native refinement within the candidate-stage budget.
-        if (!g_phase_thread_budget_file.empty()) {
+        if (use_marker || !g_phase_thread_budget_file.empty()) {
           numThreads = std::min(size_t(16), numThreads);
           omp_set_num_threads((int)numThreads);
           verbose_message("Phase thread budget: refinement = %zu\n",numThreads);
@@ -5844,12 +5892,12 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       marker_guided_split(c);
     } else if (g_split_abundance) {
       verbose_message("Abundance-guided bin splitting (marker-free)...\n");
-      abundance_guided_split_current(c);
+      abundance_guided_split_current(c, need_candidates ? &split_choices : nullptr);
     }
     rb_phase("  split: abundance");
     if (g_bin_recruit) {
       recruit_unbinned_to_cores(c, min_bin_bp,
-                                g_candidate_output_dir.empty() ? nullptr : &recruit_profiles);
+                                need_candidates ? &recruit_profiles : nullptr);
       rb_phase("  recruit: long+short post-split cores");
     }
     if (g_purify) {
@@ -5877,9 +5925,18 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     rb_phase("refinement done");
     if (!g_candidate_output_dir.empty())
       rb_candidate_labels(g_candidate_output_dir + "/baseline.labels.i32", cls, min_bin_bp);
-    const bool selected = !g_candidate_output_dir.empty() &&
-                          std::getenv("RABBITBIN_MARKER_PIPE") != nullptr;
+    bool selected = !g_candidate_output_dir.empty() &&
+                    std::getenv("RABBITBIN_MARKER_PIPE") != nullptr;
     if (selected) rb_read_marker_selection(cls);
+#ifdef RABBITBIN_ENABLE_MARKER
+    if (marker) {
+      auto labels = marker->select(rb_partition(cls, min_bin_bp));
+      if (!labels.empty()) {
+        rb_apply_marker_selection(cls, labels);
+        selected = true;
+      }
+    }
+#endif
     verbose_message("Outputting bins\n");
     output_bins(cls, selected);
   } else {

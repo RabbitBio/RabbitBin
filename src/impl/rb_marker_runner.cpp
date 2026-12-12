@@ -1,77 +1,120 @@
-// Optional marker runner. Only explicit --marker calls need Python or profiles.
-// Use argv directly, never a shell command constructed from user paths.
-#ifdef RABBITBIN_FUSE
-static int rb_launch_marker(const po::variables_map &options) {
-  namespace fs = boost::filesystem;
+// Marker profiles are installed next to the executable. Never search the
+// input directory or start an interpreter based on a user-supplied path.
+#ifdef RABBITBIN_ENABLE_MARKER
+static std::string rb_marker_incompatible(const po::variables_map &options) {
+  if (!cache_load_file.empty())
+    return "a graph cache has no fragment depths";
   if (fuse_bams.empty() || !depth_file.empty())
-    throw std::runtime_error("--marker requires sorted BAM input via --bam or --bam-list");
+    return "sorted BAM input is required";
   if (min_bin_bp != 200000)
-    throw std::runtime_error("--marker uses a fixed --min-bin-size of 200000 bp");
-  if (options.count("no-marker-cache") && options.count("marker-cache-dir"))
-    throw std::runtime_error("choose either --no-marker-cache or --marker-cache-dir");
+    return "the marker ensemble uses --min-bin-size 200000";
+  if (g_strain_scan || !g_reference_file.empty())
+    return "SNV/CRAM input is unsupported";
+  for (const auto &bam : fuse_bams)
+    if (bam.size() >= 5 && bam.compare(bam.size() - 5, 5, ".cram") == 0)
+      return "CRAM input is unsupported";
+  if (fuse_dual_depth <= 0 ||
+      (getenv("RABBIT_DUAL_DEPTH") && atoi(getenv("RABBIT_DUAL_DEPTH")) <= 0) ||
+      (getenv("RABBIT_DEPTH_B2") && atoi(getenv("RABBIT_DEPTH_B2")) == 0))
+    return "dual-depth BAM scanning is required";
+  if (getenv("RABBIT_REUSE_SWEEP") || getenv("RABBIT_SEED_ENSEMBLE") || rb_env_snn_on() ||
+      rb_env_edge_cut_mode() != 0)
+    return "an alternative graph mode is enabled";
+  static const std::set<std::string> compatible{"marker",
+                                                "marker-cache-dir",
+                                                "no-marker-cache",
+                                                "assembly",
+                                                "fasta",
+                                                "output",
+                                                "threads",
+                                                "seed",
+                                                "bam",
+                                                "bam-list",
+                                                "min-bin-size",
+                                                "sketch-m",
+                                                "max-edges",
+                                                "dual-depth",
+                                                "min-contig-length",
+                                                "verbose",
+                                                "quiet",
+                                                "bin-fasta",
+                                                "no-bin-fasta",
+                                                "no-sample-depths",
+                                                "labels-only",
+                                                "save-matrix",
+                                                "unbinned",
+                                                "bioboxes",
+                                                "percent-identity",
+                                                "min-contig-depth",
+                                                "max-edge-bases",
+                                                "long-read"};
+  for (const auto &option : options)
+    if (!option.second.defaulted() && !compatible.count(option.first))
+      return "incompatible option --" + option.first;
+  return {};
+}
 
-  // Only use a runner installed with this executable or explicitly configured
-  // by the user. Never search the input directory for executable scripts.
-  const fs::path exe = fs::canonical("/proc/self/exe");
-  const fs::path prefix = exe.parent_path().parent_path();
-  fs::path home = prefix / "share/rabbitbin/marker";
+static std::string rb_marker_reference() {
+  namespace fs = boost::filesystem;
+  fs::path home =
+      fs::canonical("/proc/self/exe").parent_path().parent_path() / "share/rabbitbin/marker";
   if (const char *path = std::getenv("RABBITBIN_MARKER_HOME"))
     home = fs::absolute(path);
-  else if (!fs::is_regular_file(home / "run_pipeline.py"))
-    home = prefix.parent_path() / "scripts/marker";
-  if (!fs::is_regular_file(home / "run_pipeline.py") ||
-      !fs::is_regular_file(home / "bin/marker_seed"))
-    throw std::runtime_error("build scripts/marker first (see scripts/marker/README.md), "
-                             "or set RABBITBIN_MARKER_HOME to the built marker directory");
+  if (!fs::is_regular_file(home / "markers.gz") || !fs::is_regular_file(home / "marker.py"))
+    throw std::runtime_error("missing marker files in " + home.string() +
+                             ". Reinstall RabbitBin or use --no-marker");
+  return home.string();
+}
 
-  const fs::path python = home / "venv/bin/python";
-  std::vector<std::string> args{
-      fs::exists(python) ? python.string() : "python3", (home / "run_pipeline.py").string(),
-      "--rabbitbin", exe.string(), "--assembly", fs::absolute(inFile).string(),
-      "--bin-prefix", fs::absolute(outFile).string(),
-      "--seed", std::to_string(options.at("seed").defaulted() ? 42 : seed),
-      "--sketch-m", std::to_string(sketch_size), "--max-edges", std::to_string(maxEdges),
-      "--dual-depth", std::to_string(fuse_dual_depth),
-      "--min-contig-length", std::to_string(options.at("min-contig-length").defaulted()
-                                                ? 1000 : fuse_min_contig_len)};
-  if (numThreads) {
-    args.push_back("--threads");
-    args.push_back(std::to_string(numThreads));
-  }
-  // Boost has already expanded --bam-list and positional BAMs, in order.
-  for (const auto &bam : fuse_bams) {
-    args.push_back("--input-bam");
-    args.push_back(fs::absolute(bam).string());
-  }
-  if (options.count("marker-cache-dir")) {
-    args.push_back("--marker-cache-dir");
-    args.push_back(fs::absolute(options.at("marker-cache-dir").as<std::string>()).string());
-  }
-  if (options.count("no-marker-cache")) args.push_back("--no-marker-cache");
+static std::string rb_marker_cache(const po::variables_map &options) {
+  if (options.count("no-marker-cache"))
+    return {};
+  if (options.count("marker-cache-dir"))
+    return options.at("marker-cache-dir").as<std::string>();
+  if (const char *dir = std::getenv("XDG_CACHE_HOME"))
+    if (*dir)
+      return std::string(dir) + "/rabbitbin/markers";
+  if (const char *dir = std::getenv("HOME"))
+    if (*dir)
+      return std::string(dir) + "/.cache/rabbitbin/markers";
+  return {};
+}
 
-  // The ensemble exports a fixed set of candidates. Reject incompatible
-  // experimental modes explicitly instead of silently discarding options.
-  static const std::set<std::string> handled{
-      "marker", "marker-cache-dir", "no-marker-cache", "assembly", "fasta", "output",
-      "threads", "seed", "bam", "bam-list", "min-bin-size", "sketch-m", "max-edges",
-      "dual-depth", "min-contig-length"};
-  static const std::set<std::string> forwarded{
-      "verbose", "bin-fasta", "no-bin-fasta", "no-sample-depths", "labels-only",
-      "save-matrix", "unbinned", "bioboxes"};
-  args.push_back("--bin-options");
-  for (const auto &option : options) {
-    if (option.second.defaulted() || handled.count(option.first)) continue;
-    if (!forwarded.count(option.first))
-      throw std::runtime_error("--marker does not support --" + option.first);
-    args.push_back("--" + option.first);
-  }
-  std::vector<char *> argv;
-  for (auto &arg : args) argv.push_back(&arg[0]);
-  argv.push_back(nullptr);
-  execvp(argv[0], argv.data());
-  throw std::runtime_error("cannot start marker runner with " + args.front());
+static rb_marker::Inputs rb_marker_inputs() {
+  rb_marker::Inputs in;
+  in.nlong = nobs;
+  in.samples = g_coverage_samples;
+  in.names = contig_names;
+  in.names.insert(in.names.end(), small_contig_names.begin(), small_contig_names.end());
+  in.lengths.assign(seq_lens.begin(), seq_lens.end());
+  in.lengths.insert(in.lengths.end(), small_seq_lens.begin(), small_seq_lens.end());
+  if (in.samples == 0 || in.samples * 2 != num_depth_samples ||
+      g_large_means.size() != nobs * num_depth_samples || in.names.size() != nobs + nobs1)
+    throw std::runtime_error("raw marker inputs unavailable");
+  in.depth.resize((nobs + nobs1) * in.samples);
+#pragma omp parallel for schedule(static)
+  for (size_t i = 0; i < nobs + nobs1; ++i)
+    for (size_t j = 0; j < in.samples; ++j)
+      in.depth[i * in.samples + j] =
+          i < nobs ? g_large_means[i * num_depth_samples + j] : small_depth_matrix(i - nobs, j);
+  return in;
 }
 #endif
+
+static void rb_apply_marker_selection(BinMap &bins, const std::vector<int32_t> &labels) {
+  bins.clear();
+  for (size_t i = 0; i < labels.size(); ++i) {
+    const int32_t label = labels[i];
+    if (label == -1)
+      continue;
+    if (label < 0 || size_t(label) >= labels.size())
+      throw std::runtime_error("invalid marker bin ID");
+    bins[label].push_back(i);
+  }
+  for (size_t id = 0; id < bins.size(); ++id)
+    if (!bins.count(int(id)))
+      throw std::runtime_error("noncontiguous marker bin IDs");
+}
 
 // One int32 per row of this invocation's measurement export, in native byte
 // order. Reading from the parent pipe makes premature exit an EOF, and keeps
@@ -81,14 +124,5 @@ static void rb_read_marker_selection(BinMap &bins) {
   if (!std::cin.read(reinterpret_cast<char *>(labels.data()), labels.size() * sizeof(int32_t)) ||
       std::cin.peek() != std::char_traits<char>::eof())
     throw std::runtime_error("invalid marker label count");
-  bins.clear();
-  for (size_t i = 0; i < labels.size(); ++i) {
-    const int32_t label = labels[i];
-    if (label == -1) continue;
-    if (label < 0 || size_t(label) >= labels.size())
-      throw std::runtime_error("invalid marker bin ID");
-    bins[label].push_back(i);
-  }
-  for (size_t id = 0; id < bins.size(); ++id)
-    if (!bins.count(int(id))) throw std::runtime_error("noncontiguous marker bin IDs");
+  rb_apply_marker_selection(bins, labels);
 }

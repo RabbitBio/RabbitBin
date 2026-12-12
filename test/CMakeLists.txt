@@ -125,3 +125,11 @@ add_test(NAME test_version_metadata
                  "-DMODULE_DIR=${CMAKE_SOURCE_DIR}/cmake/Modules"
                  "-DWORK_DIR=${CMAKE_BINARY_DIR}/test-version-metadata"
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/test_version_metadata.cmake)
+
+if(TARGET rb_marker)
+  add_executable(test_marker_model test_marker_model.cpp)
+  target_link_libraries(test_marker_model PRIVATE rb_marker)
+  add_test(NAME test_marker_model COMMAND test_marker_model)
+  add_test(NAME test_marker_installation
+           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/marker_smoke.sh $<TARGET_FILE:rabbitbin>)
+endif()
