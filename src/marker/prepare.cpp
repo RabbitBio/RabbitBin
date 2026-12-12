@@ -1,6 +1,8 @@
 #include <cmath>
 #include "model.h"
 #include "composition.h"
+#include <algorithm>
+#include <memory>
 #include <numeric>
 #include <sstream>
 
@@ -67,38 +69,48 @@ double quantile(vector<double> &v, double fraction) {
   return v[k] + (p - k) * (hi - v[k]);
 }
 
-Composition composition(const string &assembly, int workers) {
-  vector<Counts> all;
+Composition composition(const string &assembly, rb_tasks::InputPool &pool) {
+  // The number of FASTA rows (including calibration halves) is unknown.
+  // Grow by fixed blocks so a reallocation never copies all 136 columns.
+  constexpr size_t block_size = 4096;
+  vector<unique_ptr<Counts[]>> blocks;
+  size_t count = 0;
+  auto row_at = [&](size_t i) -> Counts & { return blocks[i / block_size][i % block_size]; };
+  auto append = [&](const Counts &row) {
+    if (!(count % block_size)) blocks.push_back(unique_ptr<Counts[]>(new Counts[block_size]));
+    row_at(count++) = row;
+  };
   vector<int> large;
   Composition comp;
-  rb_comp::count(assembly.c_str(), 1000, workers, [&](const rb_comp::Record &r) {
-    size_t row = all.size(), half = size_t(-1);
-    all.push_back(r.whole);
+  rb_comp::count(assembly.c_str(), 1000, pool.size(), [&](const rb_comp::Record &r) {
+    size_t row = count, half = size_t(-1);
+    append(r.whole);
     if (r.sequence.size() >= 2500)
       large.push_back(row);
     if (r.sequence.size() >= 5000) {
-      half = all.size();
-      all.push_back(r.left);
-      all.push_back(r.right);
+      half = count;
+      append(r.left);
+      append(r.right);
     }
     comp.index.emplace(r.name, Composition::Row{row, half});
-  });
+  }, &pool);
   if (large.size() < 2)
     return comp;
-#pragma omp parallel for schedule(static) num_threads(workers)
-  for (size_t i = 0; i < all.size(); ++i) {
-    auto &x = all[i];
+  pool.each(rb_tasks::InputPool::composition, count, [&](size_t i) {
+    auto &x = row_at(i);
     float total = max(1.f, accumulate(x.begin(), x.end(), 0.f));
     for (float &v : x)
       v = sqrt(v / total);
-  }
+  });
   Row mean{};
   Counts center{};
-  for (int i : large)
+  for (int i : large) {
+    const auto &row = row_at(i);
     for (int q = 0; q < K; ++q) {
-      mean[q] += all[i][q];
-      center[q] += all[i][q];
+      mean[q] += row[q];
+      center[q] += row[q];
     }
+  }
   for (int q = 0; q < K; ++q) {
     mean[q] /= large.size();
     center[q] /= large.size();
@@ -106,12 +118,13 @@ Composition composition(const string &assembly, int workers) {
   vector<Row> cov(K);
   // Assign independent rows of the covariance matrix to workers. Process
   // small row tiles so the accumulator stays hot and reductions stay ordered.
-#pragma omp parallel for schedule(dynamic) num_threads(workers)
-  for (int base = 0; base < K; base += 8) {
+  pool.each(rb_tasks::InputPool::composition, K / 8, [&](int block) {
+    const int base = block * 8;
     for (int i : large) {
+      const auto &row = row_at(i);
       Row x;
       for (int q = 0; q < K; ++q)
-        x[q] = all[i][q] - mean[q];
+        x[q] = row[q] - mean[q];
       for (int q = base; q < base + 8; ++q) {
         auto &dest = cov[q];
 #pragma omp simd
@@ -119,27 +132,30 @@ Composition composition(const string &assembly, int workers) {
           dest[r] += x[q] * x[r];
       }
     }
-  }
+  });
   for (int i = 0; i < K; ++i)
     for (int j = 0; j < i; ++j)
       cov[i][j] = cov[j][i];
   auto proj = directions(cov);
-  comp.scores.resize(all.size());
-#pragma omp parallel for schedule(static) num_threads(workers)
-  for (size_t i = 0; i < all.size(); ++i) {
-    auto &score = comp.scores[i];
-    for (int q = 0; q < K; ++q) {
-      float x = all[i][q] - center[q];
+  comp.scores.resize(count);
+  pool.each(rb_tasks::InputPool::composition, blocks.size(), [&](size_t b) {
+    auto block = move(blocks[b]);
+    const size_t rows = min(block_size, count - b * block_size);
+    for (size_t i = 0; i < rows; ++i) {
+      auto &score = comp.scores[b * block_size + i];
+      for (int q = 0; q < K; ++q) {
+        float x = block[i][q] - center[q];
 #pragma omp simd
-      for (int r = 0; r < 32; ++r)
-        score[r] += x * proj[q][r];
+        for (int r = 0; r < 32; ++r)
+          score[r] += x * proj[q][r];
+      }
     }
-  }
+  });
   return comp;
 }
 
 Model prepare_model(Inputs in, Composition comp, const vector<string> &fragments,
-                    const vector<float> &depth, int threads) {
+                    const vector<float> &depth, rb_tasks::InputPool &pool) {
   Model m{};
   size_t n = in.names.size(), samples = in.samples, d = 32 + samples;
   if (!samples || in.nlong < 2 || comp.scores.empty() || fragments.empty())
@@ -157,21 +173,30 @@ Model prepare_model(Inputs in, Composition comp, const vector<string> &fragments
       scale[j] += in.depth[i * samples + j];
   for (auto &v : scale)
     v = max(.01f, v / in.nlong);
-  unordered_map<string, int> rows;
-  vector<Composition::Row> index;
-  for (size_t i = 0; i < n; ++i) {
-    index.push_back(comp.index.at(m.names[i]));
-    if (i < in.nlong)
-      rows.emplace(m.names[i], i);
-  }
+  vector<Composition::Row> index(n);
+  const auto &lookup = comp.index;
+  pool.each(rb_tasks::InputPool::composition, n, [&](size_t i) {
+    index[i] = lookup.at(m.names[i]);
+  });
   vector<int> matched;
-  for (size_t r = 0; r < fragments.size(); ++r) {
-    auto it = rows.find(fragments[r]);
-    if (it == rows.end() || index[it->second].halves == size_t(-1))
-      continue;
-    m.parents.push_back(it->second);
-    matched.push_back(r);
+  {
+    // Reuse the FASTA dictionary. The first long input row for a name
+    // wins, as with emplace into a second name-to-row map.
+    vector<int> parent(comp.scores.size(), -1);
+    for (size_t i = 0; i < in.nlong; ++i) {
+      int &id = parent[index[i].whole];
+      if (id < 0) id = i;
+    }
+    for (size_t r = 0; r < fragments.size(); ++r) {
+      auto it = lookup.find(fragments[r]);
+      if (it == lookup.end() || it->second.halves == size_t(-1)) continue;
+      int id = parent[it->second.whole];
+      if (id < 0) continue;
+      m.parents.push_back(id);
+      matched.push_back(r);
+    }
   }
+  decltype(comp.index)().swap(comp.index);
   if (m.parents.empty())
     return m;
   auto fill = [&](float *out, size_t proj, const float *cov) {
@@ -183,21 +208,19 @@ Model prepare_model(Inputs in, Composition comp, const vector<string> &fragments
   m.weights.resize(n);
   m.measurements.resize(n);
   m.hard_weights.resize(n);
-#pragma omp parallel for schedule(static) num_threads(threads)
-  for (size_t i = 0; i < n; ++i) {
+  pool.each(rb_tasks::InputPool::composition, n, [&](size_t i) {
     fill(&m.x[i * d], index[i].whole, &in.depth[i * samples]);
     m.measurements[i] = 2500. / m.lengths[i];
     m.weights[i] = m.hard_weights[i] = min(m.lengths[i] / 2500., 20.);
-  }
+  });
   m.halves.resize(m.parents.size() * 2 * d);
-#pragma omp parallel for schedule(static) num_threads(threads)
-  for (size_t i = 0; i < m.parents.size(); ++i)
+  pool.each(rb_tasks::InputPool::composition, m.parents.size(), [&](size_t i) {
     for (int h = 0; h < 2; ++h)
       fill(&m.halves[(2 * i + h) * d], index[m.parents[i]].halves + h,
            &depth[(2 * matched[i] + h) * 2 * samples]);
+  });
   m.noise.resize(d);
-#pragma omp parallel for schedule(static) num_threads(threads)
-  for (size_t q = 0; q < d; ++q) {
+  pool.each(rb_tasks::InputPool::composition, d, [&](size_t q) {
     vector<double> scaled(m.parents.size());
     for (size_t i = 0; i < scaled.size(); ++i) {
       auto length = m.lengths[m.parents[i]];
@@ -217,29 +240,40 @@ Model prepare_model(Inputs in, Composition comp, const vector<string> &fragments
     m.noise[q] = max(sum / scaled.size(), var / in.nlong * 1e-4);
     if (!m.noise[q])
       m.noise[q] = 1e-8f;
-  }
+  });
   return m;
 }
 
 void load_hits(Model &m, const string &table) {
-  m.markers.assign(size_t(m.n) * 120, 0);
-  unordered_map<string, int> index;
-  for (int i = 0; i < m.n; ++i)
-    index.emplace(m.names[i], i);
+  // Index only names present in the hit table. Consume each entry at its
+  // first matching input row, preserving the original duplicate-name rule.
+  unordered_map<string, vector<int>> by_name;
   istringstream lines(table);
   string line, name;
   while (getline(lines, line)) {
     istringstream row(line);
-    row >> name;
-    auto it = index.find(name);
-    if (it == index.end())
-      continue;
+    if (!(row >> name)) continue;
+    auto &groups = by_name[name];
     int group;
-    while (row >> group) {
-      if (group < 0 || group >= 120)
-        throw runtime_error("invalid marker group");
-      m.markers[size_t(it->second) * 120 + group] = 1;
+    while (row >> group) groups.push_back(group);
+  }
+  m.marker_offsets.assign(size_t(m.n) + 1, 0);
+  m.marker_groups.clear();
+  m.marker_groups.reserve(by_name.size());
+  for (int i = 0; i < m.n; ++i) {
+    auto it = by_name.find(m.names[i]);
+    if (it != by_name.end()) {
+      auto &groups = it->second;
+      sort(groups.begin(), groups.end());
+      for (int group : groups) {
+        if (group < 0 || group >= 120)
+          throw runtime_error("invalid marker group");
+        if (m.marker_groups.size() == m.marker_offsets[i] || group != m.marker_groups.back())
+          m.marker_groups.push_back(uint8_t(group));
+      }
+      by_name.erase(it);
     }
+    m.marker_offsets[i + 1] = m.marker_groups.size();
   }
 }
 } // namespace rb_marker

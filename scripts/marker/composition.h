@@ -10,6 +10,7 @@
 #include <vector>
 #include <omp.h>
 #include "fasta_reader.h"
+#include "../../src/impl/rb_input_pool.h"
 
 namespace rb_comp {
 struct Record {
@@ -18,7 +19,8 @@ struct Record {
 };
 
 template <class Consumer>
-void count(const char *assembly, size_t minimum, int threads, Consumer consume) {
+void count(const char *assembly, size_t minimum, int threads, Consumer consume,
+           rb_tasks::InputPool *pool = nullptr) {
   std::array<int, 256> canonical{}, indices{}, alphabet{};
   indices.fill(-1);
   alphabet.fill(-1);
@@ -42,8 +44,7 @@ void count(const char *assembly, size_t minimum, int threads, Consumer consume) 
   std::vector<Record> batch;
   size_t batch_bp = 0, n = 0, half_count = 0;
   auto flush = [&] {
-#pragma omp parallel for schedule(dynamic, 8) num_threads(threads)
-    for (size_t i = 0; i < batch.size(); ++i) {
+    auto count_one = [&](size_t i) {
       auto &r = batch[i];
       const size_t mid = r.sequence.size() / 2;
       unsigned code = 0, valid = 0;
@@ -63,6 +64,12 @@ void count(const char *assembly, size_t minimum, int threads, Consumer consume) 
         else if (p >= mid + 3)
           r.right[d] += 1.f;
       }
+    };
+    if (pool) {
+      pool->each(rb_tasks::InputPool::composition, batch.size(), count_one);
+    } else {
+#pragma omp parallel for schedule(dynamic, 8) num_threads(threads)
+      for (size_t i = 0; i < batch.size(); ++i) count_one(i);
     }
     for (auto &record : batch)
       consume(record);

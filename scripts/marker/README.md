@@ -125,11 +125,25 @@ repeated runs. The [initial benchmark](../../docs/marker-benchmark.md) also
 compares the original marker branch and describes a transfer check on CAMI3.
 
 One BAM scan provides both whole-contig and half-contig depth. The native
-partitions share a graph and recruitment profiles. Screening and HMM confirmation
-overlap with BAM processing, and the scan can use idle HMM workers between
-shards. The statistical models share their first iteration and compute
-probabilities in bounded blocks. A compact bitmap rejects absent five-residue
-words before reading their positions. HMM scoring overlaps the first delete
+input workers take ready work from FASTA parsing, BAM shards, composition,
+marker screening, HMM confirmation and graph tiles. When a source runs
+out of work, its workers can immediately serve another source. The candidate
+partitions share the graph and recruitment profiles. Independent label sweeps,
+splitting, recruitment and model fits share an OpenMP team. Each ordered
+label sweep and the final overlap decisions still run in sequence.
+With `RB_TIMING=1`, the logged thread count is the available budget.
+I/O waits, ordered updates and short final batches can leave workers idle.
+
+For large inputs the graph can screen pairs using sums of correlated
+coverage columns and a bound on the omitted differences. The bound follows
+from Cauchy–Schwarz. A sample estimates whether screening saves work.
+Every survivor still goes through the original dot-product test.
+
+The statistical models share their first iteration, keep marker hits in
+sparse rows and compute probabilities in bounded blocks. The selector
+uses each partition's existing labels to find overlapping bins. A compact
+bitmap rejects absent five-residue words before reading their positions.
+HMM scoring overlaps the first delete
 recurrence with match and insert calculations. It keeps one rolling backward
 row for posterior expectations and reuses completed forward rows. Repeated
 trace cells cache cumulative probabilities within a single region. Every

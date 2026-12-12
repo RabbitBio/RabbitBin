@@ -40,7 +40,7 @@ int main() {
       require(filter.build(rows.data(), count, dims, threshold, 1), "filter build failed");
       for (size_t i = 0; i < count; ++i) {
         for (size_t b = 0; b * filter.width < count; ++b) {
-          const uint32_t mask = filter.candidates(rows.data() + i * dims, b);
+          const uint32_t mask = filter.candidates(filter.left_row(i, rows.data() + i * dims), b);
           for (size_t lane = 0; lane < filter.width && b * filter.width + lane < count; ++lane) {
             const size_t j = b * filter.width + lane;
             float scalar = 0.0f;
@@ -64,6 +64,40 @@ int main() {
     require(!invalid.build(rows.data(), count, dims, 0.7f, 1), "NaN must fall back");
     rows[0] = std::numeric_limits<float>::infinity();
     require(!invalid.build(rows.data(), count, dims, 0.7f, 1), "infinity must fall back");
+  }
+  // Exercise the projection with both signs, odd trailing dimensions and
+  // rows that violate the correlation seen by the planning sample.
+  for (size_t d : {8, 13, 41}) {
+    const size_t n = d * 128 + 1;
+    std::vector<float> x(n * d);
+    for (size_t i = 0; i < n; ++i) {
+      float *row = x.data() + i * d;
+      for (size_t j = 0; j < d; ++j)
+        row[j] = i % d == 0 && j % 2 ? ((j % 4 == 1) ? row[j-1] : -row[j-1]) : normal(rng);
+    }
+    for (size_t i : {size_t(0), size_t(1), n - 1}) {
+      const float *row = x.data() + i * d;
+      float boundary = 0;
+      for (size_t j = 0; j < d; ++j) boundary += row[j] * row[j];
+      for (float threshold : {1.f, boundary, std::nextafter(boundary, 0.f)}) {
+        rabbit_abundance::DotFilter filter;
+        require(filter.build(x.data(), n, d, threshold, 1), "projection build failed");
+        require(filter.dimensions() < d, "projection not exercised");
+        for (size_t j = 0; j < n; j += filter.width) {
+          uint32_t mask = filter.candidates(filter.left_row(i, row), j / filter.width);
+          for (size_t t = j; t < std::min(n, j + filter.width); ++t) {
+            float score = 0;
+            double exact = 0;
+            for (size_t q = 0; q < d; ++q) {
+              score += row[q] * x[t*d + q];
+              exact += double(row[q]) * x[t*d + q];
+            }
+            require((mask & (uint32_t(1) << (t - j))) || (score < threshold && exact < threshold),
+                    "projection rejected a qualifying pair");
+          }
+        }
+      }
+    }
   }
   require(rejected > checked / 4, "filter unexpectedly does no useful work");
   std::cout << "Checked " << checked << " pairs, " << rejected

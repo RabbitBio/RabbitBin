@@ -1,5 +1,6 @@
 #include "model.h"
 #include "kernels.h"
+#include "../impl/rb_tasks.h"
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -12,7 +13,7 @@ struct Pipeline::State {
   const int threads;
   const size_t minimum;
   const double start = omp_get_wtime();
-  atomic<int> marker_load, composition_load;
+  rb_tasks::InputPool pool;
   shared_future<Hits> hits;
   double load_seconds = 0;
   future<Composition> counts;
@@ -22,39 +23,29 @@ struct Pipeline::State {
   Labels recruited;
   map<string, future<Labels>> fits;
 
-  State(int n, size_t floor)
-      : threads(n), minimum(floor), marker_load(max(1, n / 6)), composition_load(max(1, n / 16)) {}
+  State(int n, size_t floor) : threads(n), minimum(floor), pool(n) {}
 };
 
 Pipeline::Pipeline(const string &assembly, const string &reference, const string &cache,
                    int threads, size_t floor)
     : s(make_unique<State>(threads, floor)) {
-  // Keep one worker for the graph. On small budgets defer work rather
-  // than demanding a minimum number of CPUs to enable the marker option.
-  s->hits = async(threads < 2 ? launch::deferred : launch::async,
-                  [this, assembly, reference, cache, threads] {
-                    return extract(assembly, reference, cache, max(1, threads / 2), s->marker_load);
-                  });
-  s->counts = async(threads < 3 ? launch::deferred : launch::async, [this, assembly] {
-    auto comp = composition(assembly, s->composition_load);
-    s->composition_load = 0;
-    return comp;
+  s->hits = async(launch::async, [this, assembly, reference, cache] {
+    return extract(assembly, reference, cache, s->pool);
   });
+  s->counts = async(launch::async, [this, assembly] { return composition(assembly, s->pool); });
 }
 
 Pipeline::~Pipeline() = default;
 
-int Pipeline::budget() const { return max(1, s->threads - s->marker_load - s->composition_load); }
+rb_tasks::InputPool &Pipeline::pool() { return s->pool; }
 
 void Pipeline::prepare(Inputs input) {
-  s->measurements =
-      async(s->threads < 3 ? launch::deferred : launch::async, [this, in = move(input)]() mutable {
-        auto model = prepare_model(move(in), s->counts.get(), fragment_names, fragment_depth,
-                                   min(8, max(1, s->threads / 4)));
-        vector<string>().swap(fragment_names);
-        vector<float>().swap(fragment_depth);
-        return model;
-      });
+  s->measurements = async(launch::async, [this, in = move(input)]() mutable {
+    auto model = prepare_model(move(in), s->counts.get(), fragment_names, fragment_depth, s->pool);
+    vector<string>().swap(fragment_names);
+    vector<float>().swap(fragment_depth);
+    return model;
+  });
 }
 
 void Pipeline::submit(const string &name, Labels ids) {
@@ -62,34 +53,28 @@ void Pipeline::submit(const string &name, Labels ids) {
   if (name == "split") {
     s->model = s->measurements.get();
     if (s->model.usable()) {
-      // Only merge consumes the marker matrix. Populate it while the other
-      // models read the disjoint, immutable measurement fields. Joining this
-      // future synchronizes the final selector with both writes.
-      const int workers = min(8, max(1, s->threads / 8));
-      s->fits["merge_marker"] = async(s->threads < 8 ? launch::deferred : launch::async,
-                                      [this, workers, split = ids, pending = s->hits]() mutable {
-                                        const auto &hits = pending.get();
-                                        if (hits.table.empty())
-                                          return Labels{};
-                                        const double start = omp_get_wtime();
-                                        load_hits(s->model, hits.table);
-                                        s->load_seconds = omp_get_wtime() - start;
-                                        return merge(s->model, move(split), workers);
-                                      });
+      // Only merge consumes the hit lists. The other models read disjoint,
+      // immutable fields. All input work has joined once the hits are ready.
+      s->fits["merge_marker"] = rb_tasks::submit([this, split = ids]() mutable {
+        const auto &hits = s->hits.get();
+        s->pool.finish();
+        if (hits.table.empty()) return Labels{};
+        const double start = omp_get_wtime();
+        load_hits(s->model, hits.table);
+        vector<string>().swap(s->model.names);
+        s->load_seconds = omp_get_wtime() - start;
+        return merge(s->model, move(split), s->threads);
+      });
     }
   }
-  if (!s->model.usable())
-    return;
+  if (!s->model.usable()) return;
   if (name == "split" || name == "native_edge80_core" || name == "native_edge90_core") {
     const bool primary = name == "split";
     const string result =
         primary ? "mixture_preserve" : name.substr(0, name.size() - 5) + "_calibrated";
-    int threads = primary ? min(32, max(1, s->threads / 2)) : min(8, max(1, s->threads / 8));
-    s->fits[result] = async(s->threads < 4 ? launch::deferred : launch::async,
-                            [this, primary, threads, labels = move(ids)]() mutable {
-                              return fit(s->model, move(labels), s->minimum, threads,
-                                         primary ? &s->recruited : nullptr);
-                            });
+    s->fits[result] = rb_tasks::submit([this, primary, labels = move(ids)]() mutable {
+      return fit(s->model, move(labels), s->minimum, s->threads, primary ? &s->recruited : nullptr);
+    });
   } else
     p[name] = move(ids);
 }
@@ -107,8 +92,7 @@ Labels Pipeline::select(Labels baseline) {
   if (model.usable() && !hits.table.empty()) {
     p["baseline"] = move(baseline);
     p["recruit_calibrated"] = move(s->recruited);
-    vector<int32_t> partitions;
-    partitions.reserve(10 * size_t(model.n));
+    vector<const int32_t *> partitions;
     for (string name : {"baseline", "recruit_calibrated", "mixture_preserve", "merge_marker",
                         "native_edge80", "native_edge90", "native_power2", "native_split50",
                         "native_edge80_calibrated", "native_edge90_calibrated"}) {
@@ -117,14 +101,14 @@ Labels Pipeline::select(Labels baseline) {
         throw runtime_error("inconsistent candidate size for " + name);
       if (name != "baseline")
         v = compact(move(v), model, s->minimum, true);
-      partitions.insert(partitions.end(), v.begin(), v.end());
-      Labels().swap(v);
+      partitions.push_back(v.data());
     }
     selected.resize(model.n);
     Labels source(model.n);
     int count = 0;
-    accepted = rb_select(model.n, 10, partitions.data(), model.lengths.data(), model.markers.data(),
-                         s->minimum, selected.data(), source.data(), &count);
+    accepted = rb_select_sparse(model.n, partitions.size(), partitions.data(), model.lengths.data(),
+                                model.marker_offsets.data(), model.marker_groups.data(),
+                                s->minimum, selected.data(), source.data(), &count, s->threads);
     if (accepted < 0)
       throw runtime_error("marker selection failed");
   }

@@ -32,7 +32,7 @@ using RbCandidateJobs = std::array<std::future<BinMap>, 3>;
 static bool rb_can_parallelize_candidates() {
   // Each extra cutoff is at least as strict as the native one. Preserve
   // the independent rebuild for custom graph modes and diagnostic runs.
-  return numThreads >= 12 && min_edge_weight <= .8 && g_edge_power == 1. &&
+  return numThreads > 1 && min_edge_weight <= .8 && g_edge_power == 1. &&
          !getenv("RABBIT_CLUSTER") && !getenv("RABBIT_LPA_LEGACY") &&
          !getenv("RABBIT_PAR_LPA") && !getenv("RB_SPLIT_AUDIT") &&
          !getenv("RB_LPA_TRACE") && !getenv("RB_LPA_CSR_PROF") && !g_lpa_prof;
@@ -48,28 +48,25 @@ static BinMap rb_candidate_sweep(const Graph &g, const std::vector<size_t> &orde
   LpaCsr csr;
   csr.offsets.resize(nobs + 1);
   std::vector<StoredDistance> scores(weights.size());
-#pragma omp parallel for schedule(static) num_threads(workers)
-  for (size_t e = 0; e < weights.size(); ++e) {
+  rb_tasks::each(weights.size(), workers, [&](size_t e) {
     const double w = weights[e];
-    if (!(w >= cutoff)) continue;
+    if (!(w >= cutoff)) return;
     const StoredDistance score = std::min(StoredDistance(config == 2 ? w * w : w), 1.f - 1e-6f);
     scores[e] = g_lpa_raw_w ? score : StoredDistance(LOG(1. - score));
-  }
-#pragma omp parallel for schedule(static) num_threads(workers)
-  for (size_t v = 0; v < nobs; ++v) {
+  });
+  rb_tasks::each(nobs, workers, [&](size_t v) {
     size_t count = 0;
     for (GraphEdgeId e : g.incs[v]) count += scores[e] != 0;
     csr.offsets[v + 1] = count;
-  }
+  });
   std::partial_sum(csr.offsets.begin(), csr.offsets.end(), csr.offsets.begin());
   csr.arcs.resize(csr.offsets.back());
-#pragma omp parallel for schedule(static) num_threads(workers)
-  for (size_t v = 0; v < nobs; ++v) {
+  rb_tasks::each(nobs, workers, [&](size_t v) {
     size_t out = csr.offsets[v];
     for (GraphEdgeId e : g.incs[v])
       if (scores[e] != 0)
         csr.arcs[out++] = {g.getOtherNode(e, v), scores[e]};
-  }
+  });
   std::vector<StoredDistance>().swap(scores);
   std::vector<size_t> labels(nobs);
   std::iota(labels.begin(), labels.end(), 0);
@@ -83,9 +80,9 @@ static BinMap rb_candidate_sweep(const Graph &g, const std::vector<size_t> &orde
 static void rb_launch_candidates(RbCandidateJobs &jobs, const Graph &g,
                                  const std::vector<size_t> &order,
                                  const std::vector<double> &weights) {
-  const size_t workers = std::min(size_t(10), numThreads / 6);
+  const size_t workers = numThreads;
   for (int config = 0; config < 3; ++config) {
-    jobs[config] = std::async(std::launch::async, [&, config, workers] {
+    jobs[config] = rb_tasks::submit([&, config, workers] {
       BinMap bins = rb_candidate_sweep(g, order, weights, config, workers);
       if (!g_no_singleton_rescue) promote_singleton_bins(bins);
       abundance_guided_split_current(bins, nullptr, min_bin_bp, g_split_sil, workers);
@@ -104,11 +101,7 @@ static void rb_export_candidates(Graph &g, const BinMap &raw, bool has_depth,
   const auto saved_edge = min_edge_weight;
   const auto saved_power = g_edge_power;
   const auto saved_sil = g_split_sil;
-  const auto saved_threads = numThreads;
-  const auto saved_omp = omp_get_max_threads();
   const bool concurrent = jobs[0].valid();
-  numThreads = std::min(size_t(16), concurrent ? saved_threads / 4 : saved_threads);
-  omp_set_num_threads((int)numThreads);
   auto emit = [&](const char *name, const BinMap &bins, size_t minimum = min_bin_bp) {
     if (sink) sink(name, rb_partition(bins, minimum));
     else rb_candidate_labels(directory + "/" + name + ".labels.i32", bins, minimum);
@@ -123,10 +116,16 @@ static void rb_export_candidates(Graph &g, const BinMap &raw, bool has_depth,
     recruit_unbinned_to_cores(bins, min_bin_bp, &profiles);
     emit(name, bins);
   };
-  auto split50 = std::async(concurrent ? std::launch::async : std::launch::deferred,
-                            [&] { return split(raw, saved_min, .5, &choices); });
+  std::future<BinMap> split50;
+  BinMap merge_input;
+#pragma omp taskgroup
+  {
+    split50 = rb_tasks::submit([&] { return split(raw, saved_min, .5, &choices); });
+    merge_input = split(raw, 1, saved_sil, nullptr);
+  }
   // Only the merge handoff includes groups below the output floor.
-  emit("split", split(raw, 1, saved_sil, nullptr), 1);
+  emit("split", merge_input, 1);
+  BinMap().swap(merge_input);
   rb_phase("  candidates: split");
   finish(split50.get(), "native_split50");
   rb_phase("  candidates: split50");
@@ -137,8 +136,6 @@ static void rb_export_candidates(Graph &g, const BinMap &raw, bool has_depth,
     finish(jobs[1].get(), "native_edge90", "native_edge90_core");
     finish(jobs[2].get(), "native_power2");
     rb_phase("  candidates: resolutions");
-    numThreads = saved_threads;
-    omp_set_num_threads(saved_omp);
     return;
   }
   std::vector<size_t> order(nobs);
@@ -217,8 +214,6 @@ static void rb_export_candidates(Graph &g, const BinMap &raw, bool has_depth,
   }
   min_edge_weight = saved_edge;
   g_edge_power = saved_power;
-  numThreads = saved_threads;
-  omp_set_num_threads(saved_omp);
 }
 
 // A small handoff of measurements, without graph/rank arrays or saved labels.

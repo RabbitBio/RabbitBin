@@ -6,7 +6,6 @@
 #include <boost/filesystem.hpp>
 #include <openssl/evp.h>
 #include <zlib.h>
-#include <condition_variable>
 #include <deque>
 #include <future>
 #include <map>
@@ -239,97 +238,53 @@ struct Worker {
   }
 };
 
-// Run small bounded HMM batches concurrently with scanning. Extra workers
-// join at EOF when the FASTA team releases its cores.
+// Use the same workers as the FASTA and BAM jobs. Restore floating-point
+// state before a worker returns to other kernels, even on a scoring error.
+struct ScoreMode {
+  int previous = rb_hmm_score_only(2);
+  ~ScoreMode() { rb_hmm_score_only(previous); }
+};
+
 class Queue {
   const Profiles &db;
-  atomic<int> &load;
-  mutex lock;
-  condition_variable changed;
-  deque<Job> jobs;
-  vector<future<void>> workers;
-  int active = 0, screening, limit;
-  bool done = false;
-  exception_ptr error;
-  void publish() { load = screening + min(limit, active + int(jobs.size())); }
-  void work() {
-    try {
-      rb_hmm_score_only(2);
-      Worker worker(db);
-      unique_lock<mutex> guard(lock);
-      for (;;) {
-        changed.wait(guard, [&] { return error || done || !jobs.empty(); });
-        if (error || jobs.empty())
-          break;
-        Job job = move(jobs.front());
-        jobs.pop_front();
-        ++active;
-        guard.unlock();
-        worker.score(job);
-        guard.lock();
-        --active;
-        publish();
-      }
-    } catch (...) {
-      lock_guard<mutex> guard(lock);
-      if (!error)
-        error = current_exception();
-      changed.notify_all();
-    }
-    rb_hmm_score_only(0);
-  }
+  rb_tasks::InputPool &pool;
+  vector<unique_ptr<Worker>> workers;
+  deque<future<void>> pending;
 
 public:
-  Queue(const Profiles &d, atomic<int> &l, int n, int s)
-      : db(d), load(l), screening(s), limit(n - s) {
-    load = screening;
-  }
+  Queue(const Profiles &db, rb_tasks::InputPool &pool)
+      : db(db), pool(pool), workers(pool.size()) {}
   ~Queue() {
-    {
-      lock_guard<mutex> guard(lock);
-      done = true;
-      jobs.clear();
-    }
-    changed.notify_all();
-    for (auto &w : workers)
-      w.wait();
+    for (auto &job : pending)
+      if (job.valid()) job.wait();
   }
   void submit(Job job) {
-    lock_guard<mutex> guard(lock);
-    if (error)
-      rethrow_exception(error);
-    jobs.push_back(move(job));
-    if (int(workers.size()) < limit && int(workers.size()) < active + int(jobs.size()))
-      workers.push_back(async(launch::async, [this] { work(); }));
-    publish();
-    changed.notify_one();
-  }
-  void finish(int n) {
-    {
-      lock_guard<mutex> guard(lock);
-      screening = 0;
-      limit = n;
-      done = true;
-      publish();
-      while (int(workers.size()) < load.load())
-        workers.push_back(async(launch::async, [this] { work(); }));
+    while (!pending.empty() && pending.front().wait_for(chrono::seconds(0)) == future_status::ready) {
+      pending.front().get();
+      pending.pop_front();
     }
-    changed.notify_all();
-    for (auto &w : workers)
-      w.wait();
-    if (error)
-      rethrow_exception(error);
+    pending.emplace_back();
+    pending.back() = pool.submit(rb_tasks::InputPool::scoring, 1, [this, job = move(job)](size_t) {
+      ScoreMode mode;
+      auto &worker = workers[omp_get_thread_num()];
+      if (!worker) worker = make_unique<Worker>(db);
+      worker->score(job);
+    });
+  }
+  void finish() {
+    for (auto &job : pending) job.get();
+    pending.clear();
   }
 };
 
-string compute(const string &assembly, const string &reference, int threads, atomic<int> &load) {
+string compute(const string &assembly, const string &reference, rb_tasks::InputPool &team) {
   Profiles db(reference);
-  const int n = db.hmms.size(), screen = max(1, threads / 3);
+  const int n = db.hmms.size();
   vector<unordered_map<string, Target>> targets(n);
   vector<vector<Target *>> pending(n);
   vector<size_t> residues(n);
   vector<string> names;
-  Queue pool(db, load, threads, screen);
+  Queue pool(db, team);
   auto submit = [&](int p) {
     if (!pending[p].empty()) {
       pool.submit({p, move(pending[p])});
@@ -358,14 +313,15 @@ string compute(const string &assembly, const string &reference, int threads, ato
         names.push_back(move(r.name));
     }
   };
-  scan(assembly.c_str(), 1000, screen, db.lengths, db.gates, db.matrices, move(db.seeds), accept);
+  scan(assembly.c_str(), 1000, team.size(), db.lengths, db.gates, db.matrices, move(db.seeds),
+       accept, &team);
   vector<int> order(n);
   iota(order.begin(), order.end(), 0);
   sort(order.begin(), order.end(),
        [&](int a, int b) { return db.lengths[a] * residues[a] > db.lengths[b] * residues[b]; });
   for (int p : order)
     submit(p);
-  pool.finish(threads);
+  pool.finish();
   map<Gene, pair<int, int>> best;
   for (int p = 0; p < n; ++p)
     for (auto &entry : targets[p]) {
@@ -417,15 +373,15 @@ void save(const fs::path &path, const string &contents) {
 }
 } // namespace
 
-Hits extract(const string &assembly, const string &reference, const string &cache, int threads,
-             atomic<int> &load) {
+Hits extract(const string &assembly, const string &reference, const string &cache,
+             rb_tasks::InputPool &pool) {
   const double start = omp_get_wtime();
   if (hash_file(reference + "/marker.py") != RB_MAPPING_SHA ||
       hash_file(reference + "/markers.gz") != RB_PROFILE_SHA)
     throw runtime_error("incorrect marker reference files in " + reference);
   Hits result;
   if (cache.empty()) {
-    result.table = compute(assembly, reference, threads, load);
+    result.table = compute(assembly, reference, pool);
   } else {
     string before = stamp(assembly);
     string key = hash_text(before + hash_file("/proc/self/exe") + RB_MAPPING_SHA + RB_PROFILE_SHA);
@@ -434,7 +390,6 @@ Hits extract(const string &assembly, const string &reference, const string &cach
     ifstream in(path.string(), ios::binary);
     string header;
     if (in && getline(in, header) && header.size() == 64) {
-      load = 1;
       string table((istreambuf_iterator<char>(in)), {});
       if (!in.bad() && header == hash_text(key + digest.get() + table)) {
         result.cached = true;
@@ -442,14 +397,13 @@ Hits extract(const string &assembly, const string &reference, const string &cach
       }
     }
     if (!result.cached)
-      result.table = compute(assembly, reference, threads, load);
+      result.table = compute(assembly, reference, pool);
     const string &hash = digest.get();
     if (stamp(assembly) != before)
       throw runtime_error("assembly changed during marker extraction");
     if (!result.cached)
       save(path, hash_text(key + hash + result.table) + "\n" + result.table);
   }
-  load = 0;
   result.seconds = omp_get_wtime() - start;
   return result;
 }

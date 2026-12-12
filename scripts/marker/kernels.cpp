@@ -1,8 +1,11 @@
 #include "kernels.h"
+#include "../../src/impl/rb_tasks.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <limits>
+#include <memory>
 #include <omp.h>
 #include <queue>
 #include <tuple>
@@ -33,8 +36,7 @@ extern "C" void rb_hard_moments(int64_t n, int d, int k, const float *x, const i
   for (int64_t i = 0; i < n; ++i)
     if (labels[i] >= 0)
       rows[cursor[labels[i]]++] = i;
-#pragma omp parallel for schedule(dynamic, 8) num_threads(threads)
-  for (int b = 0; b < k; ++b) {
+  rb_tasks::dynamic(k, threads, [&](int b) {
     double *s = sums + int64_t(b) * d;
     double *ss = squares + int64_t(b) * d;
     double m = 0.;
@@ -49,7 +51,7 @@ extern "C" void rb_hard_moments(int64_t n, int d, int k, const float *x, const i
       }
     }
     mass[b] = m;
-  }
+  });
 }
 
 // Sparse soft-label moments, without COO conversion or dense weighted X/X².
@@ -63,31 +65,46 @@ extern "C" void rb_soft_moments(int64_t n, int d, int k, const float *x, const i
                                 float *occupancy) {
   std::vector<int64_t> offsets(k + 1, 0);
   const int64_t nnz = indptr[n];
-  for (int64_t p = 0; p < nnz; ++p)
-    ++offsets[indices[p] + 1];
-  for (int b = 0; b < k; ++b)
-    offsets[b + 1] += offsets[b];
-  std::vector<int64_t> cursor(offsets.begin(), offsets.end() - 1);
-  std::vector<int32_t> rows(nnz);
-  std::vector<float> weighted(nnz), prob(nnz);
-  for (int64_t i = 0; i < n; ++i)
-    for (int64_t p = indptr[i]; p < indptr[i + 1]; ++p) {
-      const int64_t dest = cursor[indices[p]]++;
-      rows[dest] = i;
-      prob[dest] = probabilities[p];
-      weighted[dest] = probabilities[p] * weights[i];
-    }
-#pragma omp parallel for schedule(dynamic, 8) num_threads(threads)
+  if (!k) return;
+  // Number contiguous input ranges independently of the OpenMP team actually
+  // granted. Bound the scratch table to O(k + nnz), including sparse inputs.
+  const int chunks = std::max<int64_t>(1, std::min<int64_t>(threads, nnz / k));
+  std::vector<int64_t> cursor(size_t(k) * chunks);
+  rb_tasks::each(chunks, chunks, [&](int c) {
+    auto *counts = cursor.data() + size_t(c) * k;
+    for (int64_t p = indptr[n * c / chunks]; p < indptr[n * (c + 1) / chunks]; ++p)
+      ++counts[indices[p]];
+  });
   for (int b = 0; b < k; ++b) {
+    int64_t pos = offsets[b];
+    for (int c = 0; c < chunks; ++c) {
+      auto &count = cursor[size_t(c) * k + b];
+      int64_t next = pos + count;
+      count = pos;
+      pos = next;
+    }
+    offsets[b + 1] = pos;
+  }
+  // Write each link once. All three fields are consumed together in the
+  // subsequent traversal, and no thread writes another range's slice.
+  struct Link { int32_t row; float prob, weighted; };
+  std::unique_ptr<Link[]> links(new Link[nnz]);
+  rb_tasks::each(chunks, chunks, [&](int c) {
+    auto *dest = cursor.data() + size_t(c) * k;
+    for (int64_t i = n * c / chunks; i < n * (c + 1) / chunks; ++i)
+      for (int64_t p = indptr[i]; p < indptr[i + 1]; ++p)
+        links[dest[indices[p]]++] = {int32_t(i), probabilities[p], probabilities[p] * weights[i]};
+  });
+  rb_tasks::dynamic(k, threads, [&](int b) {
     float *s = sums + int64_t(b) * d;
     float *ss = squares + int64_t(b) * d;
     float m = 0.f, oc = 0.f;
     double me = 0.;
     for (int64_t p = offsets[b]; p < offsets[b + 1]; ++p) {
-      const int64_t i = rows[p];
-      const float w = weighted[p];
+      const int64_t i = links[p].row;
+      const float w = links[p].weighted;
       m += w;
-      oc += prob[p];
+      oc += links[p].prob;
       me += double(w) * measurement[i];
       for (int q = 0; q < d; ++q) {
         const float v = x[i * d + q], sq = v * v;
@@ -98,7 +115,7 @@ extern "C" void rb_soft_moments(int64_t n, int d, int k, const float *x, const i
     mass[b] = m;
     occupancy[b] = oc;
     measured[b] = me;
-  }
+  });
 }
 
 // Merge exact nearest-neighbour IDs into the same sorted, deduplicated sparse
@@ -168,11 +185,9 @@ extern "C" void rb_score(int64_t n, int d, int k, const float *x, const uint64_t
 #ifdef RB_VECTOR_LOG
   const bool vector_log = __builtin_cpu_supports("avx2");
 #endif
-#pragma omp parallel num_threads(threads)
-  {
+  rb_tasks::ranges(n, threads, [&](size_t first, size_t last) {
     std::vector<double> terms(d);
-#pragma omp for schedule(static)
-    for (int64_t i = 0; i < n; ++i) {
+    for (int64_t i = first; i < int64_t(last); ++i) {
       const double measurement = length_noise ? 2500. / lengths[i] : 1.;
       for (int j = 0; j < k; ++j) {
         const int label = candidates[i * k + j];
@@ -202,7 +217,7 @@ extern "C" void rb_score(int64_t n, int d, int k, const float *x, const uint64_t
         scores[i * k + j] = balanced ? 16. * (comp / 32. + coverage / (d - 32)) : comp + coverage;
       }
     }
-  }
+  });
 }
 
 namespace {
@@ -231,56 +246,92 @@ struct Candidate {
 };
 } // namespace
 
-// Same greedy selector as the reference, but update only affected bins and
-// nonzero markers. No candidate-by-marker dense product per accepted bin.
+// Keep the dense interface for diagnostic callers, including counts > 1.
 extern "C" int rb_select(int n, int partitions, const int32_t *labels, const uint64_t *lengths,
                          const uint8_t *markers, int64_t min_bp, int32_t *assigned,
                          int32_t *provenance, int32_t *candidate_count) {
   try {
-    std::vector<Candidate> bins;
-    // Each row belongs to at most one bin per partition. Keep fixed-stride
-    // ownership and one compact list of nonzero columns instead of two
-    // independently growing vectors per contig.
-    std::vector<int> owners(size_t(n) * partitions), owner_count(n);
     std::vector<size_t> offsets(size_t(n) + 1);
-    std::vector<uint8_t> columns;
+    std::vector<uint8_t> columns, counts;
     for (int i = 0; i < n; ++i) {
       for (int m = 0; m < 120; ++m)
-        if (markers[int64_t(i) * 120 + m])
+        if (const auto count = markers[int64_t(i) * 120 + m]) {
           columns.push_back(uint8_t(m));
+          counts.push_back(count);
+        }
       offsets[i + 1] = columns.size();
     }
+    std::vector<const int32_t *> rows(partitions);
+    for (int p = 0; p < partitions; ++p) rows[p] = labels + int64_t(p) * n;
+    return rb_select_sparse(n, partitions, rows.data(), lengths, offsets.data(), columns.data(),
+                            min_bp, assigned, provenance, candidate_count, 1, counts.data());
+  } catch (...) {
+    return -1;
+  }
+}
+
+// Native binary hits already have this layout. Only visit nonzero groups
+// when a candidate gains or loses a contig.
+int rb_select_sparse(int n, int partitions, const int32_t *const *labels, const uint64_t *lengths,
+                     const size_t *offsets, const uint8_t *columns, int64_t min_bp,
+                     int32_t *assigned, int32_t *provenance, int32_t *candidate_count,
+                     int threads, const uint8_t *counts) {
+  try {
+    std::vector<Candidate> bins;
+    // The input labels already encode every contig's owners. Translate the
+    // compact group numbers to candidate IDs instead of allocating and
+    // scattering another n x partitions owner matrix.
+    std::vector<std::vector<int>> owners(partitions);
+    std::vector<std::vector<Candidate>> local(partitions);
     auto update = [&](Candidate &b, int i, int sign) {
       for (size_t j = offsets[i]; j < offsets[i + 1]; ++j) {
         const int m = columns[j];
-        b.markers[m] += sign * markers[int64_t(i) * 120 + m];
+        b.markers[m] += sign * (counts ? counts[j] : 1);
       }
     };
-    for (int p = 0; p < partitions; ++p) {
-      const int32_t *labs = labels + int64_t(p) * n;
-      int k = 0;
-      for (int i = 0; i < n; ++i)
-        k = std::max(k, labs[i] + 1);
-      std::vector<std::vector<int>> groups(k);
-      std::vector<int64_t> sizes(k, 0);
-      for (int i = 0; i < n; ++i)
-        if (labs[i] >= 0) {
-          groups[labs[i]].push_back(i);
-          sizes[labs[i]] += lengths[i];
+    // Build partitions independently, then assign IDs in source order.
+    // Heap ties depend on these IDs, including after an overlap is removed.
+    std::vector<std::exception_ptr> errors(partitions);
+    rb_tasks::each(partitions, std::min(partitions, threads), [&](int p) {
+      try {
+        const int32_t *labs = labels[p];
+        int k = 0;
+        for (int i = 0; i < n; ++i) k = std::max(k, labs[i] + 1);
+        std::vector<int64_t> sizes(k);
+        std::vector<int> rows(k);
+        for (int i = 0; i < n; ++i) {
+          const int g = labs[i];
+          if (g < 0) continue;
+          sizes[g] += lengths[i];
+          ++rows[g];
         }
-      for (int g = 0; g < k; ++g)
-        if (sizes[g] >= min_bp) {
-          const int bid = bins.size();
-          bins.emplace_back();
-          Candidate &b = bins.back();
-          b.ids = std::move(groups[g]);
+        auto &index = owners[p];
+        auto &part = local[p];
+        index.assign(k, -1);
+        for (int g = 0; g < k; ++g) {
+          if (sizes[g] < min_bp) continue;
+          index[g] = part.size();
+          auto &b = part.emplace_back();
+          b.ids.reserve(rows[g]);
           b.bp = sizes[g];
           b.source = p;
-          for (int i : b.ids) {
-            owners[size_t(i) * partitions + owner_count[i]++] = bid;
-            update(b, i, 1);
-          }
         }
+        for (int i = 0; i < n; ++i) {
+          const int g = labs[i];
+          if (g < 0 || index[g] < 0) continue;
+          auto &b = part[index[g]];
+          b.ids.push_back(i);
+          update(b, i, 1);
+        }
+      } catch (...) {
+        errors[p] = std::current_exception();
+      }
+    });
+    for (int p = 0; p < partitions; ++p) {
+      if (errors[p]) std::rethrow_exception(errors[p]);
+      for (int &id : owners[p])
+        if (id >= 0) id += int(bins.size());
+      for (auto &b : local[p]) bins.push_back(std::move(b));
     }
     *candidate_count = bins.size();
     using Item = std::tuple<int, double, double, int64_t, int, int>;
@@ -309,8 +360,11 @@ extern "C" int rb_select(int n, int partitions, const int32_t *labels, const uin
       for (int i : b.ids)
         if (assigned[i] < 0) {
           assigned[i] = accepted;
-          for (int j = 0; j < owner_count[i]; ++j) {
-            const int other = owners[size_t(i) * partitions + j];
+          for (int p = 0; p < partitions; ++p) {
+            const int g = labels[p][i];
+            if (g < 0) continue;
+            const int other = owners[p][g];
+            if (other < 0) continue;
             Candidate &o = bins[other];
             o.bp -= lengths[i];
             update(o, i, -1);

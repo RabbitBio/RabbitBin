@@ -268,8 +268,7 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
   const bool profile_bins = getenv("RB_SPLIT_PROF") != nullptr;
   std::vector<double> bin_ms(profile_bins ? nbins : 0, 0.0);
 
-#pragma omp parallel for schedule(dynamic, 1) num_threads(workers)
-  for (size_t oi = 0; oi < nbins; ++oi) {
+  rb_tasks::dynamic(nbins, workers, [&](size_t oi) {
     const size_t bi = order[oi];
     const ContigVector &contigs = *bins[bi];
     const auto begin = profile_bins ? std::chrono::steady_clock::now()
@@ -300,7 +299,7 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
       bin_ms[bi] = std::chrono::duration<double, std::milli>(
                        std::chrono::steady_clock::now() - begin)
                        .count();
-  }
+  });
 
   if (g_km_prof) {
     fprintf(stderr,
@@ -434,14 +433,13 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
   auto row_norms = [](const std::vector<float> &features, size_t rows,
                       size_t dimension) {
     std::vector<float> norms(rows, 0.0f);
-#pragma omp parallel for schedule(static) num_threads(numThreads)
-    for (size_t c = 0; c < rows; ++c) {
+    rb_tasks::each(rows, numThreads, [&](size_t c) {
       const float *row = features.data() + c * dimension;
       double sum_squares = 0.0;
       for (size_t k = 0; k < dimension; ++k)
         sum_squares += (double)row[k] * row[k];
       if (sum_squares > 1e-30) norms[c] = (float)std::sqrt(sum_squares);
-    }
+    });
     return norms;
   };
 
@@ -452,8 +450,7 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
     result.dimension = dimension;
     result.sums.assign(core_count * dimension, 0.0);
     result.norms.assign(core_count, 0.0);
-#pragma omp parallel for schedule(dynamic, 8) num_threads(numThreads)
-    for (size_t ci = 0; ci < core_count; ++ci) {
+    rb_tasks::dynamic(core_count, numThreads, [&](size_t ci) {
       double *sum = result.sums.data() + ci * dimension;
       for (size_t c : *bins[core_bins[ci]]) {
         if (c >= nobs || !(norms[c] > 0.0f)) continue;
@@ -466,7 +463,7 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
       for (size_t k = 0; k < dimension; ++k)
         sum_squares += sum[k] * sum[k];
       if (sum_squares > 1e-30) result.norms[ci] = std::sqrt(sum_squares);
-    }
+    });
     return result;
   };
 
@@ -481,11 +478,9 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
     // Short contigs were excluded from graph construction. Build the same
     // centered unit-rank representation used by long contigs.
     small_unit.assign(nobs1 * samples, 0.0f);
-#pragma omp parallel num_threads(numThreads)
-    {
+    rb_tasks::ranges(nobs1, numThreads, [&](size_t first, size_t last) {
       std::vector<StoredDistance> row(samples);
-#pragma omp for schedule(static)
-      for (size_t s = 0; s < nobs1; ++s) {
+      for (size_t s = first; s < last; ++s) {
         for (size_t k = 0; k < samples; ++k)
           row[k] = small_depth_matrix(s, k);
         rank(row, row);
@@ -503,7 +498,7 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
         for (size_t k = 0; k < samples; ++k)
           out[k] = (float)(((double)row[k] - mean) * inv);
       }
-    }
+    });
     small_norms = row_norms(small_unit, nobs1, samples);
     profiles.ready = true;
   }
@@ -692,12 +687,10 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
   };
 
   std::vector<std::vector<RbRecruitEvidence>> evidence(core_count);
-#pragma omp parallel num_threads(numThreads)
-  {
+  rb_tasks::ranges(core_count, numThreads, [&](size_t first, size_t last) {
     const double ninf = -std::numeric_limits<double>::infinity();
     std::vector<double> q(samples), scores(use_rank_profiles ? core_count : 0);
-#pragma omp for schedule(dynamic, 4)
-    for (size_t ci = 0; ci < core_count; ++ci) {
+    for (size_t ci = first; ci < last; ++ci) {
       for (size_t c : *bins[core_bins[ci]]) {
         if (c >= nobs) continue;
         const double own = depth_score(c, ci, true);
@@ -725,7 +718,7 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
           evidence[ci].push_back(item);
       }
     }
-  }
+  });
 
   std::vector<double> positives, negatives;
   std::vector<double> fallback_positives, fallback_negatives;
@@ -767,12 +760,11 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
   };
 
   std::vector<int> assignments(candidate_count, -1);
-  size_t candidates = 0, rejected = 0;
-#pragma omp parallel num_threads(numThreads) reduction(+ : candidates, rejected)
-  {
+  std::atomic<size_t> candidates{0};
+  rb_tasks::ranges(candidate_count, numThreads, [&](size_t first, size_t last) {
+    size_t tried = 0;
     std::vector<double> q(samples), scores(use_rank_profiles ? core_count : 0);
-#pragma omp for schedule(dynamic, 256)
-    for (size_t c = 0; c < candidate_count; ++c) {
+    for (size_t c = first; c < last; ++c) {
       bool has_profile = false;
       if (use_rank_profiles) {
         has_profile = c < nobs ? depth_norms[c] > 0.0f
@@ -783,7 +775,7 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
       }
       if (binned[c] || !has_profile)
         continue;
-      ++candidates;
+      ++tried;
       Choice choice;
       if (use_rank_profiles) {
         // has_profile guarantees norm>0, so make_q always succeeds here.
@@ -805,12 +797,12 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
       const double confidence =
           rb_recruit_confidence(choice.best, choice.second);
       if (choice.core < 0 || !(confidence >= boundary)) {
-        ++rejected;
         continue;
       }
       assignments[c] = (int)core_bins[(size_t)choice.core];
     }
-  }
+    candidates.fetch_add(tried, std::memory_order_relaxed);
+  });
 
   size_t recruited = 0, recruited_large = 0, recruited_small = 0;
   for (size_t c = 0; c < candidate_count; ++c) {
@@ -827,7 +819,7 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
       "calibration=%zu positive/%zu negative)\n",
       use_rank_profiles ? "rank-cosine" : "mean coverage ratio",
       g_recruit_max_fpr, boundary, boundary_tpr, boundary_fpr,
-      recruited, candidates,
-      recruited_large, recruited_small, rejected,
+      recruited, candidates.load(),
+      recruited_large, recruited_small, candidates.load() - recruited,
       positives.size(), negatives.size());
 }

@@ -40,6 +40,8 @@
 #include <mutex>
 #include <condition_variable>
 #include <omp.h>
+#include "impl/rb_tasks.h"
+#include "impl/rb_input_pool.h"
 // ── mmap parallel FASTA reader ───────────────────────────────────────────
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -1862,7 +1864,7 @@ static void rb_write_certification(
 bool is_nz(size_t r1, size_t r2);
 static void build_anynz_cache();
 std::istream &safeGetline(std::istream &is, std::string &t);
-static void gen_fused_graph(Graph &g);
+static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool);
 
 // ═══════════════════════════════════════════════════════════════════════════
 // filesize  (unchanged)
@@ -1983,6 +1985,7 @@ struct ContigRec {
 static bool parse_fasta_mmap_parallel(
     const std::string   &path,
     int                  nthreads,
+    rb_tasks::InputPool *pool,
     size_t               minContig_arg,
     size_t               min_small_contig_arg,
     bool                 fullHeader_arg,
@@ -2080,9 +2083,16 @@ static bool parse_fasta_mmap_parallel(
   // arenas are retained globally so seq views stay valid for the whole run.
   g_seq_arenas.assign(nthreads, std::string());
 
+  auto chunks = [&](auto process) {
+    if (pool) {
+      pool->submit(rb_tasks::InputPool::assembly, nthreads, process).get();
+    } else {
 #pragma omp parallel for num_threads(nthreads) schedule(static, 1)
-  for (int t = 0; t < nthreads; ++t) {
-    if (splits[t] >= splits[t + 1]) continue;
+      for (int t = 0; t < nthreads; ++t) process(t);
+    }
+  };
+  chunks([&](int t) {
+    if (splits[t] >= splits[t + 1]) return;
     const char *p   = buf + splits[t];
     const char *end = buf + splits[t + 1];
     auto &my_large  = tl_large[t];
@@ -2299,7 +2309,7 @@ static bool parse_fasta_mmap_parallel(
       uintptr_t b = (uintptr_t)end & ~((uintptr_t)_pg - 1);
       if (b > a) madvise((void *)a, (size_t)(b - a), MADV_DONTNEED);
     }
-  }
+  });
 
   rb_phase("  parallel parse loop done");
   // NOTE: do NOT munmap(mptr, fsz) — zero-copy seq views point into it.
@@ -2323,12 +2333,11 @@ static bool parse_fasta_mmap_parallel(
   large_out.resize(off_large[nthreads]);
   small_out.resize(off_small[nthreads]);
   tiny_out.resize(off_tiny[nthreads]);
-#pragma omp parallel for num_threads(nthreads) schedule(static, 1)
-  for (int t = 0; t < nthreads; ++t) {
+  chunks([&](int t) {
     std::move(tl_large[t].begin(), tl_large[t].end(), large_out.begin() + off_large[t]);
     std::move(tl_small[t].begin(), tl_small[t].end(), small_out.begin() + off_small[t]);
     std::move(tl_tiny[t].begin(),  tl_tiny[t].end(),  tiny_out.begin()  + off_tiny[t]);
-  }
+  });
   rb_phase("  parse serial merge done");
   return true;
 }
@@ -3806,10 +3815,12 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       numThreads = std::min(numThreads, hw); // explicit -t: cap to online CPUs
   }
   const size_t requested_threads = numThreads;
+  rb_tasks::InputPool *input_pool = nullptr;
 #ifdef RABBITBIN_ENABLE_MARKER
   if (use_marker) {
     marker = std::make_shared<rb_marker::Pipeline>(inFile, rb_marker_reference(),
                                                   rb_marker_cache(vm), numThreads, min_bin_bp);
+    input_pool = &marker->pool();
     marker_sink = [marker](const char *name, std::vector<int32_t> labels) {
       marker->submit(name, std::move(labels));
     };
@@ -3818,8 +3829,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   auto apply_phase_thread_budget = [&](const char *phase) {
 #ifdef RABBITBIN_ENABLE_MARKER
     if (marker) {
-      numThreads = marker->budget();
-      omp_set_num_threads((int)numThreads);
       if (getenv("RB_TIMING"))
         fprintf(stderr, "[RB_TIMING] %s threads=%zu\n", phase, numThreads);
       return;
@@ -3997,7 +4006,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
           cols->fragment_names = &marker->fragment_names;
           cols->fragment_means = &marker->fragment_depth;
           cols->fragment_min_length = 2500;
-          cols->available_threads = [marker]() { return marker->budget(); };
+          cols->pool = input_pool;
         }
 #endif
         // intraDepthVariance=false: the structured fill computes per-sample means
@@ -4246,7 +4255,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         producer_ok = false;
         if (!force_stream) {
           producer_ok = parse_fasta_mmap_parallel(
-              inFile, parseThreads,
+              inFile, parseThreads, input_pool,
               minContig, min_small_contig,
               fullHeader,
               stream_pmh_mmap, no_store_seqs_mmap,
@@ -5235,8 +5244,43 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   BinMap cls;
   RbRecruitProfiles recruit_profiles;
   RbSplitChoices split_choices;
+  auto rescue = [&] {
+    if (!g_no_singleton_rescue) {
+      verbose_message("Rescuing singleton large contigs\n");
+      promote_singleton_bins(cls);
+      rb_phase("  promote singletons");
+    }
+  };
+  auto do_refine = [&](BinMap &c) {
+    if (!marker_seed_file.empty()) {
+      verbose_message("Marker-guided bin splitting...\n");
+      marker_guided_split(c);
+    } else if (g_split_abundance) {
+      verbose_message("Abundance-guided bin splitting (marker-free)...\n");
+      abundance_guided_split_current(c, need_candidates ? &split_choices : nullptr);
+    }
+    rb_phase("  split: abundance");
+    if (g_bin_recruit) {
+      recruit_unbinned_to_cores(c, min_bin_bp,
+                                need_candidates ? &recruit_profiles : nullptr);
+      rb_phase("  recruit: long+short post-split cores");
+    }
+    if (g_purify) {
+      verbose_message("Contamination-aware purification...\n");
+      rb_purify_bins(c);
+      rb_phase("  split: purify");
+    }
+  };
+
+  bool refined = false;
+  auto refine_primary = [&] {
+    rb_phase("refinement start");
+    do_refine(cls);
+    rb_phase("refinement done");
+    refined = true;
+  };
+
   do {
-    std::vector<size_t> mems;
     {
       Graph g(nobs);
 
@@ -5251,7 +5295,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                         "[%.1fGb / %.1fGb]\n", g.getEdgeCount(),
                         getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
       } else if (g_pmh_mode && nobs > 25000) {
-        gen_fused_graph(g);
+        gen_fused_graph(g, input_pool);
+        if (use_marker) apply_phase_thread_budget("clustering");
       } else {
         build_similarity_graph(g);
       }
@@ -5298,6 +5343,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       std::vector<size_t> node_order;
       RbCandidateJobs jobs;
       bool used_no_gold = false;
+      bool run_primary = false;
       const char *sweep_env = getenv("RABBIT_REUSE_SWEEP");
       const bool qc_auto = (g_auto_select || g_ensemble || g_autotune);
       if (no_gold || sweep_env || qc_auto) {
@@ -5874,39 +5920,43 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         verbose_message("[seed-ensemble] consensus re-weighted LP over %d passes done\n",
                         seed_ens_n);
       } else {
-        if (!candidate_weights.empty()) {
-          rb_launch_candidates(jobs, g, node_order, candidate_weights);
-          omp_set_num_threads(int(numThreads / 2));
-        }
-        cluster_by_propagation(g, membership, node_order);
-        if (!candidate_weights.empty()) omp_set_num_threads(int(numThreads));
+        run_primary = true;
       }
-      rb_phase("label propagation done");
       }  // end !used_no_gold (single-resolution production path)
 
-      // Per-contig confidence / soft assignment (feature #8): one O(|E|) pass
-      // over the converged graph + membership (covers both the production and
-      // the reuse/no_gold selection paths, since membership + incs are final).
-      if (g_emit_confidence)
-        compute_node_confidence(g, membership, g_node_confidence,
-                                g_node_second, g_node_second_score);
-
-      // ── 6. Collect bins ────────────────────────────────────────────────
-      for (size_t i = 0; i < nobs; ++i) {
-        if (!g.incs[i].empty())
-          cls[membership[i]].push_back(i);
+      // The primary partition can start fitting and recruitment as soon as
+      // its own ordered propagation completes. Join each extra sweep only
+      // when its labels are due, preserving the original publication order.
+      auto collect = [&] {
+        if (run_primary) cluster_by_propagation(g, membership, node_order);
+        if (!used_no_gold) rb_phase("label propagation done");
+        if (g_emit_confidence)
+          compute_node_confidence(g, membership, g_node_confidence,
+                                  g_node_second, g_node_second_score);
+        for (size_t i = 0; i < nobs; ++i)
+          if (!g.incs[i].empty()) cls[membership[i]].push_back(i);
+        if (need_candidates)
+          rb_export_candidates(g, cls, has_depth, g_candidate_output_dir, recruit_profiles,
+                               split_choices, marker_sink, jobs);
+      };
+      if (run_primary && !candidate_weights.empty()) {
+        rb_tasks::run(numThreads, [&] {
+          rb_launch_candidates(jobs, g, node_order, candidate_weights);
+          collect();
+          // The compatible native marker path has no output-time annotations
+          // or auxiliary resolutions. Share its last recruitment with the
+          // model jobs before the team joins.
+          if (use_marker) {
+            apply_phase_thread_budget("refinement");
+            rescue();
+            refine_primary();
+          }
+        });
+        rb_phase("candidate team joined");
+      } else {
+        collect();
       }
-      mems = membership;
-      if (need_candidates) {
-        rb_export_candidates(g, cls, has_depth, g_candidate_output_dir, recruit_profiles, split_choices, marker_sink, jobs);
-        // The coordinated ensemble gives the model the released graph budget.
-        // Keep its final native refinement within the candidate-stage budget.
-        if (use_marker || !g_phase_thread_budget_file.empty()) {
-          numThreads = std::min(size_t(16), numThreads);
-          omp_set_num_threads((int)numThreads);
-          verbose_message("Phase thread budget: refinement = %zu\n",numThreads);
-        }
-      }
+      if (need_candidates && !refined) apply_phase_thread_budget("refinement");
 
       // Stability certification (feature #6): perturb the tail on this reused
       // graph and score per-contig stability.  Runs last (it clobbers
@@ -5925,11 +5975,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   for (auto *p : g_sketches) delete p;
   g_sketches.clear();
 
-  if (!g_no_singleton_rescue) {
-    verbose_message("Rescuing singleton large contigs\n");
-    promote_singleton_bins(cls);
-    rb_phase("  promote singletons");
-  }
+  if (!refined) rescue();
 
   // ── Output-time annotations: load SCG markers / taxonomy if requested ─────
   if (g_keep_hq_only) g_qc_annotate = true;
@@ -5938,30 +5984,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   else if ((g_qc_annotate || g_purify) && g_markers_file.empty())
     cerr << "[Warn] --qc/--purify need --markers; skipping annotation\n";
   if (!g_taxonomy_file.empty()) rb_load_taxonomy_unified();
-
-  // ── Phase 2: split contaminated/multi-modal bins (+ optional purify) ──────
-  // An explicit --marker-seed takes priority (marker-guided); otherwise the
-  // default marker-free abundance split runs (disable with --no-split).
-  auto do_refine = [&](BinMap &c) {
-    if (!marker_seed_file.empty()) {
-      verbose_message("Marker-guided bin splitting...\n");
-      marker_guided_split(c);
-    } else if (g_split_abundance) {
-      verbose_message("Abundance-guided bin splitting (marker-free)...\n");
-      abundance_guided_split_current(c, need_candidates ? &split_choices : nullptr);
-    }
-    rb_phase("  split: abundance");
-    if (g_bin_recruit) {
-      recruit_unbinned_to_cores(c, min_bin_bp,
-                                need_candidates ? &recruit_profiles : nullptr);
-      rb_phase("  recruit: long+short post-split cores");
-    }
-    if (g_purify) {
-      verbose_message("Contamination-aware purification...\n");
-      rb_purify_bins(c);
-      rb_phase("  split: purify");
-    }
-  };
 
   // ── MGE awareness (feature #2): write the circular/DTR table + host bin ────
   // Detection already ran post-parse (sequences resident); here we only join the
@@ -5976,9 +5998,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   }
 
   if (g_resolutions.empty()) {
-    rb_phase("refinement start");
-    do_refine(cls);
-    rb_phase("refinement done");
+    if (!refined) refine_primary();
     if (!g_candidate_output_dir.empty())
       rb_candidate_labels(g_candidate_output_dir + "/baseline.labels.i32", cls, min_bin_bp);
     bool selected = !g_candidate_output_dir.empty() &&

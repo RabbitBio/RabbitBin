@@ -19,13 +19,15 @@ struct Model {
   std::vector<float> x, noise, halves, weights;
   std::vector<double> measurements, hard_weights;
   std::vector<int> parents;
-  std::vector<uint8_t> markers;
+  // Each hit is a presence, stored once per (row, group). Most rows are empty.
+  std::vector<size_t> marker_offsets;
+  std::vector<uint8_t> marker_groups;
   std::vector<std::string> names;
   bool usable() const { return !parents.empty(); }
 };
-Composition composition(const std::string &assembly, int workers);
+Composition composition(const std::string &assembly, rb_tasks::InputPool &pool);
 Model prepare_model(Inputs in, Composition comp, const std::vector<std::string> &fragments,
-                    const std::vector<float> &depth, int threads);
+                    const std::vector<float> &depth, rb_tasks::InputPool &pool);
 void load_hits(Model &m, const std::string &table);
 double quantile(std::vector<double> &values, double fraction);
 Labels compact(Labels labels, const Model &m, size_t floor, bool appearance = false);

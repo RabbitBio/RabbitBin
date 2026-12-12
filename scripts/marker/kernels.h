@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 extern "C" void rb_hard_moments(int64_t n, int d, int k, const float *x, const int32_t *labels,
                                 const double *weights, int threads, double *mass, double *sums,
@@ -19,3 +20,7 @@ extern "C" void rb_score(int64_t n, int d, int k, const float *x, const uint64_t
 extern "C" int rb_select(int n, int partitions, const int32_t *labels, const uint64_t *lengths,
                          const uint8_t *markers, int64_t min_bp, int32_t *assigned,
                          int32_t *provenance, int32_t *candidate_count);
+int rb_select_sparse(int n, int partitions, const int32_t *const *labels, const uint64_t *lengths,
+                     const std::size_t *offsets, const uint8_t *columns, int64_t min_bp,
+                     int32_t *assigned, int32_t *provenance, int32_t *candidate_count,
+                     int threads, const uint8_t *counts = nullptr);

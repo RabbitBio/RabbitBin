@@ -360,8 +360,7 @@ static LpaCsr build_lpa_csr(Graph &g,
     csr.offsets[v + 1] = csr.offsets[v] + g.incs[v].size();
   csr.arcs.resize(csr.offsets[n]);
 
-#pragma omp parallel for schedule(static)
-  for (size_t v = 0; v < n; ++v) {
+  rb_tasks::each(n, numThreads, [&](size_t v) {
     size_t out = csr.offsets[v];
     const std::vector<GraphEdgeId> &inc = g.incs[v];
     for (size_t j = 0; j < inc.size(); ++j) {
@@ -369,7 +368,7 @@ static LpaCsr build_lpa_csr(Graph &g,
       csr.arcs[out++] = LpaArc{(uint32_t)g.getOtherNode(edge, v),
                                edge_weight[edge]};
     }
-  }
+  });
   return csr;
 }
 
@@ -580,34 +579,24 @@ int cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
     std::iota(membership.begin(), membership.end(), 0);
   }
 
-  /* Do some initial checks */
-  {
-    // Parallel min over the (tens of millions of) edge scores; min is
-    // associative so the result is identical to std::min_element's.
-    StoredDistance min_score = g.edgeScore.empty()
-                                   ? (StoredDistance)0
-                                   : g.edgeScore[0];
-#pragma omp parallel for schedule(static) reduction(min : min_score)
-    for (size_t e = 0; e < no_of_edges; ++e)
-      if (g.edgeScore[e] < min_score) min_score = g.edgeScore[e];
-    if (min_score < 0) {
-      cerr << "edgeScore must be non-negative" << endl;
-      exit(1);
-    }
-  }
-
   // Precompute the per-edge quantity the propagation accumulates: LOG(1 - score)
   // for the fisher/logsum rules, the raw score for sum/mean/max.  It is invariant
   // across the (many) label-propagation rounds and across every incidence visit
   // of the edge, so hoisting it out of the hot loop removes ~10²·|E| redundant
   // log() calls.  Each entry is independent, so filling it in parallel yields
-  // exactly the same values while keeping 63 cores from idling in front of the
-  // (necessarily sequential) propagation sweep.
+  // exactly the same values. Validate scores during this pass to avoid a
+  // separate scan and nested OpenMP team before the ordered sweep.
   std::vector<StoredDistance> logsscr(no_of_edges);
-#pragma omp parallel for schedule(static)
-  for (size_t e = 0; e < no_of_edges; ++e)
+  std::atomic<bool> negative{false};
+  rb_tasks::each(no_of_edges, numThreads, [&](size_t e) {
+    if (g.edgeScore[e] < 0) negative.store(true, std::memory_order_relaxed);
     logsscr[e] = g_lpa_raw_w ? g.edgeScore[e]
                              : (StoredDistance)LOG(1. - g.edgeScore[e]);
+  });
+  if (negative.load(std::memory_order_relaxed)) {
+    cerr << "edgeScore must be non-negative" << endl;
+    exit(1);
+  }
   if (g_lpa_score != LpaScore::Fisher)
     cerr << "[LPA] label score = " << lpa_score_name() << endl;
 

@@ -1,5 +1,5 @@
 #pragma once
-#include <atomic>
+#include "../impl/rb_input_pool.h"
 #include <string>
 #include <vector>
 
@@ -10,5 +10,5 @@ struct Hits {
   bool cached = false;
 };
 Hits extract(const std::string &assembly, const std::string &reference, const std::string &cache,
-             int threads, std::atomic<int> &load);
+             rb_tasks::InputPool &pool);
 } // namespace rb_marker

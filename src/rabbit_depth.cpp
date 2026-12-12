@@ -14,6 +14,7 @@
 #include "rabbit_depth.h"
 #include "rabbit_depth_fuse.h"
 #include "impl/rb_fragment_depth.h"
+#include "impl/rb_input_pool.h"
 #include "version.h"
 
 #include "IOThreadBuffer.h"
@@ -1463,9 +1464,11 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
           fragmentsOn ? &fragmentLocal[s] : nullptr);
       shardOk[s] = ok ? 1 : 0;
     };
-    if (fragmentsOn && (outCols->available_threads || !outCols->thread_budget_file.empty()) &&
-        outCols->thread_limit > g_full_threads) {
-      // Rebalance between ranges as HMM tasks become available and complete.
+    if (fragmentsOn && outCols->pool) {
+      outCols->pool->submit(rb_tasks::InputPool::depth, b2shards.size(), scan_shard).get();
+    } else if (fragmentsOn && !outCols->thread_budget_file.empty() &&
+               outCols->thread_limit > g_full_threads) {
+      // External coordination uses a per-invocation budget file.
       // Worker zero samples the published budget and always remains active.
       // All workers contribute to the same ordered, one-pass shard merge.
       std::atomic<size_t> next{0};
@@ -1486,17 +1489,14 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
           scan_shard(s);
           if (worker == 0) {
             int budget = 0;
-            if (outCols->available_threads) budget = outCols->available_threads();
-            else {
-              std::ifstream input(outCols->thread_budget_file);
-              if (!(input >> budget)) budget = 0;
-            }
+            std::ifstream input(outCols->thread_budget_file);
+            if (!(input >> budget)) budget = 0;
             if (budget > 0 && budget <= limit && budget != active.load()) {
               {
                 std::lock_guard<std::mutex> guard(lock);
                 active = budget;
               }
-              if (!outCols->available_threads) fprintf(stderr, "[depth] Phase thread budget: scan = %d\n", budget);
+              fprintf(stderr, "[depth] Phase thread budget: scan = %d\n", budget);
               wake.notify_all();
             }
           }

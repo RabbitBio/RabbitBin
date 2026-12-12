@@ -23,7 +23,7 @@ public:
   Pipeline(const std::string &assembly, const std::string &reference, const std::string &cache,
            int threads, size_t minimum);
   ~Pipeline();
-  int budget() const;
+  rb_tasks::InputPool &pool();
   void prepare(Inputs input);
   void submit(const std::string &name, Labels labels);
   Labels select(Labels baseline);

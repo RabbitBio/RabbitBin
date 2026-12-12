@@ -10,6 +10,79 @@
 
 namespace rabbit_abundance {
 
+// Orthogonal rotations of disjoint column pairs. Retain their sum coordinates
+// and replace the difference vector by its norm. For any two rows x and y,
+//   x.y = sum_x.sum_y + diff_x.diff_y
+//       <= sum_x.sum_y + ||diff_x|| ||diff_y||.
+// Pairing correlated columns tightens the bound but is never required for it.
+class DotProjection {
+  struct Pair { size_t a, b; double sign; };
+  std::vector<Pair> pairs_;
+  size_t single_ = 0;
+  bool odd_ = false;
+
+public:
+  size_t width() const { return pairs_.size() + odd_ + 1; }
+  void project(const float *row, float *out) const {
+    constexpr double scale = 0.7071067811865475244;
+    double residual = 0;
+    for (const auto &p : pairs_) {
+      const double a = row[p.a], b = p.sign * row[p.b];
+      *out++ = float((a + b) * scale);
+      residual += (a - b) * (a - b);
+    }
+    if (odd_) *out++ = row[single_];
+    *out = float(std::sqrt(residual * .5));
+  }
+
+  // A bounded, evenly spaced sample estimates the cost of extra full dot
+  // tests. It has no role in deciding whether an individual pair survives.
+  bool plan(const float *rows, size_t n, size_t d, float threshold) {
+    constexpr size_t sample = 128;
+    if (d < 6 || n / sample < d || threshold <= 0) return false;
+    auto row = [&](size_t i) { return rows + i * (n / sample) * d; };
+    std::vector<double> dots(d * d);
+    for (size_t i = 0; i < sample; ++i) {
+      const float *x = row(i);
+      for (size_t a = 0; a < d; ++a)
+        for (size_t b = a + 1; b < d; ++b)
+          dots[a * d + b] += double(x[a]) * x[b];
+    }
+    pairs_.clear();
+    odd_ = d % 2;
+    std::vector<bool> used(d);
+    for (size_t a = 0; a < d; ++a) {
+      if (used[a]) continue;
+      size_t best = d;
+      for (size_t b = a + 1; b < d; ++b)
+        if (!used[b] && (best == d || std::abs(dots[a * d + b]) > std::abs(dots[a * d + best])))
+          best = b;
+      if (best == d) {
+        single_ = a;
+        break;
+      }
+      pairs_.push_back({a, best, dots[a * d + best] < 0 ? -1. : 1.});
+      used[best] = true;
+    }
+    std::vector<float> projected(sample * width());
+    for (size_t i = 0; i < sample; ++i)
+      project(row(i), projected.data() + i * width());
+    auto dot = [](const float *a, const float *b, size_t len) {
+      double sum = 0;
+      for (size_t k = 0; k < len; ++k) sum += double(a[k]) * b[k];
+      return sum;
+    };
+    size_t extra = 0;
+    for (size_t i = 0; i < sample; ++i)
+      for (size_t j = 0; j < i; ++j)
+        if (dot(projected.data() + i * width(), projected.data() + j * width(), width()) >= threshold
+            && dot(row(i), row(j), d) < threshold)
+          ++extra;
+    // Allow for the additional gather and exact dot on each false positive.
+    return 2 * extra * d < sample * (sample - 1) / 2 * (d - width());
+  }
+};
+
 // Batch independent dot products across columns, rather than horizontally
 // reducing one dot product per pair. The fixed batch is a storage layout, not
 // an ISA/cache-size choice: ordinary C++ works with any compiler vector width.
@@ -22,6 +95,7 @@ public:
   bool build(const float *rows, size_t count, size_t dims, float threshold,
              int threads) {
     data_.clear();
+    projected_.clear();
     dims_ = 0;
     if (!rows || !count || !dims || !std::isfinite(threshold)) return false;
     const double eps = std::numeric_limits<float>::epsilon();
@@ -32,6 +106,16 @@ public:
     if (nerr >= 0.5) return false;
     const size_t blocks = count / width + (count % width != 0);
     if (dims > std::numeric_limits<size_t>::max() / width / blocks) return false;
+    const size_t original = dims;
+    DotProjection projection;
+    if (projection.plan(rows, count, dims, threshold)) {
+      dims = projection.width();
+      projected_.resize(count * dims);
+#pragma omp parallel for num_threads(threads) schedule(static)
+      for (size_t i = 0; i < count; ++i)
+        projection.project(rows + i * original, projected_.data() + i * dims);
+      rows = projected_.data();
+    }
     data_.assign(blocks * dims * width, 0.0f);
     double max_norm_sq = 0.0;
     int bad = 0;
@@ -60,8 +144,11 @@ public:
     // bound. The absolute term also covers underflow/flush-to-zero. Round the
     // cutoff DOWN, so a float cast cannot make the rejection test stricter.
     const double gamma = nerr / (1.0 - nerr);
+    // Keep the error budget for the FULL dimension, including the original
+    // dot. Rotation and residual norm use double before one float rounding
+    // per coordinate. Rotation preserves the norm in exact arithmetic.
     const double slack = 4.0 * gamma * max_norm_sq +
-        (4.0 * dims + 32.0) * std::numeric_limits<float>::min();
+        (4.0 * original + 32.0) * std::numeric_limits<float>::min();
     cutoff_ = std::nextafter((float)((double)threshold - slack),
                             -std::numeric_limits<float>::infinity());
     dims_ = dims;
@@ -126,7 +213,11 @@ public:
 #endif
   }
 
-  size_t bytes() const { return data_.size() * sizeof(float); }
+  const float *left_row(size_t i, const float *original) const {
+    return projected_.empty() ? original : projected_.data() + i * dims_;
+  }
+  size_t dimensions() const { return dims_; }
+  size_t bytes() const { return (data_.size() + projected_.size()) * sizeof(float); }
 
 private:
 #if defined(__GNUC__) || defined(__clang__)
@@ -144,7 +235,7 @@ private:
 
   size_t dims_ = 0;
   float cutoff_ = 0;
-  std::vector<float> data_;
+  std::vector<float> data_, projected_;
 };
 
 } // namespace rabbit_abundance

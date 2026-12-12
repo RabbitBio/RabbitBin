@@ -14,6 +14,7 @@
 #include <vector>
 #include <omp.h>
 #include "fasta_reader.h"
+#include "../../src/impl/rb_input_pool.h"
 
 #include "marker_seed_words.h"
 namespace rb_scan {
@@ -55,7 +56,7 @@ template <class Consumer>
 Stats scan(const char *assembly, size_t minimum, int threads,
            const std::vector<uint32_t> &model_lengths, const std::vector<float> &gates,
            const std::vector<std::vector<float>> &matrices, std::vector<Seed> seeds,
-           Consumer consume) {
+           Consumer consume, rb_tasks::InputPool *pool = nullptr) {
   const uint32_t profiles = model_lengths.size();
   std::sort(seeds.begin(), seeds.end(), [](const Seed &a, const Seed &b) {
     return std::tie(a.key, a.profile, a.position) < std::tie(b.key, b.profile, b.position);
@@ -225,6 +226,7 @@ Stats scan(const char *assembly, size_t minimum, int threads,
   constexpr size_t batch_size = 32u * 1024u * 1024u;
   constexpr size_t task_size = 64u * 1024u;
   size_t first = 0, task_bp = 0;
+  std::vector<std::pair<Record *, size_t>> ranges;
   auto submit = [&] {
     if (first == batch.size())
       return;
@@ -232,6 +234,10 @@ Stats scan(const char *assembly, size_t minimum, int threads,
     const size_t n = batch.size() - first;
     first = batch.size();
     task_bp = 0;
+    if (pool) {
+      ranges.emplace_back(records, n);
+      return;
+    }
 #pragma omp task firstprivate(records, n) shared(process)
     {
       for (size_t i = 0; i < n; ++i)
@@ -241,7 +247,15 @@ Stats scan(const char *assembly, size_t minimum, int threads,
   auto flush = [&] {
     submit();
     const double wait_start = omp_get_wtime();
+    if (pool) {
+      pool->submit(rb_tasks::InputPool::screen, ranges.size(), [&](size_t t) {
+        auto [records, n] = ranges[t];
+        for (size_t i = 0; i < n; ++i) process(records[i]);
+      }).get();
+      ranges.clear();
+    } else {
 #pragma omp taskwait
+    }
     wait_seconds += omp_get_wtime() - wait_start;
     first = 0;
     const double write_start = omp_get_wtime();
@@ -274,26 +288,30 @@ Stats scan(const char *assembly, size_t minimum, int threads,
     record = Record{};
   };
   batch.reserve(batch_size / std::max(minimum, size_t(1000)) + 1);
-  std::exception_ptr error;
-#pragma omp parallel num_threads(threads)
-  {
-#pragma omp single
-    {
-      try {
-        rb_fasta_lines(assembly, [&](const char *line, size_t length) {
-          if (length && line[0] == '>') {
-            emit();
-            size_t end = 1;
-            while (end < length && line[end] != ' ' && line[end] != '\t')
-              ++end;
-            record.name.assign(line + 1, end - 1);
-          } else
-            record.sequence.append(line, length);
-        });
+  auto read = [&] {
+    rb_fasta_lines(assembly, [&](const char *line, size_t length) {
+      if (length && line[0] == '>') {
         emit();
-        flush();
-      } catch (...) {
-        error = std::current_exception();
+        size_t end = 1;
+        while (end < length && line[end] != ' ' && line[end] != '\t')
+          ++end;
+        record.name.assign(line + 1, end - 1);
+      } else
+        record.sequence.append(line, length);
+    });
+    emit();
+    flush();
+  };
+  std::exception_ptr error;
+  if (pool) {
+    read();
+  } else {
+#pragma omp parallel num_threads(threads)
+    {
+#pragma omp single
+      {
+        try { read(); }
+        catch (...) { error = std::current_exception(); }
       }
     }
   }

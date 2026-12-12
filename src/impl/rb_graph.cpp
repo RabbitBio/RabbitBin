@@ -364,7 +364,7 @@ static Rank8RowFn rank8_row_filter_for(size_t G) {
 }
 #endif
 
-static void gen_fused_graph(Graph &g) {
+static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
 
   // Per-contig neighbor heap (min-heap of size ≤ maxEdges; top = weakest kept).
   // Triangle pass: each unordered pair {i,j} is evaluated exactly once and used
@@ -524,8 +524,8 @@ static void gen_fused_graph(Graph &g) {
   // j-block and leave the rest for the streamed i-row, the abundance/rank8
   // filter's own j-block, rowsync lines, and set-associativity headroom (winner
   // rows are ~1 KB-strided, which stresses a set-associative L2).  Everything is
-  // derived from CacheSize(); no absolute sizes are baked in.  Rounded down to a
-  // SIMD-friendly multiple of 16 rows.
+  // derived from CacheSize(). Align automatic tile boundaries with the
+  // dot filter so adjacent tiles never recompute half a batch each.
   size_t TILE = 10;
   try {
     const size_t winner_bytes = (g_win_bits == 16)
@@ -550,7 +550,8 @@ static void gen_fused_graph(Graph &g) {
       // block at 256 rows; low/medium-dimensional data still use the larger L2
       // block. Lower-dimensional data retain the capacity-derived size.
       if (depth_row > winner_row / 2) TILE = std::min((size_t)256, TILE);
-      if (TILE >= 16) TILE = (TILE / 16) * 16;
+      constexpr size_t batch_width = rabbit_abundance::DotFilter::width;
+      if (TILE >= batch_width) TILE -= TILE % batch_width;
     }
   } catch (...) {}
   // TILE only affects blocking (never the result), so it is a safe speed knob.
@@ -878,8 +879,8 @@ static void gen_fused_graph(Graph &g) {
       getenv("RABBIT_NO_ABD_BATCH") == nullptr &&
       abd_batch.build(abd_u, nobs, ABD_S, abd_corr_min_eps, (int)numThreads);
   if (use_abd_batch)
-    verbose_message("Abundance prefilter: conservative batched dot (S=%u, "
-                    "%.1f MB); survivors use original dot\n", ABD_S,
+    verbose_message("Abundance prefilter: conservative batched dot (S=%u, width=%zu, "
+                    "%.1f MB); survivors use original dot\n", ABD_S, abd_batch.dimensions(),
                     (double)abd_batch.bytes() / 1048576.0);
 
   // ── Composition early-exit (exact) ───────────────────────────────────────
@@ -956,15 +957,26 @@ static void gen_fused_graph(Graph &g) {
                     LSH_B, LSH_R, LSH_MAXB);
   }
 
-#pragma omp parallel num_threads(numThreads)
-  {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+  // Reuse bounded row scratch across all tiles assigned to a worker.
+  struct RankScratch {
+    std::vector<uint32_t> pass, band, merged;
+  };
+  std::vector<RankScratch> scratch(numThreads);
+#endif
+  // Each graph tile can run on the same workers as any remaining input
+  // tasks. Once the last such task finishes, every worker can take tiles.
+  auto pass = [&](size_t tile) {
     const int tid = omp_get_thread_num();
     GraphPassProfile &my_prof = graphProfile[tid];
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__)
-    // rank8 per-row survivor scratch (bounded by the tile width).
-    std::vector<uint32_t> r8_pass(use_rank8 ? J_TILE + 16 : 0);
-    std::vector<uint32_t> r8_band(use_rank8 ? J_TILE + 16 : 0);
-    std::vector<uint32_t> r8_merge;
+    auto &r8_pass = scratch[tid].pass;
+    auto &r8_band = scratch[tid].band;
+    auto &r8_merge = scratch[tid].merged;
+    if (use_rank8 && r8_pass.empty()) {
+      r8_pass.resize(J_TILE + 16);
+      r8_band.resize(J_TILE + 16);
+    }
     const Rank8RowFn r8_fn = use_rank8 ? rank8_row_filter_for(r8_G) : nullptr;
 #endif
     std::vector<uint32_t> visited;       // LSH per-i dedup stamp
@@ -1099,9 +1111,7 @@ static void gen_fused_graph(Graph &g) {
       update_row(j, i, sv, t_j);
     };
 
-    if (!use_lsh) {
-#pragma omp for schedule(dynamic, 1)
-    for (size_t p = 0; p < tilepairs.size(); ++p) {
+    auto process_tile = [&](size_t p) {
       const size_t ii = tilepairs[p].first;
       const size_t jj = tilepairs[p].second;
       const size_t i_stop = std::min(ii + I_TILE, nobs);
@@ -1199,13 +1209,14 @@ static void gen_fused_graph(Graph &g) {
         if (use_abd_batch) {
           constexpr size_t width = rabbit_abundance::DotFilter::width;
           const float *left = abd_u + i * ABD_S;
+          const float *screen = abd_batch.left_row(i, left);
           const size_t block_end = j_stop / width + (j_stop % width != 0);
           for (size_t b = j_begin / width; b < block_end; ++b) {
             const size_t j0 = b * width;
             uint32_t valid = ~uint32_t(0);
             if (j0 < j_begin) valid &= ~uint32_t(0) << (j_begin - j0);
             if (j_stop - j0 < width) valid &= (uint32_t(1) << (j_stop - j0)) - 1;
-            uint32_t pass = abd_batch.candidates(left, b) & valid;
+            uint32_t pass = abd_batch.candidates(screen, b) & valid;
             while (pass) {
               const size_t j = j0 + (unsigned)__builtin_ctz(pass);
               pass &= pass - 1;
@@ -1257,7 +1268,14 @@ static void gen_fused_graph(Graph &g) {
       }
       if (verbose && tid == 0 && (p & 0x3FFu) == 0)
         verbose_message("Fusion D %zu/%zu\r", p, tilepairs.size());
-    }
+    };
+    if (!use_lsh) {
+      if (pool) {
+        process_tile(tile);
+      } else {
+#pragma omp for schedule(dynamic, 1)
+        for (size_t p = 0; p < tilepairs.size(); ++p) process_tile(p);
+      }
     } else {
       // ── LSH path: evaluate only co-banded candidate pairs ────────────────
 #pragma omp for schedule(dynamic, 16)
@@ -1286,6 +1304,12 @@ static void gen_fused_graph(Graph &g) {
           verbose_message("LSH cand %zu/%zu\r", i, nobs);
       }
     }
+  };
+  if (pool && !use_lsh) {
+    pool->submit(rb_tasks::InputPool::graph, tilepairs.size(), pass).get();
+  } else {
+#pragma omp parallel num_threads(numThreads)
+    { pass(0); }
   }
 
   if (graphProfileOn) {

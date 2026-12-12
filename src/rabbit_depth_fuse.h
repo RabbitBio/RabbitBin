@@ -89,6 +89,7 @@ std::string depth_format_table(const std::vector<DepthColumn> &cols,
 // SAME contig set as the TSV (length >= minContigLength). `means` is one
 // contiguous row-major allocation: row i starts at means[i * num_samples].
 // This avoids one allocation and one vector object per contig.
+namespace rb_tasks { class InputPool; }
 struct DepthMatrixOut {
   // Experimental read-only side channel. Empty prefix leaves production
   // depth unchanged; fragment minimum length is configured independently.
@@ -96,7 +97,7 @@ struct DepthMatrixOut {
   // The caller owns these sinks until the depth future has completed.
   std::vector<std::string> *fragment_names = nullptr;
   std::vector<float> *fragment_means = nullptr;
-  std::function<int()> available_threads;
+  rb_tasks::InputPool *pool = nullptr;
   size_t fragment_min_length = 0;
   // A marker run can release workers while the BAM scan is still in flight.
   std::string thread_budget_file;
