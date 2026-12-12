@@ -1,6 +1,37 @@
 # Marker performance and accuracy
 
-## Cold FASTA and BAM inputs on CAMI2
+## Shared workers on CAMI2
+
+The portable build of `bf65a14` uses a shared input queue and OpenMP tasks
+for independent partitions and model fits. Each time is the mean of two
+cold-input runs in seconds. The control uses `--no-marker`. The default
+includes fresh marker extraction. We used the same inputs, 64 threads,
+seed 42, 1,000 bp input floor, 200,000 bp bin floor, GCC 8.5 Release
+build and page residency checks as in the previous comparison.
+
+| CAMI2 | Control | Default | Default overhead | Control HQ | Default HQ |
+|---|---:|---:|---:|---:|---:|
+| Marine | 9.570 | 12.442 | +30.0% | 286 | 341 |
+| Plant Associated | 14.046 | 15.184 | +8.1% | 84 | 96 |
+| Strain Madness | 21.230 | 22.636 | +6.6% | 33 | 51 |
+| Total | 44.846 | 50.263 | +12.1% | 403 | 488 |
+
+The previous portable build (`72ab079`) took 44.914 seconds for the
+three controls and 49.340 seconds for the three defaults. The new
+defaults took 0.923 seconds longer in total (+1.9%). Plant Associated
+accounted for the increase. Its mean time through depth merge rose
+from 12.909 to 14.080 seconds. The two builds ran at different times.
+With two repetitions, storage and scheduling variation can affect the
+comparison. Each run started with zero resident FASTA and BAM pages
+and a separate empty marker cache.
+
+The [per-run observations](marker-cold.tsv) include both repetitions. Within
+each mode, membership and per-bin AMBER files matched the earlier results
+byte for byte. Bin summaries matched after excluding the output path. Hit
+tables matched after excluding the executable-specific cache header.
+The minimum default bin was 200,721 bp.
+
+## Previous cold-input comparisons on CAMI2
 
 We compared the portable builds of `963908f` (old) and `72ab079` (new).
 The control uses `--no-marker`. Each time is the mean of two end-to-end
