@@ -627,7 +627,8 @@ static int64_t WARNING_FLAG = 0;
 CountType caldepth(bam1_t *b, DepthCounts depthCounts = DepthCounts(),
                    int32_t refLen = -1, const char *ref = NULL,
                    int ignoreEdges = 0, ReadStatistics *readstats = NULL,
-                   const uint32_t *knownAlignEnd = nullptr) {
+                   const uint32_t *knownAlignEnd = nullptr,
+                   CountType *trimmedOverlap = nullptr) {
   // calculate the covered bases
   // optionally increment the coveredBases in the baseCounts vector
   int len = 0;
@@ -747,6 +748,8 @@ CountType caldepth(bam1_t *b, DepthCounts depthCounts = DepthCounts(),
     if ((optype & 0x02) == 0x02)
       refpos += oplen;
   }
+  // Half-contig depth uses aligned reference bases before subtracting NM.
+  if (trimmedOverlap) *trimmedOverlap = len > 0 ? CountType(len) : 0;
   // use NM - (insertion + deletion) errors to calculate mismatches
 #ifdef LEGACY_SAMTOOLS
   uint8_t *NM = (uint8_t *)bam_aux_get(b, "NM");

@@ -227,7 +227,7 @@ static double cal_depth_dist(size_t r1, size_t r2, size_t i, bool &nz);
 
 static std::istream &safeGetline(std::istream &is, std::string &t);
 
-static timeval t1, t2;
+static timeval t1;
 
 static void print_message(const char *format, ...) {
   va_list argptr;
@@ -239,6 +239,7 @@ static void print_message(const char *format, ...) {
 
 static void verbose_message(const char *format, ...) {
   if (verbose) {
+    timeval t2;
     gettimeofday(&t2, NULL);
     int elapsed = (int)(((t2.tv_sec - t1.tv_sec) * 1000.0 +
                          (t2.tv_usec - t1.tv_usec) / 1000.0) /
@@ -426,7 +427,7 @@ struct CompareEdge {
   }
 };
 
-void promote_singleton_bins(BinMap &cls);
+void promote_singleton_bins(BinMap &cls, size_t minimum = min_bin_bp);
 void output_bins(BinMap &cls, bool ordered = false);
 // Cache mode I/O (impl/rb_cache.cpp). rb_write_cache snapshots the post-graph
 // state; rb_load_cache restores it into the globals + the graph staging arrays.

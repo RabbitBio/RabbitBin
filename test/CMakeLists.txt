@@ -133,3 +133,9 @@ if(TARGET rb_marker)
   add_test(NAME test_marker_installation
            COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/marker_smoke.sh $<TARGET_FILE:rabbitbin>)
 endif()
+
+add_executable(test_pmh_table test_pmh_table.cpp ../src/probmh.cpp)
+add_test(NAME test_pmh_table COMMAND test_pmh_table)
+
+add_executable(test_distance test_distance.cpp)
+add_test(NAME test_distance COMMAND test_distance)

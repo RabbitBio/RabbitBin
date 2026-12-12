@@ -13,7 +13,8 @@ struct Pipeline::State {
   const size_t minimum;
   const double start = omp_get_wtime();
   atomic<int> marker_load, composition_load;
-  future<Hits> hits;
+  shared_future<Hits> hits;
+  double load_seconds = 0;
   future<Composition> counts;
   future<Model> measurements;
   Model model;
@@ -22,7 +23,7 @@ struct Pipeline::State {
   map<string, future<Labels>> fits;
 
   State(int n, size_t floor)
-      : threads(n), minimum(floor), marker_load(max(1, n / 8)), composition_load(max(1, n / 16)) {}
+      : threads(n), minimum(floor), marker_load(max(1, n / 6)), composition_load(max(1, n / 16)) {}
 };
 
 Pipeline::Pipeline(const string &assembly, const string &reference, const string &cache,
@@ -30,10 +31,10 @@ Pipeline::Pipeline(const string &assembly, const string &reference, const string
     : s(make_unique<State>(threads, floor)) {
   // Keep one worker for the graph. On small budgets defer work rather
   // than demanding a minimum number of CPUs to enable the marker option.
-  s->hits = async(
-      threads < 2 ? launch::deferred : launch::async, [this, assembly, reference, cache, threads] {
-        return extract(assembly, reference, cache, max(1, threads * 3 / 8), s->marker_load);
-      });
+  s->hits = async(threads < 2 ? launch::deferred : launch::async,
+                  [this, assembly, reference, cache, threads] {
+                    return extract(assembly, reference, cache, max(1, threads / 2), s->marker_load);
+                  });
   s->counts = async(threads < 3 ? launch::deferred : launch::async, [this, assembly] {
     auto comp = composition(assembly, s->composition_load);
     s->composition_load = 0;
@@ -60,7 +61,22 @@ void Pipeline::submit(const string &name, Labels ids) {
   auto &p = s->partitions;
   if (name == "split") {
     s->model = s->measurements.get();
-    p[name] = ids;
+    if (s->model.usable()) {
+      // Only merge consumes the marker matrix. Populate it while the other
+      // models read the disjoint, immutable measurement fields. Joining this
+      // future synchronizes the final selector with both writes.
+      const int workers = min(8, max(1, s->threads / 8));
+      s->fits["merge_marker"] = async(s->threads < 8 ? launch::deferred : launch::async,
+                                      [this, workers, split = ids, pending = s->hits]() mutable {
+                                        const auto &hits = pending.get();
+                                        if (hits.table.empty())
+                                          return Labels{};
+                                        const double start = omp_get_wtime();
+                                        load_hits(s->model, hits.table);
+                                        s->load_seconds = omp_get_wtime() - start;
+                                        return merge(s->model, move(split), workers);
+                                      });
+    }
   }
   if (!s->model.usable())
     return;
@@ -81,22 +97,16 @@ void Pipeline::submit(const string &name, Labels ids) {
 Labels Pipeline::select(Labels baseline) {
   auto &p = s->partitions;
   auto &model = s->model;
+  const double start = omp_get_wtime();
+  const auto &hits = s->hits.get();
+  const double wait = omp_get_wtime() - start;
   for (auto &pair : s->fits)
     p[pair.first] = pair.second.get();
-  double start = omp_get_wtime();
-  bool pending = s->hits.wait_for(chrono::seconds(0)) != future_status::ready;
-  auto hits = s->hits.get();
-  double wait = pending ? omp_get_wtime() - start : 0;
-  start = omp_get_wtime();
-  if (model.usable())
-    load_hits(model, hits.table);
-  double load = omp_get_wtime() - start;
   Labels selected;
   int accepted = 0;
   if (model.usable() && !hits.table.empty()) {
     p["baseline"] = move(baseline);
     p["recruit_calibrated"] = move(s->recruited);
-    p["merge_marker"] = merge(model, move(p["split"]), min(16, s->threads));
     vector<int32_t> partitions;
     partitions.reserve(10 * size_t(model.n));
     for (string name : {"baseline", "recruit_calibrated", "mixture_preserve", "merge_marker",
@@ -119,8 +129,8 @@ Labels Pipeline::select(Labels baseline) {
       throw runtime_error("marker selection failed");
   }
   fprintf(stderr, "[marker] %s  stage=%.2fs  wait=%.3fs  load=%.3fs  total=%.2fs  bins=%d\n",
-          hits.cached ? "hit" : "computed", hits.seconds, wait, load, omp_get_wtime() - s->start,
-          accepted);
+          hits.cached ? "hit" : "computed", hits.seconds, wait, s->load_seconds,
+          omp_get_wtime() - s->start, accepted);
   if (!accepted) {
     fprintf(stderr, "[marker] no supported bins, retaining native partition\n");
     selected.clear();

@@ -148,14 +148,14 @@ double cal_depth_corr(size_t r1, size_t r2, bool second_is_small) {
                                   second_is_small   ? small_depth_matrix     : depth_matrix);
 }
 
-void promote_singleton_bins(BinMap &cls) {
+void promote_singleton_bins(BinMap &cls, size_t minimum) {
   verbose_message("There are %d bins already\n", cls.size());
   std::unordered_set<size_t> large_unbinned;
   for (auto i = 0; i < (int)nobs; i++)
-    if (seq_lens[i] >= min_bin_bp) large_unbinned.insert(i);
+    if (seq_lens[i] >= minimum) large_unbinned.insert(i);
   for (auto it = cls.begin(); it != cls.end(); ++it) {
     for (auto it2 = cls[it->first].begin(); it2 != cls[it->first].end(); ++it2)
-      if (*it2 < nobs && seq_lens[*it2] >= min_bin_bp)
+      if (*it2 < nobs && seq_lens[*it2] >= minimum)
         large_unbinned.erase(*it2);
   }
   if (verbose && large_unbinned.size() > 0)

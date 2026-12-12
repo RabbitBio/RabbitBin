@@ -26,6 +26,7 @@
 #endif
 // ── ProbMinHash4 weighted path (RabbitSketch), selectable via RABBIT_PMH=1 ──
 #include "probmh.h"
+#include "rabbit_pmh_table.h"
 #include <queue>
 #include <cstring>
 #include <atomic>
@@ -1005,15 +1006,19 @@ static inline double depth_graph_raw_weight(size_t i, size_t j,
   return depth;
 }
 
+static inline StoredDistance rb_apply_depth_weight(double w) {
+  if (num_depth_samples > 0 &&
+      (!std::isfinite(w) || w < (double)min_edge_weight)) return 0.0f;
+  if (g_edge_power != 1.0 && w > 0.0) w = std::pow(w, g_edge_power);
+  return (StoredDistance)w;
+}
+
 static inline StoredDistance depth_graph_edge_score(size_t i, size_t j,
                                                     StoredDistance composition) {
   // Bound is applied here (post mutual top-N), never during PMH heap selection.
   if (num_depth_samples > 0 && wjac_total_bound_rejects(i, j)) return 0.0f;
   double w = depth_graph_raw_weight(i, j, composition);
-  if (num_depth_samples > 0 &&
-      (!std::isfinite(w) || w < (double)min_edge_weight)) return 0.0f;
-  if (g_edge_power != 1.0 && w > 0.0) w = std::pow(w, g_edge_power);
-  return (StoredDistance)w;
+  return rb_apply_depth_weight(w);
 }
 
 // Preserve the original diagnostic columns and append both coverage inputs
@@ -1511,13 +1516,24 @@ static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
   static thread_local uint32_t tl_m = 0;
   static thread_local int      tl_k = 0;
   static thread_local uint64_t tl_seed = 0;
-  if (!tl_pmh || tl_m != m || tl_k != k || tl_seed != seed) {
+  // A bounded, process-wide table covers the default 4-mer histogram.
+  // Other widths, inverted-index requests and longer words use the generator.
+  const rabbit_pmh::Table *table = nullptr;
+  if (k == 4 && m <= 2048 && !out_keys) {
+    static const rabbit_pmh::Table unit(m, seed);
+    if (unit.width == m && unit.seed == seed) table = &unit;
+  }
+  rabbit_pmh::Weights weights{};
+  if (!table && (!tl_pmh || tl_m != m || tl_k != k || tl_seed != seed)) {
     tl_pmh.reset(new Sketch::ProbMinHash4(m, k, seed));
     tl_m = m; tl_k = k; tl_seed = seed;
-  } else {
+  } else if (!table) {
     tl_pmh->reset();
   }
-  Sketch::ProbMinHash4 &pmh = *tl_pmh;
+  auto add = [&](uint64_t key, double weight) {
+    if (table) weights[key] = weight;
+    else tl_pmh->addHash(key, weight);
+  };
   if (len >= (size_t)k && k >= 1 && k <= 32) {
     const uint64_t mask = (k >= 32) ? ~0ULL : ((1ULL << (2 * k)) - 1);
     const int hishift = 2 * (k - 1);
@@ -1533,23 +1549,36 @@ static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
       // Base + dinucleotide frequency counts for normalisation (A=0,C=1,G=2,T=3)
       uint64_t base_cnt[4]    = {};
       uint64_t dinuc_cnt[4][4] = {};
-      uint8_t  prev_base = 255;
-      for (size_t i = 0; i < len; ++i) {
-        const uint8_t b = rabbit_sketch::RB_BASE_ENC_LUT[(uint8_t)seq[i]];
-        if (b == 255) { valid = 0; fwd = 0; rev = 0; prev_base = 255; continue; }
-        base_cnt[b]++;
-        if (prev_base != 255) dinuc_cnt[prev_base][b]++;
-        prev_base = b;
-        fwd = ((fwd << 2) | b) & mask;
-        rev = (rev >> 2) | ((uint64_t)(3u ^ b) << hishift);
-        if (++valid >= k) { ++scratch[(fwd <= rev) ? fwd : rev]; ++total; }
+      if (k == 4 && g_gc_norm <= 1) {
+        // A four-base window fits in a byte. Canonicalize with one small
+        // lookup, and skip the unused Markov transition counts.
+        uint8_t word = 0;
+        for (size_t i = 0; i < len; ++i) {
+          const uint8_t b = rabbit_sketch::RB_BASE_ENC_LUT[(uint8_t)seq[i]];
+          if (b == 255) { valid = 0; continue; }
+          ++base_cnt[b];
+          word = uint8_t((word << 2) | b);
+          if (++valid >= 4) { ++scratch[rabbit_pmh::canonical_key[word]]; ++total; }
+        }
+      } else {
+        uint8_t  prev_base = 255;
+        for (size_t i = 0; i < len; ++i) {
+          const uint8_t b = rabbit_sketch::RB_BASE_ENC_LUT[(uint8_t)seq[i]];
+          if (b == 255) { valid = 0; fwd = 0; rev = 0; prev_base = 255; continue; }
+          base_cnt[b]++;
+          if (prev_base != 255) dinuc_cnt[prev_base][b]++;
+          prev_base = b;
+          fwd = ((fwd << 2) | b) & mask;
+          rev = (rev >> 2) | ((uint64_t)(3u ^ b) << hishift);
+          if (++valid >= k) { ++scratch[(fwd <= rev) ? fwd : rev]; ++total; }
+        }
       }
       if (total) {
         if (!g_gc_norm) {
           // Original path: raw normalised frequency as weight.
           const double inv = 1.0 / (double)total;
           for (uint64_t v = 0; v < NB; ++v)
-            if (scratch[v]) pmh.addHash(v, (double)scratch[v] * inv);
+            if (scratch[v]) add(v, (double)scratch[v] * inv);
         } else if (g_gc_norm == 1) {
           // Mode 1: per-base independence model.
           // E(v) = P(v) + 1_{v != rc(v)} P(rc(v)), matching canonical counts.
@@ -1576,7 +1605,7 @@ static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
             const double exp_f = p_fwd + ((rc == v) ? 0.0 : p_rev);
             const double w = (exp_f > 1e-14) ? obs_f / exp_f : 0.0;
             if (w > 0.0) {
-              pmh.addHash(v, w);
+              add(v, w);
               if (out_k4freq && k == 4) out_k4freq[v] = (float)w;
             }
           }
@@ -1617,7 +1646,7 @@ static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
             const double exp_f = p_fwd + ((rc == v) ? 0.0 : p_rev);
             const double obs_f = (double)scratch[v] * inv;
             const double w = (exp_f > 1e-16) ? obs_f / exp_f : 0.0;
-            if (w > 0.0) pmh.addHash(v, w);
+            if (w > 0.0) add(v, w);
           }
         }
       }
@@ -1638,12 +1667,17 @@ static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
         while (i < scratch.size()) {
           size_t j = i + 1;
           while (j < scratch.size() && scratch[j] == scratch[i]) ++j;
-          pmh.addHash(scratch[i], (double)(j - i) * inv);
+          add(scratch[i], (double)(j - i) * inv);
           i = j;
         }
       }
     }
   }
+  if (table) {
+    table->evaluate(weights, out_winners32, out_winners64);
+    return;
+  }
+  Sketch::ProbMinHash4 &pmh = *tl_pmh;
   // Extract full-64-bit index keys (before folding).
   if (out_keys) pmh.getWinnerIndexKeys(*out_keys);
 
@@ -3209,6 +3243,27 @@ static inline double rb_sqdist(const float *a, const float *b, size_t d) {
   return s;
 }
 
+#include "impl/rb_distance.h"
+
+static inline bool rb_assign_clusters(const float *x, size_t n, size_t d,
+                                      const float *centers, int k, int *labels) {
+#ifdef RB_DISTANCE_DISPATCH
+  if (g_km_simd && !g_km_strict && d >= 4 && __builtin_cpu_supports("avx2"))
+    return rb_distance::assign(x, n, d, centers, k, labels);
+#endif
+  bool changed = false;
+  for (size_t r = 0; r < n; ++r) {
+    double best = std::numeric_limits<double>::infinity();
+    int label = 0;
+    for (int c = 0; c < k; ++c) {
+      const double dist = rb_sqdist(x + r * d, centers + size_t(c) * d, d);
+      if (dist < best) { best = dist; label = c; }
+    }
+    if (labels[r] != label) { labels[r] = label; changed = true; }
+  }
+  return changed;
+}
+
 static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
                                     int k, std::mt19937 &rng) {
   std::vector<int> best_labels(n, 0);
@@ -3266,16 +3321,7 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
       std::vector<int> ccnt((size_t)k);
       int iter = 0;
       for (; iter < 200; ++iter) {
-        bool changed = false;
-        for (size_t r = 0; r < n; ++r) {
-          const float *xr = X + r * d;
-          double bd = std::numeric_limits<double>::infinity(); int bl = 0;
-          for (int c = 0; c < k; ++c) {
-            double s = rb_sqdist(xr, cent.data() + (size_t)c * d, d);
-            if (s < bd) { bd = s; bl = c; }
-          }
-          if (labels[r] != bl) { labels[r] = bl; changed = true; }
-        }
+        const bool changed = rb_assign_clusters(X, n, d, cent.data(), k, labels.data());
         std::fill(csum.begin(), csum.end(), 0.0);
         std::fill(ccnt.begin(), ccnt.end(), 0);
         for (size_t r = 0; r < n; ++r) {
@@ -3353,16 +3399,7 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
     std::fill(labels.begin(), labels.end(), 0);
     int iter = 0;
     for (; iter < 200; ++iter) {
-      bool changed = false;
-      for (size_t r = 0; r < n; ++r) {
-        const float *xr = X + r * d;
-        double bd = std::numeric_limits<double>::infinity(); int bl = 0;
-        for (int c = 0; c < k; ++c) {
-          double s = rb_sqdist(xr, cent.data() + (size_t)c * d, d);
-          if (s < bd) { bd = s; bl = c; }
-        }
-        if (labels[r] != bl) { labels[r] = bl; changed = true; }
-      }
+      const bool changed = rb_assign_clusters(X, n, d, cent.data(), k, labels.data());
       std::fill(csum.begin(), csum.end(), 0.0);
       std::fill(ccnt.begin(), ccnt.end(), 0);
       for (size_t r = 0; r < n; ++r) {
@@ -3407,6 +3444,7 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
 // ── cache I/O (before main; used by both the save hook and the load path) ──
 #include "impl/rb_cache.cpp"
 
+#include "impl/rb_cluster.cpp"
 #include "impl/rb_candidates.cpp"
 #include "impl/rb_marker_runner.cpp"
 
@@ -3782,6 +3820,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     if (marker) {
       numThreads = marker->budget();
       omp_set_num_threads((int)numThreads);
+      if (getenv("RB_TIMING"))
+        fprintf(stderr, "[RB_TIMING] %s threads=%zu\n", phase, numThreads);
       return;
     }
 #endif
@@ -5190,6 +5230,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     }
   }
 
+  // The last search jobs may have finished during rank construction.
+  if (use_marker) apply_phase_thread_budget("pairwise");
   BinMap cls;
   RbRecruitProfiles recruit_profiles;
   RbSplitChoices split_choices;
@@ -5250,6 +5292,11 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       // and selected AMBER .binning files (for offline evaluation). When neither
       // is set, the single-resolution production path below is byte-identical.
       std::vector<size_t> membership;     // shared by the two branches below
+      // Keep all borrowed topology, order and weights alive until the last
+      // independent candidate worker has joined, including on exceptions.
+      std::vector<double> candidate_weights;
+      std::vector<size_t> node_order;
+      RbCandidateJobs jobs;
       bool used_no_gold = false;
       const char *sweep_env = getenv("RABBIT_REUSE_SWEEP");
       const bool qc_auto = (g_auto_select || g_ensemble || g_autotune);
@@ -5627,6 +5674,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
             g.edgeScore[e] = (StoredDistance)w;
           }
         } else {
+        if (need_candidates && num_depth_samples && rb_can_parallelize_candidates())
+          candidate_weights.resize(ne);
         uint64_t wjac_skipped = 0;
 #pragma omp parallel for schedule(runtime) reduction(+:wjac_skipped)
         for (size_t e = 0; e < ne; ++e) {
@@ -5641,7 +5690,9 @@ static int rb_cmd_bin(int ac, char *av[]) try {
             ++wjac_skipped;
             continue;
           }
-          g.edgeScore[e] = depth_graph_edge_score(i, j, g.sComp[e]);
+          const double w = depth_graph_raw_weight(i, j, g.sComp[e]);
+          if (!candidate_weights.empty()) candidate_weights[e] = w;
+          g.edgeScore[e] = rb_apply_depth_weight(w);
         }
         if (wjac_skipped)
           verbose_message(
@@ -5764,7 +5815,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                       n_connected, nobs,
                       getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
 
-      std::vector<size_t> node_order(nobs);
+      node_order.resize(nobs);
       std::iota(node_order.begin(), node_order.end(), 0);
       std::shuffle(node_order.begin(), node_order.end(), std::default_random_engine(seed));
 
@@ -5823,7 +5874,12 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         verbose_message("[seed-ensemble] consensus re-weighted LP over %d passes done\n",
                         seed_ens_n);
       } else {
+        if (!candidate_weights.empty()) {
+          rb_launch_candidates(jobs, g, node_order, candidate_weights);
+          omp_set_num_threads(int(numThreads / 2));
+        }
         cluster_by_propagation(g, membership, node_order);
+        if (!candidate_weights.empty()) omp_set_num_threads(int(numThreads));
       }
       rb_phase("label propagation done");
       }  // end !used_no_gold (single-resolution production path)
@@ -5842,7 +5898,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       }
       mems = membership;
       if (need_candidates) {
-        rb_export_candidates(g, cls, has_depth, g_candidate_output_dir, recruit_profiles, split_choices, marker_sink);
+        rb_export_candidates(g, cls, has_depth, g_candidate_output_dir, recruit_profiles, split_choices, marker_sink, jobs);
         // The coordinated ensemble gives the model the released graph budget.
         // Keep its final native refinement within the candidate-stage budget.
         if (use_marker || !g_phase_thread_budget_file.empty()) {
@@ -5988,7 +6044,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 }
 
 // ── implementation modules ─────────────────────────────────────────────
-#include "impl/rb_cluster.cpp"
 #include "impl/rb_graph.cpp"
 #include "impl/rb_abundance.cpp"
 #include "impl/rb_strain.cpp"

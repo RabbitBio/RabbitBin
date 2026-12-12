@@ -1076,8 +1076,9 @@ static bool process_depth_byterange(
         continue;
     }
     ReadStatistics rs;
+    CountType aligned = 0;
     CountType ov = caldepth(b, none, header->target_len[tid], NULL, edge, &rs,
-                            &alignEnd);
+                            &alignEnd, tid2fragment ? &aligned : nullptr);
     if (rs.isValid() && rs.getPctId() >= percentIdentity) {
       if (tid != curTid) {
         flushContig(false);
@@ -1091,10 +1092,20 @@ static bool process_depth_byterange(
       // BAM scan. Only reads that map uniquely (MAPQ>=dualQ) count here.
       if (outU && b->core.qual >= dualQ) curSumU += ov;
       if (tid2fragment && tid2fragment[tid] >= 0) {
-        const auto bases = rb_fragment_bases(b, header->target_len[tid], edge);
-        curFragments[0] += bases[0]; curFragments[1] += bases[1];
-        if (outU && b->core.qual >= dualQ) {
-          curFragments[2] += bases[0]; curFragments[3] += bases[1];
+        // Outside the trimmed join the pre-NM overlap is already
+        // exact for the one covered half, including indels and outer trims.
+        const int32_t mid = header->target_len[tid] / 2;
+        const bool unique = outU && b->core.qual >= dualQ;
+        if (int64_t(alignEnd) <= int64_t(mid) - edge || pos >= int64_t(mid) + edge) {
+          const unsigned side = pos >= mid;
+          curFragments[side] += aligned;
+          if (unique) curFragments[side + 2] += aligned;
+        } else {
+          const auto bases = rb_fragment_bases(b, header->target_len[tid], edge);
+          curFragments[0] += bases[0]; curFragments[1] += bases[1];
+          if (unique) {
+            curFragments[2] += bases[0]; curFragments[3] += bases[1];
+          }
         }
       }
     }

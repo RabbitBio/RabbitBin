@@ -373,6 +373,149 @@ static LpaCsr build_lpa_csr(Graph &g,
   return csr;
 }
 
+// Each resolution owns its labels and scores. The ordered sweep is shared
+// with the native path, including the same tie handling and cycle checks.
+static void rb_ordered_lpa(const Graph &g, std::vector<size_t> &membership,
+                           const std::vector<size_t> &node_order, bool use_csr,
+                           const LpaCsr &lpa_csr, const std::vector<StoredDistance> &logsscr) {
+  const size_t no_of_nodes = membership.size();
+  const bool lpa_trace = getenv("RB_LPA_TRACE") != nullptr;
+  // Reusable dense per-cluster accumulators (cluster IDs ∈ [0, no_of_nodes)).
+  // Replaces the per-node unordered_map<cluster,(score,count)> — no hashing and
+  // no per-node allocation.  Only the `touched` clusters are reset each node.
+  std::vector<double>  nscore(no_of_nodes, 0.0);
+  std::vector<int32_t> ncount(no_of_nodes, 0);
+  std::vector<size_t>  touched;
+  touched.reserve(256);
+
+  // Active-set acceleration: a node's best cluster can only change when one of
+  // its neighbours changed label since the node was last processed; otherwise
+  // reprocessing it is a no-op (kPrev == best → no state change).  We therefore
+  // process only "active" nodes and re-activate a node's neighbours whenever it
+  // changes.  This is bit-identical to scanning every node each round (skipped
+  // nodes are provably no-ops) but avoids the wasted scans once most nodes have
+  // stabilised — which dominates the later rounds.
+  std::vector<char> active(no_of_nodes, 1);
+  // The common case is one or two moves. Keep the exact label history in
+  // one arena, with a per-node head, instead of allocating a hash set per
+  // changed vertex. A repeated assignment freezes a vertex permanently.
+  constexpr size_t unseen = std::numeric_limits<size_t>::max();
+  constexpr size_t locked = unseen - 1;
+  struct Visit { size_t label, previous; };
+  std::vector<size_t> head(no_of_nodes, unseen);
+  std::vector<Visit> visits;
+  visits.reserve(no_of_nodes);
+
+  size_t round = 0;
+  while (true) {
+    ++round;
+    size_t changed = 0;
+    size_t frozen = 0;
+
+    /* In the prescribed order, loop over the vertices and reassign labels */
+    for (size_t i = 0; i < node_order.size();
+         i++) { // we reconsider all nodes regardless of its previous status,
+                // but is it better?
+      size_t v1 = node_order[i];
+      if (!active[v1]) continue;   // unchanged neighbourhood → guaranteed no-op
+      active[v1] = 0;              // consume; re-activated if a neighbour changes
+
+      // Accumulate summed log-p-value and neighbour count per neighbouring
+      // cluster into the reusable dense arrays (only `touched` ones are live).
+      touched.clear();
+      if (use_csr) {
+        const LpaArc *arc = lpa_csr.arcs.data() + lpa_csr.offsets[v1];
+        const LpaArc *end = lpa_csr.arcs.data() + lpa_csr.offsets[v1 + 1];
+        for (; arc != end; ++arc) {
+          size_t k = membership[arc->neighbor];
+          if (ncount[k] == 0) touched.push_back(k);
+          lpa_accumulate(nscore[k], arc->weight);
+          ncount[k]++;
+        }
+      } else {
+        const std::vector<GraphEdgeId> &ineis = g.incs[v1];
+        for (size_t j = 0; j < ineis.size(); ++j) {
+          size_t edgeID = ineis[j];
+          size_t k = membership[g.getOtherNode(edgeID, v1)];
+          if (ncount[k] == 0) touched.push_back(k);
+          lpa_accumulate(nscore[k], logsscr[edgeID]);
+          ncount[k]++;
+        }
+      }
+
+      if (!touched.empty()) {
+        // Reduce each candidate label's incident edges to one score (rule set by
+        // RABBIT_LPA_SCORE) and keep the best. If the current label is tied for
+        // best within LPA_SCORE_EPS, retain it and avoid a meaningless update.
+        const size_t current_k = membership[v1];
+        bool current_is_candidate = false;
+        double current_val = -std::numeric_limits<double>::infinity();
+        double best_val = -std::numeric_limits<double>::infinity();
+        size_t best_k = touched[0];
+        int n_at_one = 0;
+        for (size_t k : touched) {
+          double val = lpa_combine((int)ncount[k], nscore[k]);
+          if (k == current_k) {
+            current_is_candidate = true;
+            current_val = val;
+          }
+          if (g_lpa_prof && val >= 1.0) ++n_at_one;
+          if (val > best_val) { best_val = val; best_k = k; }
+          nscore[k] = 0.0; ncount[k] = 0;   // reset for the next node
+        }
+        if (current_is_candidate &&
+            current_val >= best_val - LPA_SCORE_EPS)
+          best_k = current_k;
+        if (g_lpa_prof) {
+          g_lpa_dec[0].fetch_add(1, std::memory_order_relaxed);
+          if (n_at_one >= 1) g_lpa_dec[1].fetch_add(1, std::memory_order_relaxed);
+          if (n_at_one >= 2) g_lpa_dec[2].fetch_add(1, std::memory_order_relaxed);
+        }
+
+        size_t kPrev = membership[v1];
+        if (kPrev != best_k && head[v1] != locked) {
+          membership[v1] = best_k;
+          ++changed;
+
+          // v1 changed → its neighbours must reconsider (re-activate them).
+          if (use_csr) {
+            const LpaArc *arc = lpa_csr.arcs.data() + lpa_csr.offsets[v1];
+            const LpaArc *end = lpa_csr.arcs.data() + lpa_csr.offsets[v1 + 1];
+            for (; arc != end; ++arc) active[arc->neighbor] = 1;
+          } else {
+            const std::vector<GraphEdgeId> &ineis = g.incs[v1];
+            for (size_t j = 0; j < ineis.size(); ++j)
+              active[g.getOtherNode(ineis[j], v1)] = 1;
+          }
+
+          // Label retention removes score ties, but strict Fisher preferences
+          // can still form a cycle. Record every assigned label and freeze only
+          // a node that actually returns to one, guaranteeing that a later full
+          // sweep can reach changed == 0 without a patience heuristic.
+          size_t &last = head[v1];
+          if (last == unseen) {
+            visits.push_back({kPrev, unseen});
+            last = visits.size() - 1;
+          }
+          size_t pos = last;
+          while (pos != unseen && visits[pos].label != best_k) pos = visits[pos].previous;
+          if (pos != unseen) {
+            last = locked;
+            ++frozen;
+          } else {
+            visits.push_back({best_k, last});
+            last = visits.size() - 1;
+          }
+        }
+      }
+    }
+    if (lpa_trace)
+      fprintf(stderr, "[LPA] round=%zu changed=%zu frozen=%zu\n",
+              round, changed, frozen);
+    if (changed == 0) break;
+  }
+}
+
 int cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
                       std::vector<size_t> &node_order) {
   size_t no_of_nodes = g.getNodeCount();
@@ -606,126 +749,7 @@ int cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
     return 0;
   }
 
-  // Reusable dense per-cluster accumulators (cluster IDs ∈ [0, no_of_nodes)).
-  // Replaces the per-node unordered_map<cluster,(score,count)> — no hashing and
-  // no per-node allocation.  Only the `touched` clusters are reset each node.
-  std::vector<double>  nscore(no_of_nodes, 0.0);
-  std::vector<int32_t> ncount(no_of_nodes, 0);
-  std::vector<size_t>  touched;
-  touched.reserve(256);
-
-  // Active-set acceleration: a node's best cluster can only change when one of
-  // its neighbours changed label since the node was last processed; otherwise
-  // reprocessing it is a no-op (kPrev == best → no state change).  We therefore
-  // process only "active" nodes and re-activate a node's neighbours whenever it
-  // changes.  This is bit-identical to scanning every node each round (skipped
-  // nodes are provably no-ops) but avoids the wasted scans once most nodes have
-  // stabilised — which dominates the later rounds.
-  std::vector<char> active(no_of_nodes, 1);
-  std::unordered_map<size_t, std::unordered_set<size_t>> visited;
-  std::unordered_set<size_t> blacklist;
-
-  size_t round = 0;
-  while (true) {
-    ++round;
-    size_t changed = 0;
-    size_t frozen = 0;
-
-    /* In the prescribed order, loop over the vertices and reassign labels */
-    for (size_t i = 0; i < node_order.size();
-         i++) { // we reconsider all nodes regardless of its previous status,
-                // but is it better?
-      size_t v1 = node_order[i];
-      if (!active[v1]) continue;   // unchanged neighbourhood → guaranteed no-op
-      active[v1] = 0;              // consume; re-activated if a neighbour changes
-
-      // Accumulate summed log-p-value and neighbour count per neighbouring
-      // cluster into the reusable dense arrays (only `touched` ones are live).
-      touched.clear();
-      if (use_csr) {
-        const LpaArc *arc = lpa_csr.arcs.data() + lpa_csr.offsets[v1];
-        const LpaArc *end = lpa_csr.arcs.data() + lpa_csr.offsets[v1 + 1];
-        for (; arc != end; ++arc) {
-          size_t k = membership[arc->neighbor];
-          if (ncount[k] == 0) touched.push_back(k);
-          lpa_accumulate(nscore[k], arc->weight);
-          ncount[k]++;
-        }
-      } else {
-        const std::vector<GraphEdgeId> &ineis = g.incs[v1];
-        for (size_t j = 0; j < ineis.size(); ++j) {
-          size_t edgeID = ineis[j];
-          size_t k = membership[g.getOtherNode(edgeID, v1)];
-          if (ncount[k] == 0) touched.push_back(k);
-          lpa_accumulate(nscore[k], logsscr[edgeID]);
-          ncount[k]++;
-        }
-      }
-
-      if (!touched.empty()) {
-        // Reduce each candidate label's incident edges to one score (rule set by
-        // RABBIT_LPA_SCORE) and keep the best. If the current label is tied for
-        // best within LPA_SCORE_EPS, retain it and avoid a meaningless update.
-        const size_t current_k = membership[v1];
-        bool current_is_candidate = false;
-        double current_val = -std::numeric_limits<double>::infinity();
-        double best_val = -std::numeric_limits<double>::infinity();
-        size_t best_k = touched[0];
-        int n_at_one = 0;
-        for (size_t k : touched) {
-          double val = lpa_combine((int)ncount[k], nscore[k]);
-          if (k == current_k) {
-            current_is_candidate = true;
-            current_val = val;
-          }
-          if (g_lpa_prof && val >= 1.0) ++n_at_one;
-          if (val > best_val) { best_val = val; best_k = k; }
-          nscore[k] = 0.0; ncount[k] = 0;   // reset for the next node
-        }
-        if (current_is_candidate &&
-            current_val >= best_val - LPA_SCORE_EPS)
-          best_k = current_k;
-        if (g_lpa_prof) {
-          g_lpa_dec[0].fetch_add(1, std::memory_order_relaxed);
-          if (n_at_one >= 1) g_lpa_dec[1].fetch_add(1, std::memory_order_relaxed);
-          if (n_at_one >= 2) g_lpa_dec[2].fetch_add(1, std::memory_order_relaxed);
-        }
-
-        size_t kPrev = membership[v1];
-        if (kPrev != best_k &&
-            blacklist.find(v1) == blacklist.end()) {
-          membership[v1] = best_k;
-          ++changed;
-
-          // v1 changed → its neighbours must reconsider (re-activate them).
-          if (use_csr) {
-            const LpaArc *arc = lpa_csr.arcs.data() + lpa_csr.offsets[v1];
-            const LpaArc *end = lpa_csr.arcs.data() + lpa_csr.offsets[v1 + 1];
-            for (; arc != end; ++arc) active[arc->neighbor] = 1;
-          } else {
-            const std::vector<GraphEdgeId> &ineis = g.incs[v1];
-            for (size_t j = 0; j < ineis.size(); ++j)
-              active[g.getOtherNode(ineis[j], v1)] = 1;
-          }
-
-          // Label retention removes score ties, but strict Fisher preferences
-          // can still form a cycle. Record every assigned label and freeze only
-          // a node that actually returns to one, guaranteeing that a later full
-          // sweep can reach changed == 0 without a patience heuristic.
-          auto &seen = visited[v1];
-          if (seen.empty()) seen.insert(kPrev);
-          if (!seen.insert(best_k).second) {
-            blacklist.insert(v1);
-            ++frozen;
-          }
-        }
-      }
-    }
-    if (lpa_trace)
-      fprintf(stderr, "[LPA] round=%zu changed=%zu frozen=%zu\n",
-              round, changed, frozen);
-    if (changed == 0) break;
-  }
+  rb_ordered_lpa(g, membership, node_order, use_csr, lpa_csr, logsscr);
 
   // Multilevel merge phase (opt-in): conservatively merge same-genome fragments
   // the level-0 LPA left split, using the same Fisher statistic + a high gate.

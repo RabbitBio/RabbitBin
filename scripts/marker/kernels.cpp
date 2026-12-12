@@ -12,7 +12,7 @@
 #if __GLIBC_PREREQ(2, 22)
 #define RB_VECTOR_LOG 1
 #include <immintrin.h>
-extern "C" __m256d _ZGVdN4v_log(__m256d);
+extern "C" __attribute__((target("avx2"))) __m256d _ZGVdN4v_log(__m256d);
 #endif
 #endif
 
@@ -238,11 +238,24 @@ extern "C" int rb_select(int n, int partitions, const int32_t *labels, const uin
                          int32_t *provenance, int32_t *candidate_count) {
   try {
     std::vector<Candidate> bins;
-    std::vector<std::vector<int>> owners(n), nonzero(n);
-    for (int i = 0; i < n; ++i)
+    // Each row belongs to at most one bin per partition. Keep fixed-stride
+    // ownership and one compact list of nonzero columns instead of two
+    // independently growing vectors per contig.
+    std::vector<int> owners(size_t(n) * partitions), owner_count(n);
+    std::vector<size_t> offsets(size_t(n) + 1);
+    std::vector<uint8_t> columns;
+    for (int i = 0; i < n; ++i) {
       for (int m = 0; m < 120; ++m)
         if (markers[int64_t(i) * 120 + m])
-          nonzero[i].push_back(m);
+          columns.push_back(uint8_t(m));
+      offsets[i + 1] = columns.size();
+    }
+    auto update = [&](Candidate &b, int i, int sign) {
+      for (size_t j = offsets[i]; j < offsets[i + 1]; ++j) {
+        const int m = columns[j];
+        b.markers[m] += sign * markers[int64_t(i) * 120 + m];
+      }
+    };
     for (int p = 0; p < partitions; ++p) {
       const int32_t *labs = labels + int64_t(p) * n;
       int k = 0;
@@ -264,9 +277,8 @@ extern "C" int rb_select(int n, int partitions, const int32_t *labels, const uin
           b.bp = sizes[g];
           b.source = p;
           for (int i : b.ids) {
-            owners[i].push_back(bid);
-            for (int m : nonzero[i])
-              b.markers[m] += markers[int64_t(i) * 120 + m];
+            owners[size_t(i) * partitions + owner_count[i]++] = bid;
+            update(b, i, 1);
           }
         }
     }
@@ -297,11 +309,11 @@ extern "C" int rb_select(int n, int partitions, const int32_t *labels, const uin
       for (int i : b.ids)
         if (assigned[i] < 0) {
           assigned[i] = accepted;
-          for (int other : owners[i]) {
+          for (int j = 0; j < owner_count[i]; ++j) {
+            const int other = owners[size_t(i) * partitions + j];
             Candidate &o = bins[other];
             o.bp -= lengths[i];
-            for (int m : nonzero[i])
-              o.markers[m] -= markers[int64_t(i) * 120 + m];
+            update(o, i, -1);
             if (stamps[other] != accepted) {
               stamps[other] = accepted;
               touched.push_back(other);

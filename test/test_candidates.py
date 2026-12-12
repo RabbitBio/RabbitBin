@@ -37,14 +37,14 @@ with depth.open("w") as f:
 env = {k: v for k, v in os.environ.items() if not k.startswith(("RABBIT_", "RB_", "OMP_"))}
 
 
-def run(name, args, extra=None, minimum=200000):
+def run(name, args, extra=None, minimum=200000, threads=2):
     with (work / (name + ".log")).open("w") as f:
         subprocess.run(
             [
                 str(binary),
                 "bin",
                 "--threads",
-                "2",
+                str(threads),
                 "--seed",
                 "42",
                 "--min-bin-size",
@@ -101,6 +101,17 @@ for name, opts in options.items():
     )
 assert (work / "measurements.bin").read_bytes()[:8] == b"RBMODEL1"
 assert len(rows(work / "standard.members.tsv")) > 50
+
+
+# Exercise shared sorted edges and independent ordered sweeps on larger hosts.
+parallel = work / "parallel"
+parallel.mkdir(exist_ok=True)
+run("concurrent", ["--load-cache", cache, "--export-candidates", parallel], threads=16)
+assert rows(work / "reused.members.tsv") == rows(work / "concurrent.members.tsv")
+for name in options:
+    assert (shared / (name + ".labels.i32")).read_bytes() == (
+        parallel / (name + ".labels.i32")
+    ).read_bytes(), name
 
 
 # A per-invocation scheduling budget changes parallelism, never partitions.

@@ -148,7 +148,10 @@ struct RbSplitChoice {
 };
 using RbSplitChoices = std::vector<RbSplitChoice>;
 
-static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices = nullptr) {
+static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices = nullptr,
+                                            size_t minimum = min_bin_bp,
+                                            double threshold = g_split_sil,
+                                            size_t workers = numThreads) {
   if (num_depth_samples < 1) {
     verbose_message("Abundance split: needs >=1 abundance sample — skipped\n");
     return;
@@ -229,7 +232,7 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
       }
     }
 
-    const bool passed = best_k > 1 && best_sil >= g_split_sil;
+    const bool passed = best_k > 1 && best_sil >= threshold;
     if (audit) {
       audit->best_k = best_k;
       audit->best_sil = best_sil;
@@ -265,21 +268,21 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
   const bool profile_bins = getenv("RB_SPLIT_PROF") != nullptr;
   std::vector<double> bin_ms(profile_bins ? nbins : 0, 0.0);
 
-#pragma omp parallel for schedule(dynamic, 1) num_threads(numThreads)
+#pragma omp parallel for schedule(dynamic, 1) num_threads(workers)
   for (size_t oi = 0; oi < nbins; ++oi) {
     const size_t bi = order[oi];
     const ContigVector &contigs = *bins[bi];
     const auto begin = profile_bins ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
 
-    if (bin_bp(contigs) >= min_bin_bp) {
+    if (bin_bp(contigs) >= minimum) {
       std::vector<ContigVector> children;
       const bool accepted = split_bin(
           contigs, bi, children, audit_splits ? &audits[bi] : nullptr);
       if (accepted) {
         for (auto &child : children) {
           if (child.empty()) continue;
-          if (bin_bp(child) >= min_bin_bp)
+          if (bin_bp(child) >= minimum)
             results[bi].emit.push_back(std::move(child));
           else
             ++results[bi].dropped_children;
@@ -344,7 +347,7 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
       const SplitAudit &audit = audits[bi];
       out << bi << '\t' << bins[bi]->size() << '\t' << bin_bp(*bins[bi])
           << '\t' << audit.attempted << '\t' << audit.best_k << '\t'
-          << audit.best_sil << '\t' << g_split_sil << '\t' << audit.passed
+          << audit.best_sil << '\t' << threshold << '\t' << audit.passed
           << '\t' << results[bi].emit.size() << '\t' << retained_contigs
           << '\t' << retained_bp << '\n';
     }
@@ -368,7 +371,7 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
   verbose_message(
       "Abundance split (sil>=%.2f): %zu kept, %zu split, %zu dropped below "
       "minimum size (%zu split children) -> %d bins\n",
-      g_split_sil, kept, split, dropped, dropped_children, next);
+      threshold, kept, split, dropped, dropped_children, next);
 }
 
 // Selectively attach all unassigned large and short contigs to immutable
@@ -518,15 +521,23 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
   // hoist q_c out of the loop and transpose the core sums to [k][ci] so
   // independent cores can be scored together. Each core accumulates over
   // samples in ascending order.
-  std::vector<double> coreSumsT;  // samples x core_count
+#ifdef RB_DISTANCE_DISPATCH
+  const bool tiled = core_count >= rb_distance::width && __builtin_cpu_supports("avx2");
+#endif
+  std::vector<double> coreSumsT;  // transposed, optionally packed into contiguous tiles
   std::vector<double> coreDenom;  // sqrt(norm^2), 0 marks "unusable core"
   if (use_rank_profiles) {
     coreSumsT.assign(samples * core_count, 0.0);
     coreDenom.assign(core_count, 0.0);
     for (size_t ci = 0; ci < core_count; ++ci) {
       const double *sum = depth_cores.sums.data() + ci * samples;
-      for (size_t k = 0; k < samples; ++k)
-        coreSumsT[k * core_count + ci] = sum[k];
+      for (size_t k = 0; k < samples; ++k) {
+        size_t offset = k * core_count + ci;
+#ifdef RB_DISTANCE_DISPATCH
+        if (tiled) offset = rb_distance::offset(ci, k, samples, core_count);
+#endif
+        coreSumsT[offset] = sum[k];
+      }
       // Match the original exactly: it squared the norm, tested the square,
       // then took its square root (sqrt(x*x) is not always x to the last bit).
       const double ss = depth_cores.norms[ci] * depth_cores.norms[ci];
@@ -571,15 +582,17 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
       out[ci] = dot;
     }
 #else
-    // Walk the transposed matrix contiguously. Reuse this thread's score
-    // buffer across samples and let the compiler choose the vector width.
-    std::fill_n(out, core_count, 0.0);
-    for (size_t k = 0; k < samples; ++k) {
-      const double *row = T + k * core_count;
+    size_t first = 0;
+#ifdef RB_DISTANCE_DISPATCH
+    if (tiled) first = rb_distance::score(q, T, samples, core_count, out);
+#endif
+    std::fill(out + first, out + core_count, 0.0);
+    for (size_t k = 0; first < core_count && k < samples; ++k) {
+      const double *row = T + first * samples + k * (core_count - first);
       const double value = q[k];
 #pragma omp simd
-      for (size_t ci = 0; ci < core_count; ++ci)
-        out[ci] += value * row[ci];
+      for (size_t ci = first; ci < core_count; ++ci)
+        out[ci] += value * row[ci - first];
     }
 #endif
     for (size_t x = 0; x < core_count; ++x) {
