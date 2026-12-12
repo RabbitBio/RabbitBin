@@ -950,6 +950,37 @@ struct B2Shard {
   bool     needResync;
 };
 
+// Let concurrent readers start on different BAMs. Adjacent byte ranges of
+// one file can contend in the kernel when every worker starts on that file.
+// Preserve each BAM's range order for the boundary merge and failure path.
+static std::vector<B2Shard> schedule_bam_ranges(
+    const std::vector<std::vector<B2Shard>> &files, int workers) {
+  size_t count = 0;
+  std::vector<size_t> active;
+  for (size_t i = 0; i < files.size(); ++i) {
+    count += files[i].size();
+    if (!files[i].empty()) active.push_back(i);
+  }
+  std::vector<B2Shard> ranges;
+  ranges.reserve(count);
+  if (workers == 1 || active.size() < 2) {
+    for (const auto &file : files)
+      ranges.insert(ranges.end(), file.begin(), file.end());
+    return ranges;
+  }
+  // Files can have fewer distinct BGZF boundaries than requested. Drop
+  // finished files in place, keeping the work linear in total range count.
+  for (size_t round = 0; !active.empty(); ++round) {
+    size_t next = 0;
+    for (size_t i : active) {
+      ranges.push_back(files[i][round]);
+      if (round + 1 < files[i].size()) active[next++] = i;
+    }
+    active.resize(next);
+  }
+  return ranges;
+}
+
 // Process one byte-range shard: decode+parse serially within the shard, but many
 // shards run in parallel. Per-contig partial sums are appended in tid order
 // (reads are coordinate-sorted) to `out`; the caller merges. Filtering/caldepth
@@ -1246,9 +1277,7 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
       if (v > 0)
         sper = v;
     }
-    // Boundary discovery is per-BAM independent. Build per-BAM shard lists in
-    // parallel, then concatenate in BAM order so every compressed byte range is
-    // covered once.
+    // Discover boundaries independently before scheduling the ranges.
     std::vector<std::vector<B2Shard>> perBamB2(num_bams);
     std::atomic<bool> boundaryOk{true};
     omp_set_num_threads(std::min(g_full_threads, num_bams));
@@ -1289,9 +1318,7 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
       throw std::runtime_error(
           "compute_depth_tsv_inmem: cannot build BAM byte ranges");
     omp_set_num_threads(g_full_threads);
-    for (int bi = 0; bi < num_bams; bi++)
-      for (auto &sh : perBamB2[bi])
-        b2shards.push_back(sh);
+    b2shards = schedule_bam_ranges(perBamB2, g_full_threads);
     fprintf(stderr,
             "[depth] BAM-only route B2 byte-range parallel scan "
             "(%d BAMs, %zu shards, ~%d/BAM)\n",
@@ -2477,9 +2504,7 @@ int main(int argc, char *argv[]) {
                << endl;
           use_sharded = false;
         } else {
-          for (int bi = 0; bi < (int)num_bams; bi++)
-            for (auto &sh : perBamB2[bi])
-              b2shards.push_back(sh);
+          b2shards = schedule_bam_ranges(perBamB2, g_full_threads);
           cerr << "[depth] BAM-only route B2 byte-range parallel scan ("
                << num_bams << " BAMs, " << b2shards.size()
                << " shards, ~" << sper << "/BAM)" << endl;
