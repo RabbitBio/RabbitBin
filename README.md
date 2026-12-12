@@ -229,6 +229,7 @@ same nonzero `--seed` in both arms of a comparison.
   markers, and the convenience wrapper
 - [Default pipeline and PMH validation](docs/pipeline.md)
 - [Performance diagnostics and optimization checks](docs/performance.md)
+- [Marker accuracy and cold-input benchmarks](docs/marker-performance.md)
 
 Run `rabbitbin bin --help` or `rabbitbin <command> --help` for all options.
 The separate `--markers FILE` interface for QC and purification takes an

@@ -1,6 +1,88 @@
 # Marker performance and accuracy
 
-## Native default on CAMI2
+## Cold FASTA and BAM inputs on CAMI2
+
+We compared the portable builds of `963908f` (old) and `72ab079` (new).
+The control uses `--no-marker`. Each time is the mean of two end-to-end
+`rabbitbin bin` runs in seconds. Both builds
+used GCC 8.5, Release mode and `RABBITBIN_NATIVE_ARCH=OFF` with the same
+HTSlib and libdeflate libraries. Each pair used 64 threads, seed 42, a
+1,000 bp input floor and a 200,000 bp inclusive bin floor. The default run
+includes fresh marker extraction and all ten candidate partitions. AMBER
+evaluation ran separately after each timed command.
+
+| CAMI2 | Old control | Old default | New control | New default | New overhead | Control HQ | Default HQ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Marine | 9.865 | 15.063 | 9.707 | 12.542 | +29.2% | 286 | 341 |
+| Plant Associated | 14.492 | 14.699 | 14.124 | 14.072 | -0.4% | 84 | 96 |
+| Strain Madness | 21.315 | 24.809 | 21.084 | 22.727 | +7.8% | 33 | 51 |
+| Total | 45.672 | 54.572 | 44.914 | 49.340 | +9.9% | 403 | 488 |
+
+The sum of mean times with markers fell by **5.231 seconds (9.6%)**.
+The gap between default and control fell by **50.3%**, from 8.899 to 4.426
+seconds (19.5% to 9.9% of the respective controls). From the end of native label propagation to
+the end of output, the default spent 2.935 seconds across the three
+datasets, down from 8.054 seconds. That interval includes candidate
+refinement, model completion, selection and writing. Some graph work now
+starts earlier. All six new default runs reported less than 1 ms waiting for
+the hit table at selection. Extraction still competes with BAM processing
+for CPU time.
+
+Marine accounts for the largest remaining gap. Its mean elapsed time
+through the depth merge was 9.365 seconds with markers and 7.603 seconds
+without them. The corresponding Strain Madness times were 19.882 and
+18.765 seconds. Plant Associated was within 0.1 seconds end to end. The
+phase timestamps cover overlapping work, including FASTA parsing and HMM
+scoring. They cannot isolate decompression time.
+
+The new control consumed 2,525.9 CPU seconds and the default consumed
+2,673.4 CPU seconds (+5.8%). Peak RSS across the runs reached
+1.15 GiB for the new control and 2.39 GiB for the new default.
+The previous default peaked at 2.27 GiB. Concurrent candidates and
+HMM workers trade memory for elapsed time.
+
+The new controls also matched the portable pre-marker `f003fe9` membership
+files for all three inputs. For each dataset and mode, all membership and
+AMBER per-bin tables matched byte for byte across the two builds and both
+repetitions. All marker hit tables also matched. The default retained **488 HQ bins**,
+compared with 403 for the control. No bin fell below 200,000 bp.
+
+### What the comparison measures
+
+Before every run, we advised the kernel to evict the assembly and all listed
+BAMs with `POSIX_FADV_DONTNEED`. We checked each mapping with `mincore`.
+All 24 runs started with zero resident pages for those files. The filesystem,
+SSD controller, executable and small reference files may still have warm
+caches. Every invocation had a new private marker cache. For each build and
+dataset, the order was control, default, default, control. Timings cover
+process startup through exit. With two repeats per condition, small
+differences can reflect I/O variation.
+
+The [individual observations](marker-cold.tsv) include CPU time, peak RSS,
+I/O counts, elapsed phase timestamps, membership hashes, marker hit hashes
+and scores from RabbitBin's own `amber` command. The hit hash excludes the
+cache header, which fingerprints the executable. HQ uses completeness above
+90% and purity above 95%. The gold file is passed only to `amber`. CAMI2 was
+used during development, so these are regression checks.
+
+### Reproduce one dataset
+
+Use a new output directory on an idle Linux machine with Python 3.8 or later,
+GNU time and read access to the inputs. The optional test driver evicts input
+pages and may affect concurrent readers. Use absolute paths in the BAM list.
+
+```bash
+python3 test/benchmark_marker_cold.py \
+  --binary build/src/rabbitbin --dataset marine \
+  --assembly /data/assembly.fasta --bam-list /data/bam.list \
+  --gold /data/gold_len.binning --threads 64 --output cold-marine
+```
+
+The driver checks input residency, creates separate logs, cache directories
+and membership files, and writes `times.tsv`. It fails if the marker run
+skips extraction or if repeated membership hashes disagree.
+
+## Earlier native runs with pre-read inputs
 
 A relocated Linux installation ran the ordinary BAM command, with no
 Python environment. For each input, we ran the control, a fresh extraction,
