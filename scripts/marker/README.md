@@ -139,6 +139,11 @@ coverage columns and a bound on the omitted differences. The bound follows
 from Cauchy–Schwarz. A sample estimates whether screening saves work.
 Every survivor still goes through the original dot-product test.
 
+Composition counts grow in blocks. Rows used to fit the covariance retain
+their full precision. A row needed only for projection can wait in byte
+storage when all its integer counts fit. Overflow rows use the original
+floating-point representation. Both paths normalize in the same order.
+
 The statistical models share their first iteration, keep marker hits in
 sparse rows and compute probabilities in bounded blocks. The selector
 uses each partition's existing labels to find overlapping bins. A compact

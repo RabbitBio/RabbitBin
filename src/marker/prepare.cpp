@@ -13,6 +13,37 @@ constexpr int K = 136;
 using Counts = array<float, K>;
 using Row = array<double, K>;
 
+// The final FASTA size is unknown. Grow by blocks without copying earlier
+// rows, and keep the original output order when projecting separate streams.
+template <class T> struct CountRows {
+  static constexpr size_t block_size = 4096;
+  struct Entry {
+    size_t output;
+    array<T, K> counts;
+  };
+  vector<unique_ptr<Entry[]>> blocks;
+  size_t size = 0;
+  auto &at(size_t i) { return blocks[i / block_size][i % block_size].counts; }
+  auto &append(size_t output) {
+    if (size % block_size == 0)
+      blocks.push_back(unique_ptr<Entry[]>(new Entry[block_size]));
+    blocks.back()[size % block_size].output = output;
+    return at(size++);
+  }
+  template <class F> void consume(rb_tasks::InputPool &pool, F work) {
+    pool.each(rb_tasks::InputPool::composition, blocks.size(), [&](size_t b) {
+      auto block = move(blocks[b]);
+      const size_t rows = min(block_size, size - b * block_size);
+      for (size_t i = 0; i < rows; ++i) work(block[i].output, block[i].counts);
+    });
+  }
+};
+
+void normalize(Counts &x) {
+  const float total = max(1.f, accumulate(x.begin(), x.end(), 0.f));
+  for (float &v : x) v = sqrt(v / total);
+}
+
 // A symmetric Jacobi eigensolver suffices for the fixed 136 x 136 covariance.
 // Retain only the largest 32 directions. Sign flips cancel in the distance
 // and variance calculations. No platform-specific BLAS installation is needed.
@@ -70,23 +101,26 @@ double quantile(vector<double> &v, double fraction) {
 }
 
 Composition composition(const string &assembly, rb_tasks::InputPool &pool) {
-  // The number of FASTA rows (including calibration halves) is unknown.
-  // Grow by fixed blocks so a reallocation never copies all 136 columns.
-  constexpr size_t block_size = 4096;
-  vector<unique_ptr<Counts[]>> blocks;
+  CountRows<float> full;
+  CountRows<uint8_t> packed;
+  vector<size_t> large;
   size_t count = 0;
-  auto row_at = [&](size_t i) -> Counts & { return blocks[i / block_size][i % block_size]; };
-  auto append = [&](const Counts &row) {
-    if (!(count % block_size)) blocks.push_back(unique_ptr<Counts[]>(new Counts[block_size]));
-    row_at(count++) = row;
+  // Only the calibration rows are needed for covariance. The other
+  // whole/half counts are nonnegative integers and can usually wait in
+  // bytes until projection. Keep any overflow row at full precision.
+  auto append = [&](const Counts &row, bool calibration = false) {
+    if (calibration) large.push_back(full.size);
+    if (calibration || any_of(row.begin(), row.end(), [](float v) { return v > UINT8_MAX; })) {
+      full.append(count++) = row;
+    } else {
+      auto &out = packed.append(count++);
+      for (int q = 0; q < K; ++q) out[q] = uint8_t(row[q]);
+    }
   };
-  vector<int> large;
   Composition comp;
   rb_comp::count(assembly.c_str(), 1000, pool.size(), [&](const rb_comp::Record &r) {
     size_t row = count, half = size_t(-1);
-    append(r.whole);
-    if (r.sequence.size() >= 2500)
-      large.push_back(row);
+    append(r.whole, r.sequence.size() >= 2500);
     if (r.sequence.size() >= 5000) {
       half = count;
       append(r.left);
@@ -96,16 +130,12 @@ Composition composition(const string &assembly, rb_tasks::InputPool &pool) {
   }, &pool);
   if (large.size() < 2)
     return comp;
-  pool.each(rb_tasks::InputPool::composition, count, [&](size_t i) {
-    auto &x = row_at(i);
-    float total = max(1.f, accumulate(x.begin(), x.end(), 0.f));
-    for (float &v : x)
-      v = sqrt(v / total);
-  });
+  pool.each(rb_tasks::InputPool::composition, full.size,
+            [&](size_t i) { normalize(full.at(i)); });
   Row mean{};
   Counts center{};
-  for (int i : large) {
-    const auto &row = row_at(i);
+  for (size_t i : large) {
+    const auto &row = full.at(i);
     for (int q = 0; q < K; ++q) {
       mean[q] += row[q];
       center[q] += row[q];
@@ -120,8 +150,8 @@ Composition composition(const string &assembly, rb_tasks::InputPool &pool) {
   // small row tiles so the accumulator stays hot and reductions stay ordered.
   pool.each(rb_tasks::InputPool::composition, K / 8, [&](int block) {
     const int base = block * 8;
-    for (int i : large) {
-      const auto &row = row_at(i);
+    for (size_t i : large) {
+      const auto &row = full.at(i);
       Row x;
       for (int q = 0; q < K; ++q)
         x[q] = row[q] - mean[q];
@@ -138,18 +168,21 @@ Composition composition(const string &assembly, rb_tasks::InputPool &pool) {
       cov[i][j] = cov[j][i];
   auto proj = directions(cov);
   comp.scores.resize(count);
-  pool.each(rb_tasks::InputPool::composition, blocks.size(), [&](size_t b) {
-    auto block = move(blocks[b]);
-    const size_t rows = min(block_size, count - b * block_size);
-    for (size_t i = 0; i < rows; ++i) {
-      auto &score = comp.scores[b * block_size + i];
-      for (int q = 0; q < K; ++q) {
-        float x = block[i][q] - center[q];
+  auto project = [&](size_t i, const Counts &row) {
+    auto &score = comp.scores[i];
+    for (int q = 0; q < K; ++q) {
+      float x = row[q] - center[q];
 #pragma omp simd
-        for (int r = 0; r < 32; ++r)
-          score[r] += x * proj[q][r];
-      }
+      for (int r = 0; r < 32; ++r)
+        score[r] += x * proj[q][r];
     }
+  };
+  full.consume(pool, project);
+  packed.consume(pool, [&](size_t i, const auto &row) {
+    Counts x;
+    copy(row.begin(), row.end(), x.begin());
+    normalize(x);
+    project(i, x);
   });
   return comp;
 }

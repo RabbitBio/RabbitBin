@@ -4,10 +4,13 @@
 #include "scripts/marker/kernels.h"
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <tuple>
+#include <unistd.h>
 
 using namespace rb_marker;
 
@@ -73,6 +76,41 @@ static void check_moments() {
     throw std::runtime_error("moment accumulation changed with worker count");
 }
 
+static void check_composition() {
+  // A run of 258 bases has 255 four-base words. Repeat the same counts in
+  // a full row, a half and a short row on either side of the byte limit.
+  char path[] = "rb-composition-XXXXXX";
+  int fd = mkstemp(path);
+  if (fd < 0) throw std::runtime_error("cannot create composition fixture");
+  close(fd);
+  struct Cleanup {
+    const char *path;
+    ~Cleanup() { std::remove(path); }
+  } cleanup{path};
+  const std::string a = std::string(258, 'A') + std::string(2242, 'N');
+  const std::string c = std::string(259, 'C') + std::string(2241, 'N');
+  {
+    std::ofstream fasta(path);
+    fasta << ">whole\n" << a << c << "\n>a\n" << a << "\n>c\n" << c
+          << "\n>overflow\n" << c.substr(0, 1000) << '\n';
+    // Exercise another block and the final partial block.
+    for (int i = 0; i < 4100; ++i)
+      fasta << ">short" << i << '\n' << a.substr(0, 1000) << '\n';
+    if (!fasta) throw std::runtime_error("failed to write composition fixture");
+  }
+  rb_tasks::InputPool pool(3);
+  auto comp = composition(path, pool);
+  auto &scores = comp.scores;
+  auto left = comp.index.at("whole").halves;
+  auto &pa = scores.at(comp.index.at("a").whole);
+  auto &pc = scores.at(comp.index.at("c").whole);
+  if (pa == pc || scores.at(left) != pa || scores.at(left + 1) != pc ||
+      scores.at(comp.index.at("short0").whole) != pa ||
+      scores.at(comp.index.at("short4099").whole) != pa ||
+      scores.at(comp.index.at("overflow").whole) != pc)
+    throw std::runtime_error("composition counts lost precision or row order");
+}
+
 static void check_selection() {
   // Identical candidates tie on every key except source. After removing
   // the winner's rows, the overlapping bin is exactly at the size floor.
@@ -131,6 +169,7 @@ static Model example() {
 int main() {
   check_shared_workers();
   check_moments();
+  check_composition();
   check_selection();
   Model m = example();
   Labels cores{0, 1, 0, 1, 0, 1, 0, 1, -1, -1};
