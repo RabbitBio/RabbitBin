@@ -185,6 +185,9 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
                        SplitAudit *audit) -> bool {
     const size_t n = items.size();
     if (audit) audit->attempted = true;
+    // No legal k in [2, n-1]. Do not allocate a feature matrix or seed a
+    // generator for the many singletons retained for marker merging.
+    if (n < 3) return false;
 
     RbSplitChoice local;
     auto &choice = choices ? (*choices)[bi] : local;
@@ -516,8 +519,12 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
   // hoist q_c out of the loop and transpose the core sums to [k][ci] so
   // independent cores can be scored together. Each core accumulates over
   // samples in ascending order.
-#ifdef RB_DISTANCE_DISPATCH
+#if defined(__AVX512F__)
+  constexpr bool tiled = true;
+#elif defined(RB_DISTANCE_DISPATCH)
   const bool tiled = core_count >= rb_distance::width && __builtin_cpu_supports("avx2");
+#else
+  constexpr bool tiled = false;
 #endif
   std::vector<double> coreSumsT;  // transposed, optionally packed into contiguous tiles
   std::vector<double> coreDenom;  // sqrt(norm^2), 0 marks "unusable core"
@@ -528,9 +535,7 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
       const double *sum = depth_cores.sums.data() + ci * samples;
       for (size_t k = 0; k < samples; ++k) {
         size_t offset = k * core_count + ci;
-#ifdef RB_DISTANCE_DISPATCH
         if (tiled) offset = rb_distance::offset(ci, k, samples, core_count);
-#endif
         coreSumsT[offset] = sum[k];
       }
       // Match the original exactly: it squared the norm, tested the square,
@@ -557,26 +562,16 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
     return true;
   };
 
-  // out[ci] = depth_score(c, ci, /*leave_self_out=*/false) for every core.
-  auto score_all_cores = [&](const double *q, double *out) {
-    const double ninf = -std::numeric_limits<double>::infinity();
+  using rb_distance::Choice;
+  constexpr size_t batch_size = rb_distance::queries;
+  auto score_rank_batch = [&](const double *q, size_t exclude, Choice *choices,
+                              std::vector<double> &scratch) {
     const double *T = coreSumsT.data();
 #if defined(__AVX512F__)
-    size_t ci = 0;
-    for (; ci + 8 <= core_count; ci += 8) {
-      __m512d acc = _mm512_setzero_pd();
-      for (size_t k = 0; k < samples; ++k)
-        acc = _mm512_fmadd_pd(_mm512_set1_pd(q[k]),
-                              _mm512_loadu_pd(T + k * core_count + ci), acc);
-      _mm512_storeu_pd(out + ci, acc);
-    }
-    for (; ci < core_count; ++ci) {
-      double dot = 0.0;
-      const double *col = T + ci;
-      for (size_t k = 0; k < samples; ++k) dot += q[k] * col[k * core_count];
-      out[ci] = dot;
-    }
+    rb_distance::best_batch(q, T, coreDenom.data(), samples, core_count, exclude, choices);
 #else
+    scratch.resize(core_count);
+    double *out = scratch.data();
     size_t first = 0;
 #ifdef RB_DISTANCE_DISPATCH
     if (tiled) first = rb_distance::score(q, T, samples, core_count, out);
@@ -589,11 +584,12 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
       for (size_t ci = first; ci < core_count; ++ci)
         out[ci] += value * row[ci - first];
     }
-#endif
     for (size_t x = 0; x < core_count; ++x) {
       const double d = coreDenom[x];
-      out[x] = (d > 0.0) ? std::max(-1.0, std::min(1.0, out[x] / d)) : ninf;
+      if (x != exclude && d > 0.)
+        choices[0].offer(x, std::max(-1.0, std::min(1.0, out[x] / d)));
     }
+#endif
   };
 
   auto magnitude_at = [&](size_t c, size_t k) {
@@ -686,36 +682,43 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
                           leave_self_out);
   };
 
+  // For calibration every row in the batch excludes the same source core.
+  // For recruitment the sentinel core_count excludes nothing.
+  auto score_batch = [&](const double *q, const size_t *rows, size_t count, size_t exclude,
+                         Choice *choices, std::vector<double> &scratch) {
+    if (use_rank_profiles) {
+      score_rank_batch(q, exclude, choices, scratch);
+      return;
+    }
+    for (size_t r = 0; r < count; ++r)
+      for (size_t ci = 0; ci < core_count; ++ci)
+        if (ci != exclude) choices[r].offer(ci, magnitude_score(rows[r], ci, false));
+  };
+
   std::vector<std::vector<RbRecruitEvidence>> evidence(core_count);
   rb_tasks::ranges(core_count, numThreads, [&](size_t first, size_t last) {
-    const double ninf = -std::numeric_limits<double>::infinity();
-    std::vector<double> q(samples), scores(use_rank_profiles ? core_count : 0);
+    std::vector<double> q(batch_size * samples), scratch;
+    size_t rows[batch_size];
     for (size_t ci = first; ci < last; ++ci) {
-      for (size_t c : *bins[core_bins[ci]]) {
-        if (c >= nobs) continue;
-        const double own = depth_score(c, ci, true);
-        double best_other = ninf;
-        double second_other = ninf;
-        if (use_rank_profiles) {
-          if (make_q(c, q.data()))
-            score_all_cores(q.data(), scores.data());
-          else
-            std::fill(scores.begin(), scores.end(), ninf);
+      const auto &members = *bins[core_bins[ci]];
+      evidence[ci].reserve(members.size());
+      for (size_t pos = 0; pos < members.size();) {
+        size_t count = 0;
+        while (pos < members.size() && count < batch_size) {
+          const size_t c = members[pos++];
+          if (c >= nobs) continue;
+          if (use_rank_profiles && !make_q(c, q.data() + count * samples)) continue;
+          rows[count++] = c;
         }
-        for (size_t cj = 0; cj < core_count; ++cj) {
-          if (cj == ci) continue;
-          const double score =
-              use_rank_profiles ? scores[cj] : depth_score(c, cj, false);
-          if (score > best_other) {
-            second_other = best_other;
-            best_other = score;
-          } else if (score > second_other) {
-            second_other = score;
-          }
+        if (!count) break;
+        Choice choices[batch_size];
+        score_batch(q.data(), rows, count, ci, choices, scratch);
+        for (size_t r = 0; r < count; ++r) {
+          const double own = depth_score(rows[r], ci, true);
+          RbRecruitEvidence item;
+          if (rb_make_recruit_evidence(own, choices[r].best, choices[r].second, item))
+            evidence[ci].push_back(item);
         }
-        RbRecruitEvidence item;
-        if (rb_make_recruit_evidence(own, best_other, second_other, item))
-          evidence[ci].push_back(item);
       }
     }
   });
@@ -739,67 +742,35 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
   const double boundary_tpr = selected.tpr;
   const double boundary_fpr = selected.fpr;
 
-  struct Choice {
-    int core = -1;
-    double best = -std::numeric_limits<double>::infinity();
-    double second = -std::numeric_limits<double>::infinity();
-  };
-  auto choose_core = [&](size_t c) {
-    Choice choice;
-    for (size_t ci = 0; ci < core_count; ++ci) {
-      const double score = depth_score(c, ci, false);
-      if (score > choice.best) {
-        choice.second = choice.best;
-        choice.best = score;
-        choice.core = (int)ci;
-      } else if (score > choice.second) {
-        choice.second = score;
-      }
-    }
-    return choice;
-  };
-
   std::vector<int> assignments(candidate_count, -1);
   std::atomic<size_t> candidates{0};
   rb_tasks::ranges(candidate_count, numThreads, [&](size_t first, size_t last) {
     size_t tried = 0;
-    std::vector<double> q(samples), scores(use_rank_profiles ? core_count : 0);
-    for (size_t c = first; c < last; ++c) {
-      bool has_profile = false;
-      if (use_rank_profiles) {
-        has_profile = c < nobs ? depth_norms[c] > 0.0f
-                               : small_norms[c - nobs] > 0.0f;
-      } else {
-        for (size_t k = 0; k < samples; ++k)
-          has_profile = has_profile || magnitude_at(c, k) > 0.0;
-      }
-      if (binned[c] || !has_profile)
-        continue;
-      ++tried;
-      Choice choice;
-      if (use_rank_profiles) {
-        // has_profile guarantees norm>0, so make_q always succeeds here.
-        make_q(c, q.data());
-        score_all_cores(q.data(), scores.data());
-        for (size_t ci = 0; ci < core_count; ++ci) {
-          const double score = scores[ci];
-          if (score > choice.best) {
-            choice.second = choice.best;
-            choice.best = score;
-            choice.core = (int)ci;
-          } else if (score > choice.second) {
-            choice.second = score;
-          }
+    std::vector<double> q(batch_size * samples), scratch;
+    size_t rows[batch_size];
+    while (first < last) {
+      size_t count = 0;
+      while (first < last && count < batch_size) {
+        const size_t c = first++;
+        if (binned[c]) continue;
+        if (use_rank_profiles) {
+          if (!make_q(c, q.data() + count * samples)) continue;
+        } else {
+          size_t k = 0;
+          while (k < samples && !(magnitude_at(c, k) > 0.)) ++k;
+          if (k == samples) continue;
         }
-      } else {
-        choice = choose_core(c);
+        rows[count++] = c;
       }
-      const double confidence =
-          rb_recruit_confidence(choice.best, choice.second);
-      if (choice.core < 0 || !(confidence >= boundary)) {
-        continue;
+      if (!count) break;
+      tried += count;
+      Choice choices[batch_size];
+      score_batch(q.data(), rows, count, core_count, choices, scratch);
+      for (size_t r = 0; r < count; ++r) {
+        const auto &choice = choices[r];
+        if (choice.core >= 0 && rb_recruit_confidence(choice.best, choice.second) >= boundary)
+          assignments[rows[r]] = (int)core_bins[(size_t)choice.core];
       }
-      assignments[c] = (int)core_bins[(size_t)choice.core];
     }
     candidates.fetch_add(tried, std::memory_order_relaxed);
   });

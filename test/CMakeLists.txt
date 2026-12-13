@@ -138,4 +138,7 @@ add_executable(test_pmh_table test_pmh_table.cpp ../src/probmh.cpp)
 add_test(NAME test_pmh_table COMMAND test_pmh_table)
 
 add_executable(test_distance test_distance.cpp)
+if(RABBITBIN_NATIVE_ARCH AND COMPILER_SUPPORTS_MARCH_NATIVE)
+  target_compile_options(test_distance PRIVATE -march=native)
+endif()
 add_test(NAME test_distance COMMAND test_distance)

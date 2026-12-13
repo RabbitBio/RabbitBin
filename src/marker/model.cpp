@@ -14,6 +14,10 @@
 #include <numeric>
 #include <stdexcept>
 #include <unordered_set>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(RB_MARKER_NO_SIMD)
+#include <immintrin.h>
+#define RB_MARKER_AVX512
+#endif
 
 namespace rb_marker {
 using namespace std;
@@ -67,6 +71,8 @@ struct Sparse {
   void end_row() { rows.push_back(columns.size()); }
   // Count first, then fill disjoint slices. The retained component order
   // within each row and the order of rows within a component stay unchanged.
+  // A posterior that rounded to exactly zero contributes nothing to any
+  // moment. Keep all nonzero values, including subnormals.
   void rebuild(const Labels &labels, const Labels &ids, const vector<float> &scores,
                int width, int threads) {
     const int n = int(labels.size());
@@ -75,7 +81,10 @@ struct Sparse {
     rb_tasks::each(n, threads, [&](int i) {
       int count = 0;
       if (labels[i] >= 0)
-        for (int j = 0; j < width; ++j) count += ids[size_t(i) * width + j] >= 0;
+        for (int j = 0; j < width; ++j) {
+          const size_t pos = size_t(i) * width + j;
+          count += ids[pos] >= 0 && scores[pos] != 0.f;
+        }
       rows[i + 1] = count;
     });
     partial_sum(rows.begin(), rows.end(), rows.begin());
@@ -86,7 +95,7 @@ struct Sparse {
       if (dst == rows[i + 1]) return;
       for (int j = 0; j < width; ++j) {
         size_t pos = size_t(i) * width + j;
-        if (ids[pos] >= 0) {
+        if (ids[pos] >= 0 && scores[pos] != 0.f) {
           columns[dst] = ids[pos];
           values[dst++] = scores[pos];
         }
@@ -129,8 +138,41 @@ struct Parameters {
 // Compare several queries against a contiguous tile of transposed centroids.
 // Vector lanes are distinct centroids, so SIMD width cannot reorder a sum.
 constexpr int lanes = 32, queries = 4;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-__attribute__((target_clones("avx512f", "avx2", "default")))
+#ifdef RB_MARKER_AVX512
+// Keep all four queries' sums in registers for the entire tile. The marker
+// target disables contraction, so each square rounds before the addition.
+__attribute__((target("avx512f")))
+void distances512(const float *centers, const float *x, int dims, const float *limit,
+                  float *out, uint32_t *passed) {
+  static_assert(lanes == 32 && queries == 4);
+  __m512 left[queries], right[queries];
+  for (int r = 0; r < queries; ++r)
+    left[r] = right[r] = _mm512_setzero_ps();
+  for (int j = 0; j < dims; ++j) {
+    const __m512 lo = _mm512_loadu_ps(centers + j * lanes);
+    const __m512 hi = _mm512_loadu_ps(centers + j * lanes + 16);
+    for (int r = 0; r < queries; ++r) {
+      const __m512 value = _mm512_set1_ps(x[r * dims + j]);
+      const __m512 a = _mm512_sub_ps(lo, value);
+      const __m512 b = _mm512_sub_ps(hi, value);
+      left[r] = _mm512_add_ps(left[r], _mm512_mul_ps(a, a));
+      right[r] = _mm512_add_ps(right[r], _mm512_mul_ps(b, b));
+    }
+  }
+  for (int r = 0; r < queries; ++r) {
+    const __m512 cutoff = _mm512_set1_ps(limit[r]);
+    // Unordered values must reach the scalar tie/NaN handling below.
+    const uint32_t lo = _mm512_cmp_ps_mask(left[r], cutoff, _CMP_NGE_UQ);
+    const uint32_t hi = _mm512_cmp_ps_mask(right[r], cutoff, _CMP_NGE_UQ);
+    passed[r] = lo | (hi << 16);
+    if (passed[r]) {
+      _mm512_storeu_ps(out + r * lanes, left[r]);
+      _mm512_storeu_ps(out + r * lanes + 16, right[r]);
+    }
+  }
+}
+
+__attribute__((target_clones("avx2", "default")))
 #endif
 void distances(const float *centers, const float *x, int dims, const float *limit,
                float *out, uint32_t *passed) {
@@ -214,6 +256,10 @@ struct Nearest {
   void search(const vector<float> &x, int stride, const Labels &rows, int top, int width,
               int offset, Labels &ids, int threads) const {
     const int k = min<int>(top, active.size());
+    auto measure = distances;
+#ifdef RB_MARKER_AVX512
+    if (__builtin_cpu_supports("avx512f")) measure = distances512;
+#endif
     rb_tasks::ranges((rows.size() + queries - 1) / queries, threads, [&](size_t start, size_t end) {
       vector<float> query(queries * d);
       for (int t = int(start * queries); t < int(end * queries); t += queries) {
@@ -230,7 +276,7 @@ struct Nearest {
           float limit[queries] = {};
           for (int r = 0; r < count; ++r) limit[r] = best[r][k - 1];
           uint32_t passed[queries];
-          distances(&centers[size_t(b) * lanes * d], query.data(), d, limit, dist, passed);
+          measure(&centers[size_t(b) * lanes * d], query.data(), d, limit, dist, passed);
           const int size = min<int>(lanes, active.size() - b * lanes);
           const uint32_t valid = ~uint32_t(0) >> (lanes - size);
           for (int r = 0; r < count; ++r) {

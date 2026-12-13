@@ -780,6 +780,21 @@ static bool bgzf_read_le_i32(BGZF *fp, int32_t &value) {
   return true;
 }
 
+static void sample_bam_reads(BGZF *bgzf, uint64_t &firstRecVoff, int &avgRead) {
+  firstRecVoff = (uint64_t)bgzf_tell(bgzf);
+  const int kReadLenSample = 4000;
+  bam1_t *b = bam_init1();
+  int64_t srs = 0, src = 0;
+  while (src < kReadLenSample && bam_read1(bgzf, b) >= 0) {
+    if ((b->core.flag & BAM_FUNMAP) == 0) {
+      srs += b->core.l_qseq;
+      src++;
+    }
+  }
+  avgRead = src ? (int)(srs / src) : 0;
+  bam_destroy1(b);
+}
+
 // BAM-only prep: stream over the binary header to get the
 // virtual offset of the first record without materialising target-name tables.
 // This keeps extra memory constant even when many BAMs with large headers are
@@ -787,7 +802,8 @@ static bool bgzf_read_le_i32(BGZF *fp, int32_t &value) {
 // read length needed for edge-base trimming.
 static bool bam_header_end_and_avgread(const std::string &path,
                                        int32_t expectedTargets,
-                                       uint64_t &firstRecVoff, int &avgRead) {
+                                       uint64_t &firstRecVoff, int &avgRead,
+                                       int32_t *actualTargets = nullptr) {
   htsFile *fp = open_depth_bam(path);
   if (!fp)
     return false;
@@ -810,18 +826,8 @@ static bool bam_header_end_and_avgread(const std::string &path,
     hts_close(fp);
     return false;
   }
-  firstRecVoff = (uint64_t)bgzf_tell(bgzf);
-  const int kReadLenSample = 4000;
-  bam1_t *b = bam_init1();
-  int64_t srs = 0, src = 0;
-  while (src < kReadLenSample && bam_read1(bgzf, b) >= 0) {
-    if ((b->core.flag & BAM_FUNMAP) == 0) {
-      srs += b->core.l_qseq;
-      src++;
-    }
-  }
-  avgRead = src ? (int)(srs / src) : 0;
-  bam_destroy1(b);
+  sample_bam_reads(bgzf, firstRecVoff, avgRead);
+  if (actualTargets) *actualTargets = nTargets;
   hts_close(fp);
   return true;
 }
@@ -1194,17 +1200,6 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
   // then unique-read block). Only meaningful for the structured outCols path.
   const bool dualOn = (dualMapQual > 0) && (outCols != nullptr) && (snv == nullptr);
 
-  // Open ONE consolidated header (each shard opens its own handle).
-  BamFile firstBam = BamUtils::openBam(bamFilePaths[0], false);
-  BamHeaderT header = firstBam.header;
-  assert(header.get() != NULL);
-
-  BoolVector contigLengthPass(header->n_targets, false),
-      contigDepthPass(header->n_targets, true);
-  for (int32_t i = 0; i < header->n_targets; i++)
-    contigLengthPass[i] = ((int)header->target_len[i] >= minContigLength);
-  depthProfileMark("header_and_filter");
-
   CountTypeMatrix bamContigDepths(num_bams);
   VarianceTypeMatrix bamContigVariances(num_bams);
   std::vector<int> averageReadSize(num_bams, 0);
@@ -1230,25 +1225,39 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
   std::vector<B2Shard> b2shards;
   std::vector<uint64_t> bamHdrVoff(num_bams, 0);
 
-  // Per-BAM header traversal can dominate preparation for fragmented
-  // references. Do it in parallel; the streaming parser stays bounded-memory.
-  std::atomic<bool> hdrOk{true};
-  omp_set_num_threads(std::min(g_full_threads, num_bams));
-#pragma omp parallel for schedule(dynamic, 1)
-  for (int bi = 0; bi < num_bams; bi++) {
-    uint64_t voff = 0;
-    int avgRead = 0;
-    if (!bam_header_end_and_avgread(bamFilePaths[bi], header->n_targets,
-                                    voff, avgRead)) {
-      hdrOk = false;
-      continue;
+  // Materialise only the first header. Use its already positioned BGZF
+  // stream to sample read lengths while the other files are being scanned.
+  // Validate all reference counts at the join, before allocating depth rows.
+  BamHeaderT header;
+  std::vector<int32_t> targets(num_bams, -1);
+#pragma omp parallel for schedule(dynamic, 1) num_threads(std::min(g_full_threads, num_bams))
+  for (int bi = 0; bi < num_bams; ++bi) {
+    if (bi == 0) {
+      auto *file = open_depth_bam(bamFilePaths[0]);
+      if (!file) continue;
+      auto fp = BamFile::getSamFileT(file);
+      if (fp->format.format != bam) continue;
+      header = BamFile::getBamHeaderT(sam_hdr_read(fp.get()));
+      if (!header) continue;
+      targets[0] = header->n_targets;
+      sample_bam_reads(fp->fp.bgzf, bamHdrVoff[0], sampledAvgRead[0]);
+    } else {
+      bam_header_end_and_avgread(bamFilePaths[bi], -1, bamHdrVoff[bi],
+                                 sampledAvgRead[bi], &targets[bi]);
     }
-    sampledAvgRead[bi] = avgRead;
-    bamHdrVoff[bi] = voff;
   }
-  if (!hdrOk)
-    throw std::runtime_error(
-        "compute_depth_tsv_inmem: cannot read a BAM header");
+  if (!header || std::any_of(targets.begin(), targets.end(),
+                             [&](int32_t n) { return n != header->n_targets; }))
+    throw std::runtime_error("compute_depth_tsv_inmem: cannot read a BAM header");
+
+  BoolVector contigLengthPass(header->n_targets, false),
+      contigDepthPass(header->n_targets, true);
+  for (int32_t i = 0; i < header->n_targets; i++) {
+    if (header->target_len[i] > INT32_MAX)
+      throw std::runtime_error("compute_depth_tsv_inmem: invalid reference length");
+    contigLengthPass[i] = ((int)header->target_len[i] >= minContigLength);
+  }
+  depthProfileMark("header_and_filter");
 
   const char *b2env = getenv("RABBIT_DEPTH_B2");
   const bool useB2 = (snv == nullptr) && (!b2env || atoi(b2env) != 0);

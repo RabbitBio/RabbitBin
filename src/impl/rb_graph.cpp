@@ -266,6 +266,59 @@ static inline uint64_t lsh_band_hash(const uint32_t *w, uint32_t r) {
   return h;
 }
 
+#if defined(__AVX512BW__)
+// Only winners in the same register are compared. A canonical four-mer
+// register has at most 136 distinct identities. Renumber the *folded*
+// values in each column, preserving existing collisions and the zero
+// sentinel, so one cache line holds 64 comparisons.
+struct alignas(64) WinnerBlock {
+  uint8_t code[64];
+};
+
+static std::vector<WinnerBlock> pack_winner_bytes(const std::vector<uint16_t> &winners,
+                                                  size_t rows, size_t width, bool &complete) {
+  const size_t blocks = (width + 63) / 64;
+  std::vector<WinnerBlock> result(rows * blocks);
+  int overflow = 0, unset = 0;
+#pragma omp parallel for schedule(static) reduction(| : overflow, unset)
+  for (size_t b = 0; b < blocks; ++b) {
+    const size_t columns = std::min<size_t>(64, width - b * 64);
+    std::vector<uint8_t> codes(columns * 65536);
+    unsigned used[64]{};
+    for (size_t r = 0; r < rows; ++r) {
+      const auto *src = winners.data() + r * width + b * 64;
+      auto &out = result[r * blocks + b];
+      for (size_t c = 0; c < columns; ++c) {
+        const uint16_t value = src[c];
+        unset |= value == 0;
+        auto &code = codes[c * 65536 + value];
+        if (!code && value) {
+          if (++used[c] > 255) overflow = 1;
+          code = uint8_t(used[c]);
+        }
+        out.code[c] = code;
+      }
+    }
+  }
+  complete = !unset;
+  if (overflow) return {};
+  return result;
+}
+
+static inline __attribute__((always_inline))
+uint32_t match_winner_bytes(const WinnerBlock *a, const WinnerBlock *b, size_t blocks,
+                            bool complete) {
+  uint32_t count = 0;
+  for (size_t k = 0; k < blocks; ++k) {
+    const __m512i x = _mm512_load_si512(a + k);
+    const __m512i y = _mm512_load_si512(b + k);
+    const __mmask64 nonzero = complete ? ~__mmask64(0) : _mm512_test_epi8_mask(x, x);
+    count += __builtin_popcountll(_mm512_mask_cmpeq_epi8_mask(nonzero, x, y));
+  }
+  return count;
+}
+#endif
+
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__)
 // ── rank8 row filter ────────────────────────────────────────────────────────
 // Exact Spearman screen of contig i against j ∈ [j_begin, j_stop) using the
@@ -345,11 +398,70 @@ static uint64_t rank8_row_filter(const Rank8Row &R, size_t j_begin,
   return pruned;
 }
 
-typedef uint64_t (*Rank8RowFn)(const Rank8Row &, size_t, size_t, uint32_t *,
-                               size_t &, uint32_t *, size_t &);
-static Rank8RowFn rank8_row_filter_for(size_t G) {
+struct Rank8Matches {
+  std::vector<uint32_t> pass, band;
+  size_t passed = 0, uncertain = 0;
+};
+
+// A full rectangle above the diagonal needs no lane masks. Share the two
+// right-hand blocks across four rows and keep eight independent VNNI chains.
+// The integer sums are exact. Apply the two float factors in the same order
+// as the single-row filter, including its band for a full-precision recheck.
+template <size_t groups>
+static void rank8_four_rows(const int8_t *blocks, const uint32_t *rows,
+                            const float *inv, size_t i, size_t begin, size_t end,
+                            float lo, float hi, std::array<Rank8Matches, 4> &matches) {
+  for (auto &m : matches) m.passed = m.uncertain = 0;
+  for (size_t j = begin; j < end; j += 32) {
+    __m512i left[4]{}, right[4]{};
+    const int8_t *base = blocks + (j / 16) * groups * 64;
+    for (size_t k = 0; k < groups; ++k) {
+      const __m512i a = _mm512_loadu_si512(base + k * 64);
+      const __m512i b = _mm512_loadu_si512(base + (groups + k) * 64);
+      for (size_t r = 0; r < 4; ++r) {
+        const __m512i v = _mm512_set1_epi32(int(rows[(i + r) * groups + k]));
+        left[r] = _mm512_dpbusd_epi32(left[r], v, a);
+        right[r] = _mm512_dpbusd_epi32(right[r], v, b);
+      }
+    }
+    const __m512 inv0 = _mm512_loadu_ps(inv + j);
+    const __m512 inv1 = _mm512_loadu_ps(inv + j + 16);
+    for (size_t r = 0; r < 4; ++r) {
+      const __m512 scale = _mm512_set1_ps(inv[i + r]);
+      const __m512 a = _mm512_mul_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(left[r]), inv0), scale);
+      const __m512 b = _mm512_mul_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(right[r]), inv1), scale);
+      auto mask = [&](float threshold) {
+        const __m512 cutoff = _mm512_set1_ps(threshold);
+        const uint32_t first = _mm512_cmp_ps_mask(a, cutoff, _CMP_GE_OQ);
+        const uint32_t second = _mm512_cmp_ps_mask(b, cutoff, _CMP_GE_OQ);
+        return first | (second << 16);
+      };
+      const uint32_t possible = mask(lo);
+      if (__builtin_expect(!possible, 1)) continue;
+      auto &m = matches[r];
+      uint32_t certain = mask(hi);
+      uint32_t band = possible & ~certain;
+      while (certain) {
+        m.pass[m.passed++] = uint32_t(j + __builtin_ctz(certain));
+        certain &= certain - 1;
+      }
+      while (band) {
+        m.band[m.uncertain++] = uint32_t(j + __builtin_ctz(band));
+        band &= band - 1;
+      }
+    }
+  }
+}
+
+// Dispatch once per tile. A known group count removes the small remainder
+// loop from every 32-column dot product.
+struct Rank8Filters {
+  decltype(&rank8_row_filter<1>) single;
+  decltype(&rank8_four_rows<1>) four;
+};
+static Rank8Filters rank8_filters(size_t G) {
   switch (G) {
-#define RB_R8_CASE(n) case n: return &rank8_row_filter<n>;
+#define RB_R8_CASE(n) case n: return {&rank8_row_filter<n>, &rank8_four_rows<n>};
     RB_R8_CASE(1)  RB_R8_CASE(2)  RB_R8_CASE(3)  RB_R8_CASE(4)
     RB_R8_CASE(5)  RB_R8_CASE(6)  RB_R8_CASE(7)  RB_R8_CASE(8)
     RB_R8_CASE(9)  RB_R8_CASE(10) RB_R8_CASE(11) RB_R8_CASE(12)
@@ -359,7 +471,7 @@ static Rank8RowFn rank8_row_filter_for(size_t G) {
     RB_R8_CASE(25) RB_R8_CASE(26) RB_R8_CASE(27) RB_R8_CASE(28)
     RB_R8_CASE(29) RB_R8_CASE(30) RB_R8_CASE(31) RB_R8_CASE(32)
 #undef RB_R8_CASE
-    default: return nullptr;
+    default: return {};
   }
 }
 #endif
@@ -367,6 +479,28 @@ static Rank8RowFn rank8_row_filter_for(size_t G) {
 static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
 
   // Per-contig neighbor heap (min-heap of size ≤ maxEdges; top = weakest kept).
+  const bool win16 = (g_win_bits == 16);
+  const bool comp_ee = g_pmh_mode && !g_exact_cos_cmp && g_pmh_m >= 16 &&
+                       (win16 ? !g_win16.empty() : !g_win_flat.empty()) &&
+                       (getenv("RABBIT_NO_COMP_EE") == nullptr);
+
+#if defined(__AVX512BW__)
+  // The byte path counts the full row in one pass. Keep the progressive
+  // path for custom checkpoints, wider sketches and other word sizes.
+  std::vector<WinnerBlock> packed;
+  bool complete = false;
+  const size_t blocks = (size_t(g_pmh_m) + 63) / 64;
+  if (comp_ee && win16 && g_pmh_k == 4 && g_pmh_m <= 2048 && !getenv("RABBIT_COMP_EE_STEP")) {
+    packed = pack_winner_bytes(g_win16, nobs, g_pmh_m, complete);
+    if (!packed.empty()) {
+      std::vector<uint16_t>().swap(g_win16);
+      numa_interleave_buffer(packed.data(), packed.size() * sizeof(WinnerBlock));
+      verbose_message("Lossless PMH byte codes: %zu bytes per row including padding (%s)\n",
+                      blocks * sizeof(WinnerBlock), complete ? "dense" : "masked");
+    }
+  }
+#endif
+
   // Triangle pass: each unordered pair {i,j} is evaluated exactly once and used
   // to update BOTH heaps[i] and heaps[j] (graph_sim is symmetric), halving the
   // similarity computations vs the old full-N² scan.  Because every heap can now
@@ -416,8 +550,11 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       if (v.size() == v.capacity()) {
         // Grow only as far as the configured top-k. Default vector growth can
         // otherwise keep almost twice as many slots as the heap can ever use.
-        const size_t next = v.empty() ? 1 :
-            v.size() + std::min(v.size(), limit - v.size());
+        // Dense rows normally reach the default cap. Avoid copying them
+        // through the 32, 64 and 128 entry allocations, but let sparse
+        // rows and unusually large limits grow incrementally.
+        size_t next = v.empty() ? 1 : v.size() + std::min(v.size(), limit - v.size());
+        if (v.size() >= 16 && limit <= 256) next = limit;
         v.reserve(next);
       }
       v.push_back(e);
@@ -498,7 +635,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     uint64_t q8Pruned = 0;
     uint64_t q8FloatChecked = 0;
     uint64_t q8FloatRejected = 0;
-    uint64_t partialThenFull = 0;
+    uint64_t partialThenFull = 0, byteFull = 0;
     uint64_t graphSimCalls = 0;
     uint64_t rowUpdateCalls = 0;
     uint64_t similarityRejects = 0;
@@ -528,10 +665,10 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   // dot filter so adjacent tiles never recompute half a batch each.
   size_t TILE = 10;
   try {
-    const size_t winner_bytes = (g_win_bits == 16)
-                                    ? sizeof(uint16_t)
-                                    : sizeof(uint32_t);
-    const size_t winner_row = (size_t)g_pmh_m * winner_bytes;
+    size_t winner_row = size_t(g_pmh_m) * (win16 ? sizeof(uint16_t) : sizeof(uint32_t));
+#if defined(__AVX512BW__)
+    if (!packed.empty()) winner_row = blocks * sizeof(WinnerBlock);
+#endif
     const size_t depth_row = num_depth_samples > 1
                                  ? (size_t)num_depth_samples * sizeof(float)
                                  : 0;
@@ -677,7 +814,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   int32_t abd_q8_prune_max = std::numeric_limits<int32_t>::min();
   std::vector<int8_t> abd_q8;
   std::vector<int32_t> abd_q8_sum;
-  // ── Exact integer Spearman filter (rank8, 1×16 transposed VNNI kernel) ──
+  // ── Exact integer Spearman filter (rank8, transposed VNNI kernels) ──
   // depth_matrix rows are average-tie Spearman ranks over S columns, so
   // 2·(rank − mean) is an exact integer in [−(S−1), S−1] and fits int8 for
   // S ≤ 128.  corr(i,j) = dot(r8_i, r8_j) · invn_i · invn_j EXACTLY (no
@@ -775,7 +912,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
         if (bad == 0) {
           use_rank8 = true;
           verbose_message(
-              "Abundance prefilter: exact int8 Spearman rank dot (1x16 VNNI, "
+              "Abundance prefilter: exact int8 Spearman rank dot (4x32/1x16 VNNI, "
               "S=%u groups=%zu, %.1f MB)\n",
               ABD_S, r8_G,
               (double)(r8_blk.size() + r8_row_u8.size() * 4 +
@@ -893,10 +1030,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   // can never be kept, so the remaining (g_pmh_m − EE_P) winner comparisons are
   // skipped. This is exact with respect to the retained top-k heaps.
   // RABBIT_NO_COMP_EE=1 disables this optimization.
-  const bool win16 = (g_win_bits == 16);
-  const bool comp_ee = g_pmh_mode && !g_exact_cos_cmp && g_pmh_m >= 16 &&
-                       (win16 ? !g_win16.empty() : !g_win_flat.empty()) &&
-                       (getenv("RABBIT_NO_COMP_EE") == nullptr);
   // A PMH score depends only on an integer match count in [0,m]. Compute the
   // SAME correction/clamp once per count, rather than for every checkpoint
   // of every pair. This table also preserves float ties in the heap bound.
@@ -960,7 +1093,8 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__)
   // Reuse bounded row scratch across all tiles assigned to a worker.
   struct RankScratch {
-    std::vector<uint32_t> pass, band, merged;
+    std::array<Rank8Matches, 4> matches;
+    std::vector<uint32_t> merged;
   };
   std::vector<RankScratch> scratch(numThreads);
 #endif
@@ -970,14 +1104,15 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     const int tid = omp_get_thread_num();
     GraphPassProfile &my_prof = graphProfile[tid];
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__)
-    auto &r8_pass = scratch[tid].pass;
-    auto &r8_band = scratch[tid].band;
+    auto &matches = scratch[tid].matches;
     auto &r8_merge = scratch[tid].merged;
-    if (use_rank8 && r8_pass.empty()) {
-      r8_pass.resize(J_TILE + 16);
-      r8_band.resize(J_TILE + 16);
+    if (use_rank8 && matches[0].pass.empty()) {
+      for (auto &m : matches) {
+        m.pass.resize(J_TILE + 16);
+        m.band.resize(J_TILE + 16);
+      }
     }
-    const Rank8RowFn r8_fn = use_rank8 ? rank8_row_filter_for(r8_G) : nullptr;
+    const auto r8_fn = rank8_filters(r8_G);
 #endif
     std::vector<uint32_t> visited;       // LSH per-i dedup stamp
     uint32_t visit_gen = 0;
@@ -1048,6 +1183,20 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
         // beat either endpoint's heap threshold.  Result is bit-identical to
         // graph_sim(i,j) on the non-pruned path (same total match count).
         uint32_t cP, cFull;
+#if defined(__AVX512BW__)
+        if (!packed.empty()) {
+          const auto *a = packed.data() + i * blocks;
+          const auto *b = packed.data() + j * blocks;
+          // Specialise the common eight-cache-line row to overlap
+          // compare and population count on independent blocks.
+          // On dense input every real code is nonzero. Padding is zero
+          // on both sides, so its fixed contribution can be subtracted.
+          if (complete && blocks == 8)
+            cFull = match_winner_bytes(a, b, 8, true) - (512u - g_pmh_m);
+          else
+            cFull = match_winner_bytes(a, b, blocks, false);
+        } else
+#endif
         if (win16) {
           // Progressive exact early exit: after p registers with c matches the
           // full count is ≤ c + (m − p), so the baseline-corrected similarity
@@ -1101,12 +1250,21 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
           }
           cFull = cP + pmh_match_count(aw + EE_P, bw + EE_P, g_pmh_m - EE_P);
         }
-        if (graphProfileOn) ++my_prof.partialThenFull;
+        if (graphProfileOn) {
+#if defined(__AVX512BW__)
+          if (!packed.empty()) ++my_prof.byteFull;
+          else
+#endif
+            ++my_prof.partialThenFull;
+        }
         sv = pmh_count_scores[cFull];
       } else {
         if (graphProfileOn) ++my_prof.graphSimCalls;
         sv = (StoredDistance)graph_sim(i, j);
       }
+      // The emission pass discards non-positive edges. Such an edge
+      // cannot displace any positive edge from either heap.
+      if (sv <= 0.f) return;
       update_row(i, j, sv, t_i);
       update_row(j, i, sv, t_j);
     };
@@ -1117,6 +1275,10 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       const size_t i_stop = std::min(ii + I_TILE, nobs);
       const size_t j_stop = std::min(jj + J_TILE, nobs);
       if (graphProfileOn) ++my_prof.tiles;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+      size_t batch_end = ii;
+      const bool rectangular = jj % 16 == 0 && (j_stop - jj) % 32 == 0;
+#endif
       for (size_t i = ii; i < i_stop; ++i) {
         // Only j>i: clamp the column start to max(jj, i+1).  For tiles wholly
         // above the diagonal this is just jj; for straddling tiles the early
@@ -1130,18 +1292,26 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
           // Exact int8 Spearman screen for row i over [j_begin, j_stop):
           // survivors (clearly >= threshold) go to PMH in ascending j order;
           // the +-R8_BAND sliver is decided by unit_dot_f (bit-identical).
-          Rank8Row R;
-          R.blk_base = r8_blk.data();
-          R.rowu = r8_row_u8.data() + i * r8_G;
-          R.invn = r8_invn.data();
-          R.nzmask = r8_nzmask.data();
-          R.invn_i = r8_invn[i];
-          R.lo = abd_corr_min_eps - R8_BAND;
-          R.hi = abd_corr_min_eps + R8_BAND;
-          R.nz_i = depth_file.empty() || g_anynz[i];
-          size_t npass = 0, nband = 0;
-          const uint64_t pruned = r8_fn(R, j_begin, j_stop, r8_pass.data(), npass,
-                                        r8_band.data(), nband);
+          const float lo = abd_corr_min_eps - R8_BAND, hi = abd_corr_min_eps + R8_BAND;
+          if (i >= batch_end && rectangular && i + 4 <= std::min(i_stop, jj) &&
+              (depth_file.empty() ||
+               (g_anynz[i] && g_anynz[i + 1] && g_anynz[i + 2] && g_anynz[i + 3]))) {
+            r8_fn.four(r8_blk.data(), r8_row_u8.data(), r8_invn.data(),
+                       i, jj, j_stop, lo, hi, matches);
+            batch_end = i + 4;
+          }
+          auto &row = matches[i < batch_end ? i + 4 - batch_end : 0];
+          auto &r8_pass = row.pass;
+          auto &r8_band = row.band;
+          size_t npass = row.passed, nband = row.uncertain;
+          uint64_t pruned;
+          if (i < batch_end) {
+            pruned = j_stop - j_begin - npass - nband;
+          } else {
+            const Rank8Row R{r8_blk.data(), r8_row_u8.data() + i * r8_G, r8_invn.data(),
+                             r8_nzmask.data(), r8_invn[i], lo, hi, depth_file.empty() || g_anynz[i]};
+            pruned = r8_fn.single(R, j_begin, j_stop, r8_pass.data(), npass, r8_band.data(), nband);
+          }
           if (graphProfileOn) {
             my_prof.q8Pruned += pruned;
             my_prof.q8FloatChecked += nband;
@@ -1173,7 +1343,15 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
             for (size_t q = 0; q < npass; ++q) {
               const size_t j = r8_pass[q];
               _mm_prefetch((const char *)&rowsync[j], _MM_HINT_T0);
-              if (win16) {
+              if (!packed.empty()) {
+                const auto *wr = packed.data() + j * blocks;
+                _mm_prefetch((const char *)wr, _MM_HINT_T0);
+                if (blocks == 8) {
+                  _mm_prefetch((const char *)(wr + 2), _MM_HINT_T0);
+                  _mm_prefetch((const char *)(wr + 4), _MM_HINT_T0);
+                  _mm_prefetch((const char *)(wr + 6), _MM_HINT_T0);
+                }
+              } else if (win16) {
                 const char *wr = (const char *)(g_win16.data() + j * (size_t)g_pmh_m);
                 _mm_prefetch(wr, _MM_HINT_T0);
                 _mm_prefetch(wr + 64, _MM_HINT_T0);
@@ -1325,6 +1503,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       total.q8FloatChecked += p.q8FloatChecked;
       total.q8FloatRejected += p.q8FloatRejected;
       total.partialThenFull += p.partialThenFull;
+      total.byteFull += p.byteFull;
       total.graphSimCalls += p.graphSimCalls;
       total.rowUpdateCalls += p.rowUpdateCalls;
       total.similarityRejects += p.similarityRejects;
@@ -1349,7 +1528,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     }
     fprintf(stderr,
             "[RB_GRAPH_PROF] tiles=%llu geometric_pairs=%llu nz_pairs=%llu "
-            "similarity_pairs=%llu upper_pruned=%llu partial_full=%llu "
+            "similarity_pairs=%llu upper_pruned=%llu partial_full=%llu byte_full=%llu "
             "graph_sim=%llu q8_pruned=%llu q8_float_checked=%llu "
             "q8_float_rejected=%llu thread_pair_min=%llu thread_pair_max=%llu\n",
             (unsigned long long)total.tiles,
@@ -1358,6 +1537,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
             (unsigned long long)total.similarityPairs,
             (unsigned long long)total.upperBoundPruned,
             (unsigned long long)total.partialThenFull,
+            (unsigned long long)total.byteFull,
             (unsigned long long)total.graphSimCalls,
             (unsigned long long)total.q8Pruned,
             (unsigned long long)total.q8FloatChecked,
@@ -1393,6 +1573,11 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   }
 
   { std::vector<RowSync>().swap(rowsync); }
+#if defined(__AVX512BW__)
+  std::vector<WinnerBlock>().swap(packed);
+#endif
+  std::vector<int8_t>().swap(r8_blk);
+  std::vector<uint32_t>().swap(r8_row_u8);
 
   // Emit positive-similarity top-k candidates; no absolute PMH cutoff.
   verbose_message("Starting Building Similarity Graph (Fusion D). "
@@ -1460,6 +1645,8 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       }
     }
 
+    // Release the heaps before allocating the final edge arrays.
+    std::vector<Heap>().swap(heaps);
     // (3) Concatenate per-thread edge lists (deterministic thread order).
     size_t total = 0;
     for (size_t t = 0; t < numThreads; ++t) total += tl_from[t].size();

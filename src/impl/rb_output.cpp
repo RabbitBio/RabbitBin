@@ -1,5 +1,68 @@
 // RabbitBin module: rb_output.cpp
 
+struct RbBinRows {
+  std::string members, snv;
+  double weighted = 0, pi = 0, snvkb = 0;
+  size_t bp = 0, count = 0;
+};
+
+static void rb_format_bin_rows(const ContigVector &cluster, size_t id, bool do_snv,
+                               RbBinRows &row) {
+  std::ostringstream ss, snv_ss;
+  for (auto c : cluster) {
+    const bool large = c < nobs;
+    const size_t idx = large ? c : c - nobs;
+    const size_t len = large ? seq_lens[idx] : small_seq_lens[idx];
+    const auto &sequence_name = large ? contig_names[idx] : small_contig_names[idx];
+    double total = 0.0;
+    for (size_t i = 0; i < num_depth_samples; ++i)
+      total += large ? depth_matrix(idx, i) : small_depth_matrix(idx, i);
+    row.weighted += len * total;
+    ss << id << "\t" << sequence_name << "\t" << total;
+    if (g_emit_confidence) {
+      if (large && idx < g_node_confidence.size() && g_node_confidence[idx] >= 0.0f)
+        ss << "\t" << std::fixed << std::setprecision(4) << g_node_confidence[idx];
+      else
+        ss << "\tNA";
+      ss.unsetf(std::ios::fixed);
+    }
+    ss << "\n";
+
+    if (!do_snv || !large) continue;
+    const size_t S = num_depth_samples;
+    double pisum = 0.0;
+    uint32_t maxsnv = 0;
+    int ncov = 0;
+    for (size_t sample = 0; sample < S; ++sample) {
+      const size_t o = idx * S + sample;
+      if (o < g_snv_cov.size() && g_snv_cov[o] > 0) {
+        pisum += g_snv_pi[o];
+        ncov++;
+      }
+      if (o < g_snv_nsnv.size() && g_snv_nsnv[o] > maxsnv)
+        maxsnv = g_snv_nsnv[o];
+    }
+    const double meanpi = ncov ? pisum / ncov : 0.0;
+    const double snvkb = len ? (double)maxsnv / (double)len * 1000.0 : 0.0;
+    snv_ss << id << "\t" << sequence_name << "\t" << len << "\t"
+           << std::fixed << std::setprecision(5) << meanpi << "\t"
+           << maxsnv << "\t" << std::setprecision(3) << snvkb;
+    snv_ss << std::setprecision(5);
+    for (size_t sample = 0; sample < S; ++sample) {
+      const size_t o = idx * S + sample;
+      snv_ss << "\t" << ((o < g_snv_pi.size()) ? g_snv_pi[o] : 0.0f);
+    }
+    snv_ss << "\n";
+    snv_ss.unsetf(std::ios::fixed);
+    row.pi += meanpi * len;
+    row.snvkb += snvkb * len;
+    row.bp += len;
+    row.count++;
+  }
+  row.members = ss.str();
+  if (do_snv) row.snv = snv_ss.str();
+}
+
 void output_bins(BinMap &cls, bool ordered) {
 #pragma omp parallel
   {
@@ -71,109 +134,84 @@ void output_bins(BinMap &cls, bool ordered) {
       }
 
       Distance binnedSize = 0, binnedSize1 = 0;
-      std::vector<size_t> clsMap(nobs + nobs1, 0);
+      std::vector<size_t> clsMap;
+      if (saveCls || g_emit_confidence || do_cert || outUnbinned)
+        clsMap.resize(nobs + nobs1);
 
-      size_t bin_id = 1;
+      // Determine the output IDs before distributing work. In particular,
+      // rejected bins must not leave gaps in any of the tables.
+      struct OutputBin {
+        BinMap::iterator it;
+        size_t large_bp, small_bp;
+        double comp, cont;
+        bool is_hq;
+      };
+      std::vector<OutputBin> bins;
+      bins.reserve(cls.size());
       size_t next_label = 0;
       for (auto entry = cls.begin(); entry != cls.end(); ++entry) {
         // The marker selector publishes dense IDs in selection order.
         const auto it = ordered ? cls.find(int(next_label++)) : entry;
-        size_t kk = it->first;
-        size_t numContigs = 0, totalLength = 0;
-        double lengthWeightedAvgCoverage = 0;
         size_t s = 0, s1 = 0;
-        std::string outFile_cls = rb_bin_output_path(bin_id);
-        // Per-bin strain accumulators (large contigs only carry SNV vectors).
-        std::stringstream snv_ss;
-        double bin_pi_lw = 0.0, bin_snvkb_lw = 0.0;
-        size_t bin_snv_bp = 0, bin_snv_n = 0;
-        {
-          const auto &cluster = it->second;
-          std::stringstream ss;
-          for (auto it2 = cluster.begin(); it2 != cluster.end(); ++it2) {
-            size_t len = 0;
-            auto idx = (*it2 < nobs) ? *it2 : *it2 - nobs;
-            if (*it2 < nobs) { len = seq_lens[idx]; s += len; }
-            else             { len = small_seq_lens[idx]; s1 += len; }
+        for (auto c : it->second) {
+          if (c < nobs) s += seq_lens[c];
+          else s1 += small_seq_lens[c - nobs];
+        }
+        if (s + s1 < min_bin_bp) continue;
+        double comp = 0, cont = 0;
+        if (do_qc) rb_bin_qc(it->second, comp, cont);
+        const bool is_hq = do_qc && comp > g_hq_comp && cont < g_hq_cont;
+        if (g_keep_hq_only && !is_hq) continue;
+        bins.push_back({it, s, s1, comp, cont, is_hq});
+      }
 
-            string &sequence_name = (*it2 < nobs)
-                ? contig_names[idx] : small_contig_names[idx];
-            numContigs++;
-            totalLength += len;
-            double total = 0.0;
-            for (auto i = 0; i < (int)num_depth_samples; i++)
-              total += (*it2 < nobs) ? depth_matrix(idx, i) : small_depth_matrix(idx, i);
-            lengthWeightedAvgCoverage += len * total;
-            ss << bin_id << "\t" << sequence_name << "\t" << total;
-            if (g_emit_confidence) {
-              // Large contigs are graph nodes with a propagation margin; small
-              // recruited contigs have no node → NA.
-              if (*it2 < nobs && idx < g_node_confidence.size() &&
-                  g_node_confidence[idx] >= 0.0f)
-                ss << "\t" << std::fixed << std::setprecision(4)
-                   << g_node_confidence[idx];
-              else
-                ss << "\tNA";
-              ss.unsetf(std::ios::fixed);
-            }
-            ss << "\n";
-
-            // Per-contig SNV vector (large contigs only; small recruits have no
-            // SNV row).  MeanPi averages over samples that covered the contig.
-            if (do_snv && *it2 < nobs && idx < nobs) {
-              const size_t S = num_depth_samples;
-              double pisum = 0.0;
-              uint32_t maxsnv = 0;
-              int ncov = 0;
-              for (size_t b = 0; b < S; ++b) {
-                const size_t o = idx * S + b;
-                if (o < g_snv_cov.size() && g_snv_cov[o] > 0) {
-                  pisum += g_snv_pi[o];
-                  ncov++;
-                }
-                if (o < g_snv_nsnv.size() && g_snv_nsnv[o] > maxsnv)
-                  maxsnv = g_snv_nsnv[o];
-              }
-              double meanpi = ncov ? pisum / ncov : 0.0;
-              double snvkb = len ? (double)maxsnv / (double)len * 1000.0 : 0.0;
-              snv_ss << bin_id << "\t" << sequence_name << "\t" << len << "\t"
-                     << std::fixed << std::setprecision(5) << meanpi << "\t"
-                     << maxsnv << "\t" << std::setprecision(3) << snvkb;
-              snv_ss << std::setprecision(5);
-              for (size_t b = 0; b < S; ++b) {
-                const size_t o = idx * S + b;
-                snv_ss << "\t" << ((o < g_snv_pi.size()) ? g_snv_pi[o] : 0.0f);
-              }
-              snv_ss << "\n";
-              snv_ss.unsetf(std::ios::fixed);
-              bin_pi_lw += meanpi * (double)len;
-              bin_snvkb_lw += snvkb * (double)len;
-              bin_snv_bp += len;
-              bin_snv_n++;
+      // Format independent bins in parallel, preserving the original order of
+      // additions within a bin. Bound the number of buffered bins and flush
+      // them in output order, including when SNV rows are requested.
+      const size_t window = 4 * omp_get_num_threads();
+      std::vector<RbBinRows> rows;
+      for (size_t b = 0; b < bins.size(); ++b) {
+        if (b % window == 0) {
+          rows.clear();
+          rows.resize(std::min(window, bins.size() - b));
+#pragma omp taskgroup
+          for (size_t k = 0; k < rows.size(); ++k) {
+#pragma omp task firstprivate(b, k) shared(bins, rows)
+            {
+              auto &row = rows[k];
+              const size_t id = b + k + 1;
+              const auto &cluster = bins[b + k].it->second;
+              rb_format_bin_rows(cluster, id, do_snv, row);
             }
           }
-          if (s + s1 < min_bin_bp) continue;
-
-          // Per-bin SCG quality / taxonomy (features #1/#8) + --keep-hq-only.
-          double comp = 0.0, cont = 0.0; int taxid = -1;
-          if (do_qc)  rb_bin_qc(cluster, comp, cont);
-          if (do_tax) taxid = rb_bin_taxon(cluster);
-          bool is_hq = do_qc && comp > g_hq_comp && cont < g_hq_cont;
-          if (g_keep_hq_only && !is_hq) continue;
-
-          os_members << ss.str();
+        }
+        const size_t bin_id = b + 1;
+        const auto &bin = bins[b];
+        const auto it = bin.it;
+        const auto s = bin.large_bp, s1 = bin.small_bp;
+        const auto comp = bin.comp, cont = bin.cont;
+        const bool is_hq = bin.is_hq;
+        const auto &row = rows[b % window];
+        const size_t kk = it->first, totalLength = s + s1;
+        const size_t numContigs = it->second.size();
+        const double lengthWeightedAvgCoverage = totalLength ? row.weighted / totalLength : 0;
+        std::string outFile_cls = rb_bin_output_path(bin_id);
+        {
+          const auto &cluster = it->second;
+          const int taxid = do_tax ? rb_bin_taxon(cluster) : -1;
+          os_members << row.members;
           // Strain / SNV (feature #5): the bin passed the size/QC filters, so
           // emit its per-contig SNV rows + one strain-summary row under this
           // (now final) BinNum.
           if (do_snv) {
-            os_snv << snv_ss.str();
-            double meanpi = bin_snv_bp ? bin_pi_lw / (double)bin_snv_bp : 0.0;
-            double meankb = bin_snv_bp ? bin_snvkb_lw / (double)bin_snv_bp : 0.0;
+            os_snv << row.snv;
+            double meanpi = row.bp ? row.pi / (double)row.bp : 0.0;
+            double meankb = row.bp ? row.snvkb / (double)row.bp : 0.0;
             // Linkage-based strain count + dominant minor-strain abundance.
             std::vector<double> minorAbund;
             int estStrains = estimate_bin_strains(it->second, minorAbund);
             bool multi = (estStrains > 1) || (meanpi >= STRAIN_PI_THR);
-            os_strain << bin_id << "\t" << bin_snv_n << "\t" << bin_snv_bp << "\t"
+            os_strain << bin_id << "\t" << row.count << "\t" << row.bp << "\t"
                       << std::fixed << std::setprecision(5) << meanpi << "\t"
                       << std::setprecision(3) << meankb << "\t"
                       << (multi ? "Y" : "N") << "\t"
@@ -186,9 +224,11 @@ void output_bins(BinMap &cls, bool ordered) {
             os_strain << "\n";
             os_strain.unsetf(std::ios::fixed);
           }
-          for (size_t i = 0; i < cluster.size(); ++i) {
-            assert(cluster[i] < (int)clsMap.size());
-            clsMap[cluster[i]] = kk + 1;
+          if (!clsMap.empty()) {
+            for (auto c : cluster) {
+              assert(c < clsMap.size());
+              clsMap[c] = kk + 1;
+            }
           }
           // Map raw cluster label -> sequential output BinNum for the soft
           // assignment file (feature #8) and stability certification (feature #6).
@@ -202,8 +242,6 @@ void output_bins(BinMap &cls, bool ordered) {
             }
           }
 
-          if (totalLength > 0) lengthWeightedAvgCoverage /= totalLength;
-          else                 lengthWeightedAvgCoverage = 0;
           os_info << bin_id << "\t" << numContigs << "\t" << totalLength << "\t"
                   << lengthWeightedAvgCoverage << "\t" << outFile_cls;
           if (do_qc) {
@@ -221,8 +259,9 @@ void output_bins(BinMap &cls, bool ordered) {
         binnedSize  += s;
         binnedSize1 += s1;
 
-#pragma omp task firstprivate(outFile_cls)
-        if (!noBinOut) {
+        if (noBinOut) continue;
+#pragma omp task firstprivate(outFile_cls, it, bin_id)
+        {
           auto &cluster = it->second;
           std::sort(cluster.begin(), cluster.end());
           size_t bases = 0;
@@ -274,7 +313,6 @@ void output_bins(BinMap &cls, bool ordered) {
                  << cluster.size() << " contigs) was saved to: "
                  << outFile_cls << "\n";
         }
-        bin_id++;
       }
 
       if (saveCls) {
@@ -399,7 +437,7 @@ void output_bins(BinMap &cls, bool ordered) {
 #pragma omp critical(COUT)
       {
         cout.precision(20);
-        cout << bin_id - 1 << " bins (" << binnedSize + binnedSize1
+        cout << bins.size() << " bins (" << binnedSize + binnedSize1
              << " bases in total) formed." << std::endl;
       }
     } // omp single

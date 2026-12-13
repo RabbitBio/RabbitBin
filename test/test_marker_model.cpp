@@ -141,6 +141,26 @@ static void check_selection() {
         source[0] != 0 || source[1] != 2)
       throw std::runtime_error("candidate ownership or priority changed");
   }
+
+  // Exercise the packed owner rows with missing labels and a filtered bin.
+  const int large = 100000;
+  Labels padded(3 * large, -1), result(large, -1), source(large, -1);
+  const int32_t *rows[3];
+  for (int p = 0; p < 3; ++p) {
+    std::copy_n(parts[p], n, padded.data() + p * large);
+    rows[p] = padded.data() + p * large;
+  }
+  lengths.resize(large, 1);
+  offsets.resize(large + 1, groups.size());
+  int count = -1;
+  int accepted = rb_select_sparse(large, 3, rows, lengths.data(), offsets.data(),
+                                  groups.data(), 200000, result.data(), source.data(),
+                                  &count, 4);
+  Labels expected(large, -1);
+  expected[0] = expected[1] = 0;
+  expected[2] = expected[3] = 1;
+  if (count != 3 || accepted != 2 || result != expected || source[0] != 0 || source[1] != 2)
+    throw std::runtime_error("packed candidate owners changed selection");
 }
 
 static Model example() {

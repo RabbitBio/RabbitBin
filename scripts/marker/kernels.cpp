@@ -334,6 +334,22 @@ int rb_select_sparse(int n, int partitions, const int32_t *const *labels, const 
       for (auto &b : local[p]) bins.push_back(std::move(b));
     }
     *candidate_count = bins.size();
+    // Greedy selection visits contigs in bin order. On large inputs put all
+    // their owner IDs together, replacing one random label read and one map
+    // lookup per source with a single short contiguous row.
+    std::unique_ptr<uint16_t[]> by_row;
+    if (n >= 100000 && partitions > 1 && bins.size() <= UINT16_MAX) {
+      by_row.reset(new uint16_t[size_t(n) * partitions]);
+      rb_tasks::ranges(n, threads, [&](size_t first, size_t last) {
+        for (size_t i = first; i < last; ++i) {
+          auto *row = by_row.get() + i * partitions;
+          for (int p = 0; p < partitions; ++p) {
+            const int g = labels[p][i];
+            row[p] = g < 0 ? UINT16_MAX : uint16_t(owners[p][g]);
+          }
+        }
+      });
+    }
     using Item = std::tuple<int, double, double, int64_t, int, int>;
     std::priority_queue<Item, std::vector<Item>, std::greater<Item>> queue;
     auto priority = [&](int b) {
@@ -360,17 +376,23 @@ int rb_select_sparse(int n, int partitions, const int32_t *const *labels, const 
       for (int i : b.ids)
         if (assigned[i] < 0) {
           assigned[i] = accepted;
-          for (int p = 0; p < partitions; ++p) {
-            const int g = labels[p][i];
-            if (g < 0) continue;
-            const int other = owners[p][g];
-            if (other < 0) continue;
+          auto remove = [&](int other) {
             Candidate &o = bins[other];
             o.bp -= lengths[i];
             update(o, i, -1);
             if (stamps[other] != accepted) {
               stamps[other] = accepted;
               touched.push_back(other);
+            }
+          };
+          if (by_row) {
+            const auto *row = by_row.get() + size_t(i) * partitions;
+            for (int p = 0; p < partitions; ++p)
+              if (row[p] != UINT16_MAX) remove(row[p]);
+          } else {
+            for (int p = 0; p < partitions; ++p) {
+              const int g = labels[p][i];
+              if (g >= 0 && owners[p][g] >= 0) remove(owners[p][g]);
             }
           }
         }

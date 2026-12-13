@@ -1074,6 +1074,11 @@ static std::vector<float> g_k4freq_flat; // nobs × 256, non-canonical entries=0
 // than sketch-based approximation on normalised k-mer frequency profiles.
 // Storage: ~30 MB for N=30k contigs.  Comparison cost: 256 FMAs per pair.
 static bool              g_exact_cos_cmp = false;
+static bool rb_use_win16() {
+  const char *bits = getenv("RABBIT_WIN_BITS");
+  const char *lsh = getenv("RABBIT_LSH");
+  return (!bits || atoi(bits) == 16) && !(lsh && lsh[0] == '1') && !g_exact_cos_cmp;
+}
 static std::vector<float> g_k4cosine_flat; // nobs × 256, L2-normalised GC-norm freqs
 
 // Fast Jaccard on raw pointers (no virtual dispatch, no null checks).
@@ -3203,6 +3208,8 @@ static const bool g_km_simd = getenv("RABBIT_KM_SCALAR") == nullptr;
 // restarts become tasks that idle outer workers can steal.  Seeding remains serial
 // in the established RNG order.  RABBIT_KM_NO_TASKS restores the serial restarts.
 static const bool g_km_tasks = getenv("RABBIT_KM_NO_TASKS") == nullptr;
+#include "impl/rb_distance.h"
+
 static inline double rb_sqdist(const float *a, const float *b, size_t d) {
   if (__builtin_expect(g_km_strict, 0)) {
     double s = 0;
@@ -3228,16 +3235,8 @@ static inline double rb_sqdist(const float *a, const float *b, size_t d) {
       acc0 = _mm512_fmadd_pd(x0, x0, acc0);
       acc1 = _mm512_fmadd_pd(x1, x1, acc1);
     }
-    double s = _mm512_reduce_add_pd(_mm512_add_pd(acc0, acc1));
-    double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-    for (; i + 4 <= d; i += 4) {
-      double t0 = a[i] - b[i], t1 = a[i + 1] - b[i + 1];
-      double t2 = a[i + 2] - b[i + 2], t3 = a[i + 3] - b[i + 3];
-      s0 += t0 * t0; s1 += t1 * t1; s2 += t2 * t2; s3 += t3 * t3;
-    }
-    s += (s0 + s1) + (s2 + s3);
-    for (; i < d; ++i) { double t = a[i] - b[i]; s += t * t; }
-    return s;
+    const double s = _mm512_reduce_add_pd(_mm512_add_pd(acc0, acc1));
+    return rb_distance::squared_tail(a + i, b + i, d - i, s);
   }
 #endif
   double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
@@ -3251,8 +3250,6 @@ static inline double rb_sqdist(const float *a, const float *b, size_t d) {
   for (; i < d; ++i) { double t = a[i] - b[i]; s += t * t; }
   return s;
 }
-
-#include "impl/rb_distance.h"
 
 static inline bool rb_assign_clusters(const float *x, size_t n, size_t d,
                                       const float *centers, int k, int *labels) {
@@ -4293,9 +4290,12 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                         num_seqs, mmap_large.size(), mmap_small.size(),
                         getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
 
-        // Pre-allocate g_win_flat now that we know the exact nobs
+        // Pack during the first copy while BAM input is still in flight.
+        // IDF rebuilds the sketch later and needs the original width.
+        const bool fold_now = stream_pmh_mmap && !g_idf_norm && rb_use_win16();
         if (stream_pmh_mmap) {
-          g_win_flat.resize(mmap_large.size() * pmh_m_mmap, 0u);
+          if (fold_now) g_win16.resize(mmap_large.size() * pmh_m_mmap);
+          else g_win_flat.resize(mmap_large.size() * pmh_m_mmap);
         }
         // Pre-allocate k4freq flat array if IDF rebuild or exact-cosine is needed
         const bool do_idf_rebuild = g_idf_norm && pmh_k_mmap == 4 && g_gc_norm == 1;
@@ -4328,17 +4328,25 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         }
         size_t nskip = 0, nskip1 = 0;
         for (auto &rec : mmap_large) {
-          if (has_depth && contigs.find(rec.name) != contigs.end()) { nskip++; had_dup_names = true; continue; }
+          if (has_depth && !contigs.try_emplace(rec.name, nobs + nskip).second) {
+            ++nskip;
+            had_dup_names = true;
+            continue;
+          }
           const size_t r = nobs++;
-          contigs[rec.name] = r + nskip;
           // rec.name is not used past this point → move it into the permanent
           // store instead of copying (the map keeps its own key copy).
           contig_names.push_back(std::move(rec.name));
           seq_lens.push_back(rec.len);
           if (!no_store_seqs_mmap) seqs.push_back(rec_view(rec));
           if (stream_pmh_mmap && !rec.winners.empty()) {
-            uint32_t *dst = g_win_flat.data() + r * pmh_m_mmap;
-            std::memcpy(dst, rec.winners.data(), pmh_m_mmap * sizeof(uint32_t));
+            const size_t offset = r * pmh_m_mmap;
+            if (fold_now)
+              std::transform(rec.winners.begin(), rec.winners.end(),
+                             g_win16.data() + offset, fold_win16);
+            else
+              std::memcpy(g_win_flat.data() + offset, rec.winners.data(),
+                          pmh_m_mmap * sizeof(uint32_t));
           }
           if (do_collect_k4 && !rec.k4freq.empty()) {
             std::memcpy(g_k4freq_flat.data() + r * 256,
@@ -4346,8 +4354,11 @@ static int rb_cmd_bin(int ac, char *av[]) try {
           }
         }
         for (auto &rec : mmap_small) {
-          if (has_depth && small_contigs.find(rec.name) != small_contigs.end()) { nskip1++; had_dup_names = true; continue; }
-          small_contigs[rec.name] = nobs1 + nskip1;
+          if (has_depth && !small_contigs.try_emplace(rec.name, nobs1 + nskip1).second) {
+            ++nskip1;
+            had_dup_names = true;
+            continue;
+          }
           small_contig_names.push_back(std::move(rec.name));
           if (!no_store_seqs_mmap) small_seqs.push_back(rec_view(rec));
           small_seq_lens.push_back(rec.len);
@@ -4369,8 +4380,13 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
         if (stream_pmh_mmap) {
           // Trim to actual nobs (nskip may have reduced it)
-          g_win_flat.resize((size_t)nobs * pmh_m_mmap);
-          g_win_flat.shrink_to_fit();
+          if (fold_now) {
+            g_win16.resize(nobs * pmh_m_mmap);
+            g_win_bits = 16;
+          } else {
+            g_win_flat.resize(nobs * pmh_m_mmap);
+            g_win_flat.shrink_to_fit();
+          }
           g_pmh_built_streaming = true;
           verbose_message("Parallel mmap PMH sketch complete (nobs=%zu) "
                           "[%.1fGb / %.1fGb]\n",
@@ -4955,11 +4971,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     g_inv_pmh_m = (g_pmh_m > 0) ? (1.0 / (double)g_pmh_m) : 0.0;
     g_pmh_seed = 42;
     if (g_pmh_built_streaming) {
-      // g_win_flat already populated during the kseq streaming pass;
-      // skip re-allocation and re-computation.
-      verbose_message("RABBIT_PMH=1 (streaming pre-built): "
-                      "skipping g_win_flat allocation (already %zu entries)\n",
-                      g_win_flat.size() / g_pmh_m);
+      verbose_message("RABBIT_PMH=1 (streaming pre-built): %zu rows of %d-bit winners\n",
+                      nobs, g_win_bits);
     } else {
       g_win_flat.assign((size_t)nobs * g_pmh_m, 0u);
     }
@@ -5047,7 +5060,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
   {
     ProgressTracker progress(nobs);
-#pragma omp parallel for num_threads(numThreads) schedule(dynamic, 1)
+#pragma omp parallel for num_threads(numThreads) schedule(dynamic, 64)
     for (size_t r = 0; r < nobs; ++r) {
       // ── Sketch (Fusion B): update → buildSig → sig_flat copy → freeReg
       if (oph_needed) {
@@ -5146,12 +5159,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   // 32-bit path.  LSH (reads 32-bit winner bands) and exact-cosine paths keep
   // the 32-bit array.
   {
-    int wb = 16;
-    if (const char *e = getenv("RABBIT_WIN_BITS")) wb = atoi(e);
-    const bool lsh_on = [] { const char *e = getenv("RABBIT_LSH");
-                             return e && e[0] == '1'; }();
-    if (wb == 16 && g_pmh_mode && !g_exact_cos_cmp && !lsh_on &&
-        !g_win_flat.empty()) {
+    if (g_pmh_mode && rb_use_win16() && !g_win_flat.empty()) {
       g_win16.resize(g_win_flat.size());
 #pragma omp parallel for schedule(static)
       for (size_t t = 0; t < g_win_flat.size(); ++t)
@@ -5821,11 +5829,38 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       static constexpr StoredDistance SSCR_MAX = 1.0f - 1e-6f;
       g.requireCompactEdgeIds();
       g.incs.resize(nobs);
-      for (size_t e = 0; e < g.getEdgeCount(); ++e) {
-        if (g.edgeScore[e] > 0) {
+      if (!candidate_weights.empty() && !from_cache && g_gfa_file.empty() &&
+          g_pmh_mode && nobs > 25000) {
+        // The fused graph has one edge per unordered pair. Allocate each
+        // incidence list just once and scatter to distinct reserved slots.
+        // Sorting by neighbour below restores the canonical traversal.
+        std::vector<std::atomic<GraphEdgeId>> cursor(nobs);
+        for (auto &c : cursor) c.store(0, std::memory_order_relaxed);
+#pragma omp parallel for schedule(static)
+        for (size_t e = 0; e < g.getEdgeCount(); ++e) {
+          if (!(g.edgeScore[e] > 0)) continue;
           if (g.edgeScore[e] > SSCR_MAX) g.edgeScore[e] = SSCR_MAX;
-          g.incs[g.from[e]].push_back((GraphEdgeId)e);
-          g.incs[g.to[e]].push_back((GraphEdgeId)e);
+          cursor[g.from[e]].fetch_add(1, std::memory_order_relaxed);
+          cursor[g.to[e]].fetch_add(1, std::memory_order_relaxed);
+        }
+#pragma omp parallel for schedule(static)
+        for (size_t v = 0; v < nobs; ++v) {
+          g.incs[v].resize(cursor[v].load(std::memory_order_relaxed));
+          cursor[v].store(0, std::memory_order_relaxed);
+        }
+#pragma omp parallel for schedule(static)
+        for (size_t e = 0; e < g.getEdgeCount(); ++e) {
+          if (!(g.edgeScore[e] > 0)) continue;
+          for (const auto v : {g.from[e], g.to[e]})
+            g.incs[v][cursor[v].fetch_add(1, std::memory_order_relaxed)] = GraphEdgeId(e);
+        }
+      } else {
+        for (size_t e = 0; e < g.getEdgeCount(); ++e) {
+          if (g.edgeScore[e] > 0) {
+            if (g.edgeScore[e] > SSCR_MAX) g.edgeScore[e] = SSCR_MAX;
+            g.incs[g.from[e]].push_back((GraphEdgeId)e);
+            g.incs[g.to[e]].push_back((GraphEdgeId)e);
+          }
         }
       }
       // Determinism: the parallel edge build concatenates per-thread lists in a

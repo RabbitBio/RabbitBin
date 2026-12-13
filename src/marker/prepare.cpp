@@ -126,7 +126,7 @@ Composition composition(const string &assembly, rb_tasks::InputPool &pool) {
       append(r.left);
       append(r.right);
     }
-    comp.index.emplace(r.name, Composition::Row{row, half});
+    comp.index.try_emplace(r.name, Composition::Row{row, half});
   }, &pool);
   if (large.size() < 2)
     return comp;
@@ -280,7 +280,8 @@ Model prepare_model(Inputs in, Composition comp, const vector<string> &fragments
 void load_hits(Model &m, const string &table) {
   // Index only names present in the hit table. Consume each entry at its
   // first matching input row, preserving the original duplicate-name rule.
-  unordered_map<string, vector<int>> by_name;
+  phmap::flat_hash_map<string, vector<int>> by_name;
+  by_name.reserve(count(table.begin(), table.end(), '\n'));
   istringstream lines(table);
   string line, name;
   while (getline(lines, line)) {

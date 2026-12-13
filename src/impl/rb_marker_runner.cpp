@@ -84,9 +84,11 @@ static rb_marker::Inputs rb_marker_inputs() {
   rb_marker::Inputs in;
   in.nlong = nobs;
   in.samples = g_coverage_samples;
-  in.names = contig_names;
+  in.names.reserve(nobs + nobs1);
+  in.names.insert(in.names.end(), contig_names.begin(), contig_names.end());
   in.names.insert(in.names.end(), small_contig_names.begin(), small_contig_names.end());
-  in.lengths.assign(seq_lens.begin(), seq_lens.end());
+  in.lengths.reserve(nobs + nobs1);
+  in.lengths.insert(in.lengths.end(), seq_lens.begin(), seq_lens.end());
   in.lengths.insert(in.lengths.end(), small_seq_lens.begin(), small_seq_lens.end());
   if (in.samples == 0 || in.samples * 2 != num_depth_samples ||
       g_large_means.size() != nobs * num_depth_samples || in.names.size() != nobs + nobs1)

@@ -21,7 +21,11 @@ def main():
     names = [f"contig_{i}" for i in range(count)]
     sequence = "".join(rng.choice("ACGT") for _ in range(2800))
     fasta = work / "assembly.fa"
-    fasta.write_text("".join(f">{name}\n{sequence}\n" for name in names))
+    # Include unset winners and mixed winner identities as well as ties.
+    sequences = [sequence, sequence, sequence, "N" * 2800,
+                 "".join(rng.choice("ACGT") for _ in range(2800))]
+    fasta.write_text("".join(f">{name}\n{sequences[i % 5] if i < 203 else sequence}\n"
+                             for i, name in enumerate(names)))
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("RABBIT_", "RB_", "OMP_"))}
     # Uncorrected PMH exposes identical-score neighbour ties. Disable the
@@ -43,26 +47,40 @@ def main():
             lines.append("\t".join([name, "2800", str(sum(values) / dims)] +
                                     [v for x in values for v in (str(x), "0")]))
         depth.write_text("\n".join(lines) + "\n")
-        for cutoff, threads, edges in ((71.53318629591614, 4, 7), (99, 2, 200)):
+        checks = [(71.53318629591614, 4, 7, False), (99, 2, 200, False)]
+        if dims == 46:
+            # Full 4x32 rectangles, a diagonal and an unaligned final tile.
+            checks.append((71.53318629591614, 4, 7, True))
+        for cutoff, threads, edges, native in checks:
             outputs = []
             for batched in (False, True):
                 label = f"d{dims}-c{cutoff}-t{threads}-batch{int(batched)}"
+                if native: label += "-rank8"
                 prefix = work / label
                 dump = work / f"{label}.edges.tsv"
                 run_env = dict(env, RB_PAIR_DUMP=str(dump))
-                if not batched: run_env["RABBIT_NO_ABD_BATCH"] = "1"
+                if not batched:
+                    run_env.update(RABBIT_NO_ABD_BATCH="1", RABBIT_COMP_EE_STEP="128")
+                elif native:
+                    run_env.update(RABBIT_ABD_RANK8="1", RABBIT_JTILE="128")
                 cmd = [binary if batched else baseline_binary,
                        "bin", "--fasta", str(fasta), "--depth", str(depth),
                        "--output", str(prefix), "--seed", "42", "--threads", str(threads),
                        "--max-edges", str(edges), "--min-edge-score", str(cutoff),
                        "--min-bin-size", "5600", "--no-bin-fasta"]
+                if native:
+                    candidates = work / (label + "-candidates")
+                    candidates.mkdir(exist_ok=True)
+                    cmd += ["--export-candidates", str(candidates)]
+                    if not batched:
+                        run_env["RABBIT_LPA_LEGACY"] = "1"
                 result = subprocess.run(cmd, env=run_env, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT,
                                         universal_newlines=True, timeout=90)
                 (work / f"{label}.log").write_text(result.stdout)
                 if result.returncode:
                     raise AssertionError(f"{label}: {result.stdout}")
-                if batched and "conservative batched dot" not in result.stdout:
+                if batched and not native and "conservative batched dot" not in result.stdout:
                     raise AssertionError(f"{label}: batch filter was not exercised")
                 with dump.open() as stream:
                     graph = sorted(tuple(sorted(row.items())) for row in
@@ -70,7 +88,14 @@ def main():
                 with Path(str(prefix) + ".bins.tsv").open() as stream:
                     bins = [{k: v for k, v in row.items() if k != "FileName"}
                             for row in csv.DictReader(stream, delimiter="\t")]
-                outputs.append((graph, bins, Path(str(prefix) + ".members.tsv").read_bytes()))
+                partitions = {}
+                if native:
+                    for part in candidates.glob("*.labels.i32"):
+                        partitions[part.name] = part.read_bytes()
+                    if not partitions:
+                        raise AssertionError(f"missing candidate partitions: {label}")
+                outputs.append((graph, bins, Path(str(prefix) + ".members.tsv").read_bytes(),
+                                partitions))
             if outputs[0] != outputs[1]:
                 raise AssertionError(f"graph, bin stats or members differ: {label}")
             cases += 1

@@ -1,7 +1,7 @@
 #pragma once
 #include "pipeline.h"
+#include "../phmap.h"
 #include <array>
-#include <unordered_map>
 #include <utility>
 
 namespace rb_marker {
@@ -10,7 +10,7 @@ struct Composition {
   struct Row {
     size_t whole, halves;
   };
-  std::unordered_map<std::string, Row> index;
+  phmap::flat_hash_map<std::string, Row> index;
   std::vector<Projection> scores;
 };
 struct Model {

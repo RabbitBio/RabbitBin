@@ -92,17 +92,23 @@ Labels Pipeline::select(Labels baseline) {
   if (model.usable() && !hits.table.empty()) {
     p["baseline"] = move(baseline);
     p["recruit_calibrated"] = move(s->recruited);
-    vector<const int32_t *> partitions;
+    vector<Labels *> sources;
     for (string name : {"baseline", "recruit_calibrated", "mixture_preserve", "merge_marker",
                         "native_edge80", "native_edge90", "native_power2", "native_split50",
                         "native_edge80_calibrated", "native_edge90_calibrated"}) {
       auto &v = p.at(name);
       if (int(v.size()) != model.n)
         throw runtime_error("inconsistent candidate size for " + name);
-      if (name != "baseline")
-        v = compact(move(v), model, s->minimum, true);
-      partitions.push_back(v.data());
+      sources.push_back(&v);
     }
+    // Labels in each source are independent. Preserve the source order
+    // and the first-appearance order inside each partition for heap ties.
+    vector<const int32_t *> partitions(sources.size());
+    rb_tasks::each(sources.size(), min<int>(s->threads, sources.size()), [&](size_t i) {
+      auto &v = *sources[i];
+      if (i) v = compact(move(v), model, s->minimum, true);
+      partitions[i] = v.data();
+    });
     selected.resize(model.n);
     Labels source(model.n);
     int count = 0;

@@ -372,6 +372,162 @@ static LpaCsr build_lpa_csr(Graph &g,
   return csr;
 }
 
+// One worker only needs an accumulator for each distinct neighbouring label.
+// Keep the first-encounter order used to break ties in the serial sweep.
+struct alignas(64) FisherScores {
+  struct Slot {
+    GraphNodeId label = UINT32_MAX;
+    int count = 0;
+    double log_sum = 0.0;
+  };
+  std::vector<Slot> slots;
+  std::vector<size_t> touched;
+  unsigned hash_shift = 0;
+
+  GraphNodeId winner(const LpaArc *first, const LpaArc *last,
+                     const std::vector<size_t> &labels, GraphNodeId current) {
+    const size_t degree = last - first;
+    const size_t needed = 2 * degree + 1;
+    if (slots.size() < needed) {
+      size_t capacity = 8;
+      hash_shift = 61;  // At capacity eight, use the top three hash bits.
+      while (capacity < needed) {
+        capacity *= 2;
+        --hash_shift;
+      }
+      slots.assign(capacity, Slot{});
+      touched.reserve(degree);
+    }
+    for (auto arc = first; arc != last; ++arc) {
+      const GraphNodeId label = labels[arc->neighbor];
+      size_t i = (uint64_t(label) * UINT64_C(11400714819323198485)) >> hash_shift;
+      while (slots[i].label != UINT32_MAX && slots[i].label != label)
+        i = (i + 1) & (slots.size() - 1);
+      Slot &slot = slots[i];
+      if (slot.label == UINT32_MAX) {
+        slot.label = label;
+        touched.push_back(i);
+      }
+      slot.log_sum += arc->weight;
+      ++slot.count;
+    }
+
+    GraphNodeId best = current;
+    double best_value = -std::numeric_limits<double>::infinity();
+    double current_value = -std::numeric_limits<double>::infinity();
+    for (size_t i : touched) {
+      Slot &slot = slots[i];
+      const double value = lpa_combine(slot.count, slot.log_sum);
+      if (slot.label == current) current_value = value;
+      if (value > best_value) {
+        best_value = value;
+        best = slot.label;
+      }
+      slot = Slot{};
+    }
+    touched.clear();
+    return current_value >= best_value - LPA_SCORE_EPS ? current : best;
+  }
+};
+
+static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &labels,
+                                      const std::vector<size_t> &order) {
+  const size_t n = labels.size();
+  // Orient every edge along the original sweep order. Only earlier neighbours
+  // have a nonzero level when we visit v. No two vertices at one level are
+  // adjacent, and each vertex sees the same neighbour labels as in serial.
+  std::vector<GraphNodeId> level(n, 0);
+  size_t max_level = 0;
+  for (size_t v : order) {
+    if (csr.offsets[v] == csr.offsets[v + 1]) continue;
+    GraphNodeId predecessor = 0;
+    for (size_t e = csr.offsets[v]; e < csr.offsets[v + 1]; ++e)
+      predecessor = std::max(predecessor, level[csr.arcs[e].neighbor]);
+    level[v] = predecessor + 1;
+    max_level = std::max<size_t>(max_level, level[v]);
+  }
+
+  std::vector<size_t> offsets(max_level + 2, 0);
+  for (GraphNodeId k : level)
+    if (k != 0) ++offsets[size_t(k) + 1];
+  std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+  std::vector<GraphNodeId> vertices(offsets.back());
+  std::vector<size_t> cursor = offsets;
+  for (size_t v = 0; v < n; ++v)
+    if (level[v] != 0) vertices[cursor[level[v]]++] = v;
+
+  std::vector<FisherScores> scores(omp_get_num_threads());
+  std::vector<std::atomic<unsigned char>> active(n);
+  for (auto &flag : active) flag.store(1, std::memory_order_relaxed);
+  std::vector<unsigned char> frozen(n, 0);
+  const auto initial = labels;
+  // The serial cycle guard remembers the initial label and every assignment.
+  // Store the first departed non-initial label inline to avoid an allocation
+  // for vertices which change only once or twice.
+  std::vector<GraphNodeId> first_departed(n, UINT32_MAX);
+  std::vector<std::vector<GraphNodeId>> other_departed(n);
+  auto update = [&](GraphNodeId v, FisherScores &scratch, size_t &changed) {
+    if (frozen[v] || !active[v].load(std::memory_order_relaxed)) return;
+    active[v].store(0, std::memory_order_relaxed);
+    const auto *first = csr.arcs.data() + csr.offsets[v];
+    const auto *last = csr.arcs.data() + csr.offsets[v + 1];
+    const GraphNodeId previous = labels[v];
+    const GraphNodeId next = scratch.winner(first, last, labels, previous);
+    if (next == previous) return;
+
+    labels[v] = next;
+    ++changed;
+    auto &history = other_departed[v];
+    if (next == initial[v] || next == first_departed[v] ||
+        std::find(history.begin(), history.end(), next) != history.end()) {
+      frozen[v] = 1;
+    }
+    if (previous != initial[v]) {
+      if (first_departed[v] == UINT32_MAX)
+        first_departed[v] = previous;
+      else
+        history.push_back(previous);
+    }
+    // Independent vertices can wake the same neighbour. The level barriers
+    // publish label writes, so relaxed atomic stores suffice for the flags.
+    for (auto arc = first; arc != last; ++arc)
+      active[arc->neighbor].store(1, std::memory_order_relaxed);
+  };
+
+  // All resolutions already share one team. Synchronise only the tasks
+  // for the current level of this resolution. A task owns its local count
+  // and uses the executing worker's scratch, never a nested parallel team.
+  const size_t parallel_cutoff = std::max<size_t>(256, vertices.size() / 150);
+  size_t changed = vertices.size();
+  while (changed) {
+    if (changed < parallel_cutoff) {
+      changed = 0;
+      auto &scratch = scores[omp_get_thread_num()];
+      for (GraphNodeId v : vertices) update(v, scratch, changed);
+      continue;
+    }
+    std::atomic<size_t> moved{0};
+    constexpr size_t chunk = 256;
+    for (size_t k = 1; k <= max_level; ++k) {
+      const size_t last = offsets[k + 1];
+#pragma omp taskgroup
+      {
+        for (size_t start = offsets[k]; start < last; start += chunk) {
+          const size_t stop = std::min(last, start + chunk);
+#pragma omp task firstprivate(start, stop) shared(scores, vertices, update, moved)
+          {
+            size_t local = 0;
+            auto &scratch = scores[omp_get_thread_num()];
+            for (size_t i = start; i < stop; ++i) update(vertices[i], scratch, local);
+            if (local) moved.fetch_add(local, std::memory_order_relaxed);
+          }
+        }
+      }
+    }
+    changed = moved.load(std::memory_order_relaxed);
+  }
+}
+
 // Each resolution owns its labels and scores. The ordered sweep is shared
 // with the native path, including the same tie handling and cycle checks.
 static void rb_ordered_lpa(const Graph &g, std::vector<size_t> &membership,
@@ -379,6 +535,11 @@ static void rb_ordered_lpa(const Graph &g, std::vector<size_t> &membership,
                            const LpaCsr &lpa_csr, const std::vector<StoredDistance> &logsscr) {
   const size_t no_of_nodes = membership.size();
   const bool lpa_trace = getenv("RB_LPA_TRACE") != nullptr;
+  if (use_csr && g_lpa_score == LpaScore::Fisher && !lpa_trace && !g_lpa_prof &&
+      omp_in_parallel() && no_of_nodes >= 25000) {
+    propagate_fisher_in_order(lpa_csr, membership, node_order);
+    return;
+  }
   // Reusable dense per-cluster accumulators (cluster IDs ∈ [0, no_of_nodes)).
   // Replaces the per-node unordered_map<cluster,(score,count)> — no hashing and
   // no per-node allocation.  Only the `touched` clusters are reset each node.
