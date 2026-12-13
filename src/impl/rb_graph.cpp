@@ -2,17 +2,7 @@
 
 #include "rb_abundance_filter.h"
 #include "rb_winner_bytes.h"
-
-#if defined(RB_GRAPH_DISPATCH)
-#define RB_RANK8_TARGET __attribute__((target("avx512f,avx512bw,avx512vnni")))
-static bool rb_has_rank8() {
-  return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-         __builtin_cpu_supports("avx512vnni");
-}
-#elif defined(__AVX512VNNI__) && defined(__AVX512BW__)
-#define RB_RANK8_TARGET
-static bool rb_has_rank8() { return true; }
-#endif
+#include "rb_vnni.h"
 
 // ═══════════════════════════════════════════════════════════════════════════
 // build_similarity_graph  –  build edge list using KmerSketch Jaccard
@@ -278,6 +268,12 @@ static inline uint64_t lsh_band_hash(const uint32_t *w, uint32_t r) {
   return h;
 }
 
+// Every transposed group occupies exactly one cache line. Alignment matters
+// here because each block is streamed once per four query rows.
+struct alignas(64) Rank8Block {
+  int8_t values[64];
+};
+
 #ifdef RB_RANK8_TARGET
 // ── rank8 row filter ────────────────────────────────────────────────────────
 // Exact Spearman screen of contig i against j ∈ [j_begin, j_stop) using the
@@ -289,7 +285,7 @@ static inline uint64_t lsh_band_hash(const uint32_t *w, uint32_t r) {
 // j's inside the ±band sliver (decided by the caller with unit_dot_f) to
 // `band`.  Returns the number of pruned lanes (profiling only).
 struct Rank8Row {
-  const int8_t *blk_base;     // r8_blk.data()
+  const Rank8Block *blk_base;     // r8_blk.data()
   const uint32_t *rowu;       // (r8+128) packed groups of contig i
   const float *invn;          // r8_invn.data()
   const uint16_t *nzmask;     // r8_nzmask.data(), consulted only if !nz_i
@@ -319,18 +315,18 @@ static uint64_t rank8_row_filter(const Rank8Row &R, size_t j_begin,
     if (j0 + 16 > j_stop) valid &= (__mmask16)((1u << (j_stop - j0)) - 1u);
     if (!R.nz_i) valid &= (__mmask16)R.nzmask[b];
     if (!valid) continue;
-    const int8_t *blk = R.blk_base + b * (size_t)G * 64u;
+    const Rank8Block *blk = R.blk_base + b * G;
     __m512i a0 = _mm512_setzero_si512(), a1 = a0, a2 = a0, a3 = a0;
     int g = 0;
     for (; g + 4 <= G; g += 4) {
-      a0 = _mm512_dpbusd_epi32(a0, bc[g],     _mm512_loadu_si512((const void *)(blk + (size_t)g * 64u)));
-      a1 = _mm512_dpbusd_epi32(a1, bc[g + 1], _mm512_loadu_si512((const void *)(blk + (size_t)(g + 1) * 64u)));
-      a2 = _mm512_dpbusd_epi32(a2, bc[g + 2], _mm512_loadu_si512((const void *)(blk + (size_t)(g + 2) * 64u)));
-      a3 = _mm512_dpbusd_epi32(a3, bc[g + 3], _mm512_loadu_si512((const void *)(blk + (size_t)(g + 3) * 64u)));
+      a0 = _mm512_dpbusd_epi32(a0, bc[g],     _mm512_load_si512(blk + g));
+      a1 = _mm512_dpbusd_epi32(a1, bc[g + 1], _mm512_load_si512(blk + g + 1));
+      a2 = _mm512_dpbusd_epi32(a2, bc[g + 2], _mm512_load_si512(blk + g + 2));
+      a3 = _mm512_dpbusd_epi32(a3, bc[g + 3], _mm512_load_si512(blk + g + 3));
     }
-    if (g < G)     a0 = _mm512_dpbusd_epi32(a0, bc[g],     _mm512_loadu_si512((const void *)(blk + (size_t)g * 64u)));
-    if (g + 1 < G) a1 = _mm512_dpbusd_epi32(a1, bc[g + 1], _mm512_loadu_si512((const void *)(blk + (size_t)(g + 1) * 64u)));
-    if (g + 2 < G) a2 = _mm512_dpbusd_epi32(a2, bc[g + 2], _mm512_loadu_si512((const void *)(blk + (size_t)(g + 2) * 64u)));
+    if (g < G)     a0 = _mm512_dpbusd_epi32(a0, bc[g],     _mm512_load_si512(blk + g));
+    if (g + 1 < G) a1 = _mm512_dpbusd_epi32(a1, bc[g + 1], _mm512_load_si512(blk + g + 1));
+    if (g + 2 < G) a2 = _mm512_dpbusd_epi32(a2, bc[g + 2], _mm512_load_si512(blk + g + 2));
     const __m512i acc = _mm512_add_epi32(_mm512_add_epi32(a0, a1),
                                          _mm512_add_epi32(a2, a3));
     const __m512 rho = _mm512_mul_ps(
@@ -369,16 +365,19 @@ struct Rank8Matches {
 // as the single-row filter, including its band for a full-precision recheck.
 template <size_t groups>
 RB_RANK8_TARGET
-static void rank8_four_rows(const int8_t *blocks, const uint32_t *rows,
+static void rank8_four_rows(const Rank8Block *blocks, const uint32_t *rows,
                             const float *inv, size_t i, size_t begin, size_t end,
                             float lo, float hi, std::array<Rank8Matches, 4> &matches) {
   for (auto &m : matches) m.passed = m.uncertain = 0;
   for (size_t j = begin; j < end; j += 32) {
     __m512i left[4]{}, right[4]{};
-    const int8_t *base = blocks + (j / 16) * groups * 64;
+    const Rank8Block *base = blocks + (j / 16) * groups;
+#if defined(__GNUC__) && __GNUC__ >= 8 && !defined(__clang__)
+#pragma GCC unroll 4
+#endif
     for (size_t k = 0; k < groups; ++k) {
-      const __m512i a = _mm512_loadu_si512(base + k * 64);
-      const __m512i b = _mm512_loadu_si512(base + (groups + k) * 64);
+      const __m512i a = _mm512_load_si512(base + k);
+      const __m512i b = _mm512_load_si512(base + groups + k);
       for (size_t r = 0; r < 4; ++r) {
         const __m512i v = _mm512_set1_epi32(int(rows[(i + r) * groups + k]));
         left[r] = _mm512_dpbusd_epi32(left[r], v, a);
@@ -387,6 +386,10 @@ static void rank8_four_rows(const int8_t *blocks, const uint32_t *rows,
     }
     const __m512 inv0 = _mm512_loadu_ps(inv + j);
     const __m512 inv1 = _mm512_loadu_ps(inv + j + 16);
+    // Static indices keep all eight accumulators in registers on GCC.
+#if defined(__GNUC__) && __GNUC__ >= 8 && !defined(__clang__)
+#pragma GCC unroll 4
+#endif
     for (size_t r = 0; r < 4; ++r) {
       const __m512 scale = _mm512_set1_ps(inv[i + r]);
       const __m512 a = _mm512_mul_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(left[r]), inv0), scale);
@@ -463,10 +466,10 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   const uint32_t padding = complete ? uint32_t(64 * blocks - g_pmh_m) : 0;
 
   // Triangle pass: each unordered pair {i,j} is evaluated exactly once and used
-  // to update BOTH heaps[i] and heaps[j] (graph_sim is symmetric), halving the
+  // to update BOTH endpoints' heaps (graph_sim is symmetric), halving the
   // similarity computations vs the old full-N² scan.  Because every heap can now
-  // be touched by multiple threads, each row gets a lock + an atomic threshold:
-  // row_thresh[r] mirrors heaps[r].top() once the heap is full, so the common
+  // be touched by multiple threads, each row gets a lock and an atomic threshold.
+  // Each threshold mirrors its full heap's weakest entry, so the common
   // low-similarity candidate is rejected with a single relaxed atomic read and
   // never contends for the lock.  Correctness is re-verified inside the lock.
   // Reuse the threshold's packed order in the heap itself. For graph_sim's
@@ -514,12 +517,15 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
         // Dense rows normally reach the default cap. Avoid copying them
         // through the 32, 64 and 128 entry allocations, but let sparse
         // rows and unusually large limits grow incrementally.
-        size_t next = v.empty() ? 1 : v.size() + std::min(v.size(), limit - v.size());
+        size_t next = v.empty() ? std::min<size_t>(4, limit)
+                                : v.size() + std::min(v.size(), limit - v.size());
         if (v.size() >= 16 && limit <= 256) next = limit;
         v.reserve(next);
       }
       v.push_back(e);
-      std::push_heap(v.begin(), v.end(), CompareEdge32{});
+      // Before the first eviction all entries survive. Heapify once when
+      // the row fills. Sparse mutual rows go straight to the final ID sort.
+      if (v.size() == limit) std::make_heap(v.begin(), v.end(), CompareEdge32{});
     }
     void pop() {
       std::pop_heap(v.begin(), v.end(), CompareEdge32{});
@@ -543,7 +549,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       v[k] = e;
     }
   };
-  std::vector<Heap> heaps(nobs);
 
   // Per-row sync state (threshold + spinlock) co-located on its OWN cache line.
   // The triangle tiling makes every row r's heap a target for every thread that
@@ -573,6 +578,9 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   // are written together under the lock; both are monotonic so the relaxed reads
   // never reject a true winner.
   struct alignas(64) RowSync {
+    // A successful update already owns this line. Keep the vector metadata
+    // here as well so adjacent rows no longer share a mutable cache line.
+    Heap heap;
     std::atomic<float>    thresh_sv;
     std::atomic<uint64_t> thresh_key;
     std::atomic<uint8_t>  spin;
@@ -791,7 +799,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   // vectors and rank scaling. Recheck this band with the original dot.
   const float R8_BAND = (2.f * ABD_S + 16.f) * std::numeric_limits<float>::epsilon();
   size_t r8_G = 0;                    // sample groups of 4
-  std::vector<int8_t>  r8_blk;        // nblocks × G × 64 bytes (transposed)
+  std::vector<Rank8Block> r8_blk;        // nblocks × G × 64 bytes (transposed)
   std::vector<uint32_t> r8_row_u8;    // nobs × G packed (r8+128) bytes, broadcast source
   std::vector<float>   r8_invn;       // nobs: 1/sqrt(Σ r8²), 0 for constant rows
   std::vector<uint16_t> r8_nzmask;    // nblocks: lane l set iff g_anynz[16b+l]
@@ -831,7 +839,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       if (r8Requested && rb_has_rank8() && ABD_S >= 3 && ABD_S <= 128 && anynz_ok) {
         r8_G = ((size_t)ABD_S + 3u) / 4u;
         const size_t nblk = (nobs + 15u) / 16u;
-        r8_blk.assign(nblk * r8_G * 64u, (int8_t)0);
+        r8_blk.resize(nblk * r8_G);
         r8_row_u8.assign((size_t)nobs * r8_G, 0u);
         r8_invn.assign(nobs, 0.0f);
         r8_nzmask.assign(nblk, 0u);
@@ -839,7 +847,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
 #pragma omp parallel for num_threads(numThreads) schedule(static) \
     reduction(+ : bad)
         for (size_t b = 0; b < nblk; ++b) {
-          int8_t *blk = r8_blk.data() + b * r8_G * 64u;
+          Rank8Block *blk = r8_blk.data() + b * r8_G;
           uint16_t nzm = 0;
           for (size_t l = 0; l < 16; ++l) {
             const size_t r = b * 16u + l;
@@ -860,7 +868,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
               const int q = int(v);
               ss += (long long)q * q;
               sum += q;
-              blk[(size_t)(k >> 2) * 64u + l * 4u + (k & 3u)] = (int8_t)q;
+              blk[k >> 2].values[l * 4 + (k & 3u)] = (int8_t)q;
               rowu[k >> 2] |= (uint32_t)((uint8_t)(q + 128)) << (8u * (k & 3u));
             }
             if (!valid || sum != 0) ++bad;
@@ -878,12 +886,12 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
               "Abundance prefilter: exact int8 Spearman rank dot (4x32/1x16 VNNI, "
               "S=%u groups=%zu, %.1f MB)\n",
               ABD_S, r8_G,
-              (double)(r8_blk.size() + r8_row_u8.size() * 4 +
+              (double)(r8_blk.size() * sizeof(Rank8Block) + r8_row_u8.size() * 4 +
                        r8_invn.size() * 4) / 1048576.0);
         } else {
           verbose_message("Abundance prefilter: rank8 disabled (%d rows not "
                           "integer-centered ranks)\n", bad);
-          std::vector<int8_t>().swap(r8_blk);
+          std::vector<Rank8Block>().swap(r8_blk);
           std::vector<uint32_t>().swap(r8_row_u8);
           std::vector<float>().swap(r8_invn);
           std::vector<uint16_t>().swap(r8_nzmask);
@@ -1057,7 +1065,9 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
 
 #ifdef RB_RANK8_TARGET
   // Reuse bounded row scratch across all tiles assigned to a worker.
+  const auto batch_count = rb_winners::dense_batch(blocks, complete && !packed.empty());
   struct RankScratch {
+    std::vector<uint16_t> counts;
     std::array<Rank8Matches, 4> matches;
     std::vector<uint32_t> merged;
   };
@@ -1072,6 +1082,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     auto &matches = scratch[tid].matches;
     auto &r8_merge = scratch[tid].merged;
     if (use_rank8 && matches[0].pass.empty()) {
+      if (batch_count) scratch[tid].counts.resize(J_TILE);
       for (auto &m : matches) {
         m.pass.resize(J_TILE + 16);
         m.band.resize(J_TILE + 16);
@@ -1124,7 +1135,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
         } while (rs.spin.exchange(1, std::memory_order_acquire));
       }
       if (graphProfileOn) ++my_prof.lockAcquires;
-      Heap &h = heaps[r];
+      Heap &h = rs.heap;
       const Edge32 cand{ck};
       if (h.size() < (size_t)maxEdges) {
         h.push(cand, (size_t)maxEdges);
@@ -1309,7 +1320,26 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
                 _mm_prefetch(wr + 64, _MM_HINT_T0);
               }
             }
-            for (size_t q = 0; q < npass; ++q) process_pair(i, r8_pass[q]);
+            // The dense kernel returns raw counts, including matching padding.
+            // Feed positive scores to the same heaps in ascending j order.
+            if (batch_count) {
+              auto *counts = scratch[tid].counts.data();
+              batch_count(packed.data() + i * blocks, packed.data(), r8_pass.data(), npass, counts);
+              if (graphProfileOn) {
+                my_prof.similarityPairs += npass;
+                my_prof.byteFull += npass;
+              }
+              const float ti = rowsync[i].thresh_sv.load(std::memory_order_relaxed);
+              for (size_t q = 0; q < npass; ++q) {
+                const StoredDistance sv = pmh_count_scores[counts[q] - padding];
+                if (sv <= 0.f) continue;
+                const size_t j = r8_pass[q];
+                update_row(i, j, sv, ti);
+                update_row(j, i, sv, std::numeric_limits<float>::lowest());
+              }
+            } else {
+              for (size_t q = 0; q < npass; ++q) process_pair(i, r8_pass[q]);
+            }
           }
           continue;
         }
@@ -1526,9 +1556,8 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     fprintf(stderr, "[RB_TIMING] fusedD pair-pass: %.1f ms\n", ms);
   }
 
-  { std::vector<RowSync>().swap(rowsync); }
   std::vector<WinnerBlock>().swap(packed);
-  std::vector<int8_t>().swap(r8_blk);
+  std::vector<Rank8Block>().swap(r8_blk);
   std::vector<uint32_t>().swap(r8_row_u8);
 
   // Emit positive-similarity top-k candidates; no absolute PMH cutoff.
@@ -1542,8 +1571,11 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   if (!g_mutual_knn) {
     // Union k-NN (original): emit edge (i,j) if j ∈ top-k(i) OR i ∈ top-k(j)
     for (size_t i = 0; i < nobs; ++i) {
-      while (!heaps[i].empty()) {
-        auto e = heaps[i].top(); heaps[i].pop();
+      auto &heap = rowsync[i].heap;
+      if (heap.size() < (size_t)maxEdges)
+        std::make_heap(heap.v.begin(), heap.v.end(), CompareEdge32{});
+      while (!heap.empty()) {
+        auto e = heap.top(); heap.pop();
         size_t j   = e.id();
         StoredDistance sv = e.sv();
         if (sv <= 0.0f) continue;
@@ -1564,7 +1596,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     // pair pass. Membership remains a binary search over ascending ids.
 #pragma omp parallel for num_threads(numThreads) schedule(dynamic, 64)
     for (size_t i = 0; i < nobs; ++i) {
-      std::vector<Edge32> &row = heaps[i].v;
+      std::vector<Edge32> &row = rowsync[i].heap.v;
       row.erase(std::remove_if(row.begin(), row.end(),
                                [](const Edge32 &e) { return !(e.sv() > 0.0f); }),
                 row.end());
@@ -1582,11 +1614,11 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       auto &lf = tl_from[tid]; auto &lt = tl_to[tid]; auto &ls = tl_sv[tid];
 #pragma omp for schedule(dynamic, 64)
       for (size_t i = 0; i < nobs; ++i) {
-        const std::vector<Edge32> &row = heaps[i].v;
+        const std::vector<Edge32> &row = rowsync[i].heap.v;
         for (const Edge32 &nj : row) {
           const uint32_t j = nj.id();
           if ((size_t)j <= i) continue;          // emit each undirected pair once
-          const std::vector<Edge32> &rj = heaps[j].v; // is i a neighbor of j?
+          const std::vector<Edge32> &rj = rowsync[j].heap.v; // is i a neighbor of j?
           auto it = std::lower_bound(
               rj.begin(), rj.end(), (uint32_t)i,
               [](const Edge32 &p, uint32_t v) { return p.id() < v; });
@@ -1598,7 +1630,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     }
 
     // Release the heaps before allocating the final edge arrays.
-    std::vector<Heap>().swap(heaps);
+    std::vector<RowSync>().swap(rowsync);
     // (3) Concatenate per-thread edge lists (deterministic thread order).
     size_t total = 0;
     for (size_t t = 0; t < numThreads; ++t) total += tl_from[t].size();

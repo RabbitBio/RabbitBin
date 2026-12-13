@@ -51,6 +51,11 @@ def main():
         if dims == 46:
             # Full 4x32 rectangles, a diagonal and an unaligned final tile.
             checks.append((71.53318629591614, 4, 7, True))
+            # Dense winners and non-mutual emission include partly filled
+            # heaps, which are first heapified during emission.
+            dense = work / "dense.fa"
+            dense.write_text("".join(f">{name}\n{sequence}\n" for name in names))
+            checks.append((71.53318629591614, 3, 200, True))
         for cutoff, threads, edges, native in checks:
             outputs = []
             for batched in (False, True):
@@ -66,8 +71,12 @@ def main():
                                    RABBIT_LPA_LEGACY="1")
                 elif native:
                     run_env.update(RABBIT_ABD_RANK8="1", RABBIT_JTILE="128")
+                assembly = fasta
+                if native and edges == 200:
+                    assembly = dense
+                    run_env["RABBIT_MUTUAL_KNN"] = "0"
                 cmd = [binary if batched else baseline_binary,
-                       "bin", "--fasta", str(fasta), "--depth", str(depth),
+                       "bin", "--fasta", str(assembly), "--depth", str(depth),
                        "--output", str(prefix), "--seed", "42", "--threads", str(threads),
                        "--max-edges", str(edges), "--min-edge-score", str(cutoff),
                        "--min-bin-size", "5600", "--no-bin-fasta"]

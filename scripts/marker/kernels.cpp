@@ -101,11 +101,22 @@ extern "C" void rb_soft_moments(int64_t n, int d, int k, const float *x, const i
     float m = 0.f, oc = 0.f;
     double me = 0.;
     for (int64_t p = offsets[b]; p < offsets[b + 1]; ++p) {
+#if defined(__GNUC__) || defined(__clang__)
+      // Links are sequential, but feature rows can be far apart on either
+      // socket. Fetch the next rows while accumulating the current one.
+      if (p + 12 < offsets[b + 1]) {
+        const int64_t next = links[p + 12].row;
+        __builtin_prefetch(measurement + next, 0, 1);
+        for (int q = 0; q < d; q += 16)
+          __builtin_prefetch(x + next * d + q, 0, 1);
+      }
+#endif
       const int64_t i = links[p].row;
       const float w = links[p].weighted;
       m += w;
       oc += links[p].prob;
       me += double(w) * measurement[i];
+#pragma omp simd
       for (int q = 0; q < d; ++q) {
         const float v = x[i * d + q], sq = v * v;
         s[q] += w * v;

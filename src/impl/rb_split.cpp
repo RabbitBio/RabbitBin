@@ -1,4 +1,5 @@
 // RabbitBin module: rb_split.cpp
+#include "rb_recruit_screen.h"
 
 static void marker_guided_split(BinMap &cls) {
   if (marker_seed_file.empty()) return;
@@ -706,9 +707,16 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
   const double boundary_tpr = selected.tpr;
   const double boundary_fpr = selected.fpr;
 
+#ifdef RB_RANK8_TARGET
+  const rb_distance::RecruitScreen screen(depth_cores.sums.data(), coreDenom.data(),
+                                          samples, use_rank_profiles ? core_count : 0);
+#endif
   std::vector<int> assignments(candidate_count, -1);
   std::atomic<size_t> candidates{0};
   rb_tasks::ranges(candidate_count, numThreads, [&](size_t first, size_t last) {
+#ifdef RB_RANK8_TARGET
+    auto scratch = screen.scratch();
+#endif
     size_t tried = 0;
     std::vector<double> q(batch_size * samples);
     size_t rows[batch_size];
@@ -729,7 +737,13 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
       if (!count) break;
       tried += count;
       Choice choices[batch_size];
-      score_batch(q.data(), rows, count, core_count, choices);
+#ifdef RB_RANK8_TARGET
+      const bool screened = count == batch_size &&
+          screen.best(q.data(), depth_cores.sums.data(), coreDenom.data(), scratch, choices);
+#else
+      constexpr bool screened = false;
+#endif
+      if (!screened) score_batch(q.data(), rows, count, core_count, choices);
       for (size_t r = 0; r < count; ++r) {
         const auto &choice = choices[r];
         if (choice.core >= 0 && rb_recruit_confidence(choice.best, choice.second) >= boundary)

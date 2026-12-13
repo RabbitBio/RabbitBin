@@ -1,6 +1,7 @@
 // Sparse Gaussian fitting, held-out calibration and marker-compatible mergers.
 // The reference formulas are in scripts/marker/{fast_models,models}.py.
 #include "model.h"
+#include "nearest_screen.h"
 #include "../impl/rb_tasks.h"
 #include "kernels.h"
 #include <algorithm>
@@ -15,10 +16,6 @@
 #include <numeric>
 #include <stdexcept>
 #include <unordered_set>
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(RB_MARKER_NO_SIMD)
-#include <immintrin.h>
-#define RB_MARKER_AVX512
-#endif
 
 namespace rb_marker {
 using namespace std;
@@ -260,9 +257,15 @@ struct Nearest {
     auto measure = distances;
 #ifdef RB_MARKER_AVX512
     if (__builtin_cpu_supports("avx512f")) measure = distances512;
+    static_assert(queries == NearestScreen::batch && lanes == NearestScreen::width);
+    const NearestScreen screen(centers.data(), active.size(), d);
 #endif
     rb_tasks::ranges((rows.size() + queries - 1) / queries, threads, [&](size_t start, size_t end) {
       vector<float> query(queries * d);
+#ifdef RB_MARKER_AVX512
+      vector<float> scratch(screen.scratch_size());
+      vector<uint32_t> masks(scratch.size() / lanes);
+#endif
       for (int t = int(start * queries); t < int(end * queries); t += queries) {
         int count = min<int>(queries, rows.size() - t);
         // Keep the insertion lists local while scanning all centres.
@@ -276,34 +279,55 @@ struct Nearest {
           for (int j = 0; j < d; ++j)
             query[r * d + j] = src[j] / scale[j];
         }
-        for (int b = 0; b < blocks; ++b) {
-          alignas(64) float dist[queries * lanes];
-          float limit[queries] = {};
-          for (int r = 0; r < count; ++r) limit[r] = best[r][k - 1];
-          uint32_t passed[queries];
-          measure(&centers[size_t(b) * lanes * d], query.data(), d, limit, dist, passed);
-          const int size = min<int>(lanes, active.size() - b * lanes);
-          const uint32_t valid = ~uint32_t(0) >> (lanes - size);
-          for (int r = 0; r < count; ++r) {
-            auto *indices = nearest[r];
-            uint32_t bits = passed[r] & valid;
-            while (bits) {
-              const int u = __builtin_ctz(bits);
-              bits &= bits - 1;
-              float v = dist[r * lanes + u];
-              if (v >= best[r][k - 1])
-                continue;
-              // A NaN breaks monotonicity. Resume the scalar scan for
-              // every subsequent lane, even those above the old cutoff.
-              if (std::isnan(v)) bits = valid & (~uint32_t(1) << u);
-              int a = k - 1;
-              while (a && v < best[r][a - 1]) {
-                best[r][a] = best[r][a - 1];
-                indices[a] = indices[a - 1];
-                --a;
+        auto insert = [&](int r, int c, float v) {
+          auto *indices = nearest[r];
+          int a = k - 1;
+          while (a && v < best[r][a - 1]) {
+            best[r][a] = best[r][a - 1];
+            indices[a] = indices[a - 1];
+            --a;
+          }
+          best[r][a] = v;
+          indices[a] = active[c];
+        };
+#ifdef RB_MARKER_AVX512
+        if (!scratch.empty() && count == queries && k <= 8 &&
+            screen.candidates(centers.data(), query.data(), scratch.data(), masks.data())) {
+          for (int r = 0; r < queries; ++r) {
+            for (int b = 0; b < blocks; ++b) {
+              uint32_t bits = masks[r * blocks + b];
+              while (bits) {
+                const int c = b * lanes + __builtin_ctz(bits);
+                bits &= bits - 1;
+                const float v = screen.distance(c, query.data() + r * d);
+                if (v < best[r][k - 1]) insert(r, c, v);
               }
-              best[r][a] = v;
-              indices[a] = active[b * lanes + u];
+            }
+          }
+        } else
+#endif
+        {
+          for (int b = 0; b < blocks; ++b) {
+            alignas(64) float dist[queries * lanes];
+            float limit[queries] = {};
+            for (int r = 0; r < count; ++r) limit[r] = best[r][k - 1];
+            uint32_t passed[queries];
+            measure(&centers[size_t(b) * lanes * d], query.data(), d, limit, dist, passed);
+            const int size = min<int>(lanes, active.size() - b * lanes);
+            const uint32_t valid = ~uint32_t(0) >> (lanes - size);
+            for (int r = 0; r < count; ++r) {
+              uint32_t bits = passed[r] & valid;
+              while (bits) {
+                const int u = __builtin_ctz(bits);
+                bits &= bits - 1;
+                float v = dist[r * lanes + u];
+                if (v >= best[r][k - 1])
+                  continue;
+                // A NaN breaks monotonicity. Resume the scalar scan for
+                // every subsequent lane, even those above the old cutoff.
+                if (std::isnan(v)) bits = valid & (~uint32_t(1) << u);
+                insert(r, b * lanes + u, v);
+              }
             }
           }
         }

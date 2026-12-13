@@ -1,5 +1,8 @@
 // Small numerical regression checks independent of the CAMI datasets.
 #include "src/marker/model.h"
+#include "src/marker/nearest_screen.h"
+#include <algorithm>
+#include <random>
 #include "src/impl/rb_tasks.h"
 #include "scripts/marker/kernels.h"
 #include <atomic>
@@ -209,7 +212,75 @@ static void check_compact_scores(Model m) {
   if (actual != expected) throw std::runtime_error("compact marker scores changed");
 }
 
+#ifdef RB_MARKER_AVX512
+static void check_nearest_screen() {
+  if (!__builtin_cpu_supports("avx512f")) return;
+  std::mt19937 rng(7472);
+  std::normal_distribution<float> random;
+  constexpr int batch = NearestScreen::batch, width = NearestScreen::width;
+  for (int n : {257, 512, 2365}) {
+    const int blocks = (n + width - 1) / width;
+    for (int d : {8, 23, 32, 55, 128}) {
+      std::vector<float> packed(blocks * width * d), x(batch * d);
+      for (float &v : x) v = random(rng);
+      auto value = [&](int c, int j) -> float & {
+        return packed[(c / width * d + j) * width + c % width];
+      };
+      for (int c = 0; c < n; ++c)
+        for (int j = 0; j < d; ++j) value(c, j) = random(rng);
+      // Exact ties and an almost equal contender in the final block.
+      for (int c : {0, 32, 55, 68, 72, 85, 96, 120, 151, n - 1})
+        for (int j = 0; j < d; ++j) value(c, j) = x[j];
+      value(32, 1) = std::nextafter(x[1], 2.f);
+      for (int j = 0; j < d; ++j) value(n - 2, j) = x[d + j];
+
+      NearestScreen screen(packed.data(), n, d);
+      std::vector<float> scores(screen.scratch_size());
+      std::vector<uint32_t> masks(batch * blocks);
+      if (scores.empty() ||
+          !screen.candidates(packed.data(), x.data(), scores.data(), masks.data()))
+        throw std::runtime_error("unexpected nearest screen fallback");
+      for (int r = 0; r < batch; ++r) {
+        std::vector<std::pair<float, int>> ref, kept;
+        for (int c = 0; c < blocks * width; ++c) {
+          const bool hit = (masks[r * blocks + c / width] >> (c % width)) & 1;
+          if (c >= n) {
+            if (hit) throw std::runtime_error("nearest screen returned padding");
+            continue;
+          }
+          float sum = 0;
+          for (int j = 0; j < d; ++j) {
+            const float delta = value(c, j) - x[r * d + j];
+            sum += delta * delta;
+          }
+          ref.emplace_back(sum, c);
+          if (hit) kept.emplace_back(screen.distance(c, x.data() + r * d), c);
+        }
+        std::sort(ref.begin(), ref.end());
+        std::sort(kept.begin(), kept.end());
+        if (kept.size() < 8 || !std::equal(ref.begin(), ref.begin() + 8, kept.begin()))
+          throw std::runtime_error("nearest screen lost a contender or changed a tie");
+      }
+      x[0] = std::numeric_limits<float>::quiet_NaN();
+      if (screen.candidates(packed.data(), x.data(), scores.data(), masks.data()))
+        throw std::runtime_error("nonfinite query must fall back");
+      value(10, 0) = std::numeric_limits<float>::infinity();
+      if (NearestScreen(packed.data(), n, d).scratch_size())
+        throw std::runtime_error("nonfinite centre must fall back");
+      std::fill(packed.begin(), packed.end(), 1.f);
+      std::fill(x.begin(), x.end(), 1.f);
+      NearestScreen ties(packed.data(), n, d);
+      if (ties.candidates(packed.data(), x.data(), scores.data(), masks.data()))
+        throw std::runtime_error("dense ties must fall back");
+    }
+  }
+}
+#endif
+
 int main() {
+#ifdef RB_MARKER_AVX512
+  check_nearest_screen();
+#endif
   check_shared_workers();
   check_moments();
   check_composition();

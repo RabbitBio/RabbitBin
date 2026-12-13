@@ -7,7 +7,7 @@ int main() {
   using namespace rb_winners;
   std::mt19937 rng(43);
   const size_t rows = 11;
-  for (size_t width : {1, 63, 64, 65, 500, 512, 2048}) {
+  for (size_t width : {1, 63, 64, 65, 448, 449, 500, 512, 513, 2048}) {
     const size_t blocks = (width + 63) / 64;
     for (bool dense : {false, true}) {
       std::vector<uint16_t> input(width * rows);
@@ -18,7 +18,19 @@ int main() {
       auto codes = pack_winner_bytes(input, rows, width, complete);
       if (complete != dense || codes.size() != rows * blocks)
         throw std::runtime_error("wrong winner packing");
+      auto batch = dense_batch(blocks, dense);
+      if (batch && (blocks != 8 || !dense))
+        throw std::runtime_error("invalid batch selection");
       for (size_t i = 0; i < rows; ++i) {
+        if (batch) {
+          uint32_t order[] = {7, 3, 9, 1, 10, 3, 0};
+          uint16_t counts[7]{};
+          const auto *left = codes.data() + i * blocks;
+          batch(left, codes.data(), order, 7, counts);
+          for (size_t t = 0; t < 7; ++t)
+            if (counts[t] != count_bytes<true>(left, codes.data() + order[t] * blocks, blocks))
+              throw std::runtime_error("batched winner count changed");
+        }
         for (size_t j = i; j < rows; ++j) {
           const auto *a = codes.data() + i * blocks, *b = codes.data() + j * blocks;
           uint32_t expected = dense ? uint32_t(blocks * 64 - width) : 0;

@@ -84,6 +84,42 @@ inline uint32_t count_bytes512(const WinnerBlock *a, const WinnerBlock *b, size_
 }
 #endif
 
+using DenseBatch = void (*)(const WinnerBlock *, const WinnerBlock *, const uint32_t *,
+                            size_t, uint16_t *);
+
+#if defined(RB_GRAPH_DISPATCH) || defined(__AVX512BW__)
+// The common 449..512-register dense row fits in eight vectors. Load the
+// left row once for all the survivors of an abundance tile. Keep the same
+// padding convention as the single-pair counter.
+#ifdef RB_GRAPH_DISPATCH
+__attribute__((target("avx512f,avx512bw,popcnt")))
+#endif
+inline void dense_batch512(const WinnerBlock *left, const WinnerBlock *base, const uint32_t *ids,
+                           size_t n, uint16_t *out) {
+  __m512i a[8];
+  for (size_t k = 0; k < 8; ++k) a[k] = _mm512_load_si512(left + k);
+  for (size_t i = 0; i < n; ++i) {
+    const auto *right = base + size_t(ids[i]) * 8;
+    unsigned count = 0;
+    for (size_t k = 0; k < 8; ++k)
+      count += __builtin_popcountll(_mm512_cmpeq_epi8_mask(a[k], _mm512_load_si512(right + k)));
+    out[i] = uint16_t(count);
+  }
+}
+#endif
+
+inline DenseBatch dense_batch(size_t blocks, bool dense) {
+  if (blocks != 8 || !dense) return nullptr;
+#ifdef RB_GRAPH_DISPATCH
+  if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+      __builtin_cpu_supports("popcnt"))
+    return dense_batch512;
+#elif defined(__AVX512BW__)
+  return dense_batch512;
+#endif
+  return nullptr;
+}
+
 // Choose once per graph. Never execute a specialized function on an
 // unsupported CPU, including when the executable was built elsewhere.
 inline Counter counter(bool dense) {

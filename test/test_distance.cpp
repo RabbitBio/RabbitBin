@@ -1,4 +1,5 @@
 #include "src/impl/rb_distance.h"
+#include "src/impl/rb_recruit_screen.h"
 
 #include <algorithm>
 #include <cmath>
@@ -72,8 +73,69 @@ static void check_scores() {
   }
 }
 
+#ifdef RB_RANK8_TARGET
+static void check_recruit_screen() {
+  using namespace rb_distance;
+  if (!rb_has_rank8()) return;
+  std::mt19937 rng(5843);
+  std::normal_distribution<double> random;
+  for (size_t d : {8, 23, 46, 65, 128}) {
+    for (size_t n : {256, 257, 270, 513, 2398}) {
+      std::vector<double> x(queries * d), sums(n * d), packed(n * d), denom(n);
+      for (double &v : x) v = random(rng);
+      for (size_t r = 0; r < queries; ++r) {
+        double ss = 0;
+        for (size_t j = 0; j < d; ++j) ss += x[r * d + j] * x[r * d + j];
+        for (size_t j = 0; j < d; ++j) x[r * d + j] /= std::sqrt(ss);
+      }
+      for (double &v : sums) v = random(rng);
+      // Equal scores in different tiles, a near tie on a quantization
+      // boundary, and a winner in the final partial tile.
+      std::copy_n(x.data(), d, sums.data() + 3 * d);
+      std::copy_n(x.data(), d, sums.data() + 87 * d);
+      std::copy_n(x.data() + d, d, sums.data() + 4 * d);
+      std::copy_n(x.data() + d, d, sums.data() + 55 * d);
+      sums[4 * d + 1] += 1.e-6;
+      std::copy_n(x.data() + 2 * d, d, sums.data() + (n - 1) * d);
+      for (size_t c = 0; c < n; ++c) {
+        for (size_t j = 0; j < d; ++j) {
+          double v = sums[c * d + j];
+          packed[offset(c, j, d, n)] = v;
+          denom[c] += v * v;
+        }
+        denom[c] = c % 19 == 0 ? 0. : std::sqrt(denom[c]);
+      }
+      for (int sparse : {0, 1}) {
+        // An empty half of the screen cannot supply a runner-up.
+        if (sparse)
+          for (size_t c = 0; c < n; ++c)
+            if (c % 32 >= 16) denom[c] = 0.;
+        RecruitScreen screen(sums.data(), denom.data(), d, n);
+        auto scratch = screen.scratch();
+        Choice fast[queries], ref[queries];
+        best_batch(x.data(), packed.data(), denom.data(), d, n, n, ref);
+        const bool screened = screen.best(x.data(), sums.data(), denom.data(), scratch, fast);
+        if (screened == bool(sparse))
+          throw std::runtime_error("unexpected recruitment screen selection");
+        if (!screened) continue;
+        for (size_t r = 0; r < queries; ++r)
+          if (fast[r].core != ref[r].core || fast[r].best != ref[r].best ||
+              fast[r].second != ref[r].second)
+            throw std::runtime_error("recruitment screen changed top two");
+        std::vector<double> zero(queries * d);
+        if (screen.best(zero.data(), sums.data(), denom.data(), scratch, fast))
+          throw std::runtime_error("unnormalized queries must use original dot");
+      }
+    }
+  }
+}
+#endif
+
 int main() {
   check_scores();
+#ifdef RB_RANK8_TARGET
+  check_recruit_screen();
+#endif
 #ifdef RB_DISTANCE_DISPATCH
   if (!__builtin_cpu_supports("avx2"))
     return 0;
