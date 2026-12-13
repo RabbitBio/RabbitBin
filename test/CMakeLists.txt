@@ -155,3 +155,11 @@ add_test(NAME test_threads COMMAND test_threads
          WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/test-threads)
 set_tests_properties(test_threads PROPERTIES ENVIRONMENT
                      "OMP_THREAD_LIMIT=3;OMP_NUM_THREADS=1;OMP_DYNAMIC=true")
+
+add_executable(test_winner_bytes test_winner_bytes.cpp)
+target_link_libraries(test_winner_bytes PRIVATE OpenMP::OpenMP_CXX)
+if(RB_GRAPH_DISPATCH)
+  target_compile_definitions(test_winner_bytes PRIVATE RB_GRAPH_DISPATCH)
+endif()
+add_test(NAME test_winner_bytes COMMAND test_winner_bytes)
+set_tests_properties(test_winner_bytes PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=3")

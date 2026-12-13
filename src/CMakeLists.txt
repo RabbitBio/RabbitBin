@@ -111,6 +111,21 @@ if(RABBITBIN_ENABLE_MAP AND HTSlib_FOUND)
 endif()
 
 add_executable(rabbitbin ${RABBITBIN_SRC})
+# Keep a portable binary. Compile the existing vector kernels separately
+# only when the compiler can isolate them and check support at runtime.
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles([=[
+  #include <immintrin.h>
+  __attribute__((target("avx512f,avx512bw,avx512vnni")))
+  __m512i dot(__m512i x) { return _mm512_dpbusd_epi32(x, x, x); }
+  int main() {
+    return __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512bw")
+        && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("popcnt");
+  }
+]=] RB_GRAPH_DISPATCH)
+if(RB_GRAPH_DISPATCH)
+  target_compile_definitions(rabbitbin PRIVATE RB_GRAPH_DISPATCH)
+endif()
 if(NOT "${EXTRA_DEPENDENCIES}" STREQUAL "")
   add_dependencies(rabbitbin ${EXTRA_DEPENDENCIES})
 endif()
