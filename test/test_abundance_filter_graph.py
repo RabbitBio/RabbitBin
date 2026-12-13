@@ -60,7 +60,10 @@ def main():
                 dump = work / f"{label}.edges.tsv"
                 run_env = dict(env, RB_PAIR_DUMP=str(dump))
                 if not batched:
-                    run_env.update(RABBIT_NO_ABD_BATCH="1", RABBIT_COMP_EE_STEP="128")
+                    # Reference both standalone and multi-resolution sweeps
+                    # against the original serial update order.
+                    run_env.update(RABBIT_NO_ABD_BATCH="1", RABBIT_COMP_EE_STEP="128",
+                                   RABBIT_LPA_LEGACY="1")
                 elif native:
                     run_env.update(RABBIT_ABD_RANK8="1", RABBIT_JTILE="128")
                 cmd = [binary if batched else baseline_binary,
@@ -72,8 +75,6 @@ def main():
                     candidates = work / (label + "-candidates")
                     candidates.mkdir(exist_ok=True)
                     cmd += ["--export-candidates", str(candidates)]
-                    if not batched:
-                        run_env["RABBIT_LPA_LEGACY"] = "1"
                 result = subprocess.run(cmd, env=run_env, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT,
                                         universal_newlines=True, timeout=90)

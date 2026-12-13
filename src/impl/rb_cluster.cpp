@@ -494,7 +494,7 @@ static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &la
       active[arc->neighbor].store(1, std::memory_order_relaxed);
   };
 
-  // All resolutions already share one team. Synchronise only the tasks
+  // All resolutions share one team. Synchronise only the tasks
   // for the current level of this resolution. A task owns its local count
   // and uses the executing worker's scratch, never a nested parallel team.
   const size_t parallel_cutoff = std::max<size_t>(256, vertices.size() / 150);
@@ -536,8 +536,12 @@ static void rb_ordered_lpa(const Graph &g, std::vector<size_t> &membership,
   const size_t no_of_nodes = membership.size();
   const bool lpa_trace = getenv("RB_LPA_TRACE") != nullptr;
   if (use_csr && g_lpa_score == LpaScore::Fisher && !lpa_trace && !g_lpa_prof &&
-      omp_in_parallel() && no_of_nodes >= 25000) {
-    propagate_fisher_in_order(lpa_csr, membership, node_order);
+      no_of_nodes >= 25000 && numThreads > 1) {
+    // Candidate sweeps already run on the shared team. Standalone binning
+    // can use the same independent level sets without a nested team.
+    auto sweep = [&] { propagate_fisher_in_order(lpa_csr, membership, node_order); };
+    if (omp_in_parallel()) sweep();
+    else rb_tasks::run(numThreads, sweep);
     return;
   }
   // Reusable dense per-cluster accumulators (cluster IDs ∈ [0, no_of_nodes)).
