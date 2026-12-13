@@ -186,12 +186,36 @@ static Model example() {
   return m;
 }
 
+static void check_compact_scores(Model m) {
+  constexpr int width = 3;
+  Labels ids;
+  for (int i = 0; i < m.n; ++i) {
+    m.lengths[i] += 131 * i;
+    ids.insert(ids.end(), {i % 2, -1, 1 - i % 2});
+  }
+  std::vector<float> variance(2 * m.d, .5f), full(ids.size());
+  rb_score(m.n, m.d, width, m.x.data(), m.lengths.data(), ids.data(), m.x.data(),
+           variance.data(), m.noise.data(), 1, 1, 1, full.data());
+  Labels rows{7, 0, 4, 9, 1}, compact_ids;
+  std::vector<float> expected;
+  for (int i : rows) {
+    compact_ids.insert(compact_ids.end(), &ids[i * width], &ids[i * width] + width);
+    expected.insert(expected.end(), &full[i * width], &full[i * width] + width);
+  }
+  std::vector<float> actual(expected.size());
+  rb_score_rows(rows.size(), m.d, width, rows.data(), m.x.data(), m.lengths.data(),
+                compact_ids.data(), m.x.data(), variance.data(), m.noise.data(),
+                1, 1, 3, actual.data());
+  if (actual != expected) throw std::runtime_error("compact marker scores changed");
+}
+
 int main() {
   check_shared_workers();
   check_moments();
   check_composition();
   check_selection();
   Model m = example();
+  check_compact_scores(m);
   Labels cores{0, 1, 0, 1, 0, 1, 0, 1, -1, -1};
   Labels expected{0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
   Labels rejected(m.n, -1);

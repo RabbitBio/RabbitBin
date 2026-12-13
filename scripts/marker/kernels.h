@@ -17,6 +17,12 @@ extern "C" void rb_score(int64_t n, int d, int k, const float *x, const uint64_t
                          const int32_t *candidates, const float *means, const float *intrinsic,
                          const float *noise, int balanced, int length_noise, int threads,
                          float *scores);
+// Candidates and scores are dense in query order. Only the input features
+// and lengths need an optional mapping to the original assembly rows.
+void rb_score_rows(int64_t n, int d, int k, const int32_t *rows, const float *x,
+                   const uint64_t *lengths, const int32_t *candidates, const float *means,
+                   const float *intrinsic, const float *noise, int balanced, int length_noise,
+                   int threads, float *scores);
 extern "C" int rb_select(int n, int partitions, const int32_t *labels, const uint64_t *lengths,
                          const uint8_t *markers, int64_t min_bp, int32_t *assigned,
                          int32_t *provenance, int32_t *candidate_count);

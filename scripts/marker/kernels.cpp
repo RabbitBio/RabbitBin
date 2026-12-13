@@ -182,17 +182,26 @@ extern "C" void rb_score(int64_t n, int d, int k, const float *x, const uint64_t
                          const int32_t *candidates, const float *means, const float *intrinsic,
                          const float *noise, int balanced, int length_noise, int threads,
                          float *scores) {
+  rb_score_rows(n, d, k, nullptr, x, lengths, candidates, means, intrinsic, noise, balanced,
+                length_noise, threads, scores);
+}
+
+void rb_score_rows(int64_t n, int d, int k, const int32_t *rows, const float *x,
+                   const uint64_t *lengths, const int32_t *candidates, const float *means,
+                   const float *intrinsic, const float *noise, int balanced, int length_noise,
+                   int threads, float *scores) {
 #ifdef RB_VECTOR_LOG
   const bool vector_log = __builtin_cpu_supports("avx2");
 #endif
   rb_tasks::ranges(n, threads, [&](size_t first, size_t last) {
     std::vector<double> terms(d);
-    for (int64_t i = first; i < int64_t(last); ++i) {
+    for (int64_t r = first; r < int64_t(last); ++r) {
+      const int64_t i = rows ? rows[r] : r;
       const double measurement = length_noise ? 2500. / lengths[i] : 1.;
       for (int j = 0; j < k; ++j) {
-        const int label = candidates[i * k + j];
+        const int label = candidates[r * k + j];
         if (label < 0) {
-          scores[i * k + j] = -std::numeric_limits<float>::infinity();
+          scores[r * k + j] = -std::numeric_limits<float>::infinity();
           continue;
         }
         double comp = 0., coverage = 0.;
@@ -214,7 +223,7 @@ extern "C" void rb_score(int64_t n, int d, int k, const float *x, const uint64_t
           comp += terms[t];
         for (int t = 32; t < d; ++t)
           coverage += terms[t];
-        scores[i * k + j] = balanced ? 16. * (comp / 32. + coverage / (d - 32)) : comp + coverage;
+        scores[r * k + j] = balanced ? 16. * (comp / 32. + coverage / (d - 32)) : comp + coverage;
       }
     }
   });
