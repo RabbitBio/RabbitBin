@@ -19,6 +19,7 @@
 #include <htslib/thread_pool.h>
 
 #include "rb_map_cli.h"
+#include "impl/rb_threads.h"
 
 static void bai_usage() {
   fprintf(stderr,
@@ -26,7 +27,7 @@ static void bai_usage() {
       "Usage: rabbitbin bai [options] <in.sorted.bam>\n\n"
       "Options:\n"
       "  -o, --out FILE   Output index path (default: <in.bam>.bai)\n"
-      "  -t, --threads N  BGZF decompression threads (default: 4)\n"
+      "  -t, --threads N  BGZF decompression threads (default: all available CPUs)\n"
       "  -h, --help       Show this help\n\n"
       "The BAM must be coordinate-sorted. Output is equivalent to "
       "`samtools index`.\n");
@@ -34,7 +35,7 @@ static void bai_usage() {
 
 int rb_cmd_bai(int ac, char *av[]) {
   std::string in_path, out_path;
-  int threads = 4;
+  int threads = 0;
 
   static const struct option longopts[] = {
       {"out", required_argument, 0, 'o'},
@@ -60,7 +61,7 @@ int rb_cmd_bai(int ac, char *av[]) {
     return 1;
   }
   if (out_path.empty()) out_path = in_path + ".bai";
-  if (threads < 1) threads = 1;
+  threads = rb_threads::configure(std::max(0, threads));
 
   fprintf(stderr, "[rabbitbin bai] indexing %s -> %s (%d threads)\n",
           in_path.c_str(), out_path.c_str(), threads);

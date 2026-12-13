@@ -454,7 +454,7 @@ static int rb_cmd_qc(int ac, char *av[]) {
       ("hq-contamination", po::value<double>(&hq_cont)->default_value(5.0), "HQ contamination threshold (%)")
       ("mq-completeness", po::value<double>(&mq_comp)->default_value(50.0), "MQ completeness threshold (%)")
       ("mq-contamination", po::value<double>(&mq_cont)->default_value(10.0), "MQ contamination threshold (%)")
-      ("threads,t", po::value<size_t>(&threads)->default_value(0), "Threads (0=all online CPUs)")
+      ("threads,t", po::value<size_t>(&threads)->default_value(0), "Threads (0=all available CPUs)")
       ("quiet,q", po::value<bool>(&quiet_qc)->zero_tokens(), "Only print the summary");
 
   po::variables_map vm;
@@ -474,10 +474,7 @@ static int rb_cmd_qc(int ac, char *av[]) {
     return vm.count("help") ? 0 : 1;
   }
 
-  long onln = sysconf(_SC_NPROCESSORS_ONLN);
-  size_t hw = (onln > 0) ? (size_t)onln : 1;
-  if (threads == 0) threads = hw; else threads = std::min(threads, hw);
-  omp_set_num_threads((int)threads);
+  threads = rb_threads::configure(threads);
 
   auto t_start = std::chrono::steady_clock::now();
   auto secs = [&](std::chrono::steady_clock::time_point a) {
@@ -780,7 +777,7 @@ static int rb_cmd_refine(int ac, char *av[]) {
       ("min-completeness", po::value<double>(&min_comp)->default_value(50.0), "Keep consensus bins with completeness >= this (%)")
       ("max-contamination", po::value<double>(&max_cont)->default_value(10.0), "Keep consensus bins with contamination <= this (%)")
       ("contamination-weight", po::value<double>(&cont_weight)->default_value(5.0), "Ranking score = completeness - weight*contamination")
-      ("threads,t", po::value<size_t>(&threads)->default_value(0), "Threads (0=all online CPUs)")
+      ("threads,t", po::value<size_t>(&threads)->default_value(0), "Threads (0=all available CPUs)")
       ("quiet,q", po::value<bool>(&quiet_r)->zero_tokens(), "Only print the summary");
 
   po::variables_map vm;
@@ -795,10 +792,7 @@ static int rb_cmd_refine(int ac, char *av[]) {
     return vm.count("help") ? 0 : 1;
   }
 
-  long onln = sysconf(_SC_NPROCESSORS_ONLN);
-  size_t hw = (onln > 0) ? (size_t)onln : 1;
-  if (threads == 0) threads = hw; else threads = std::min(threads, hw);
-  omp_set_num_threads((int)threads);
+  threads = rb_threads::configure(threads);
   auto t0 = std::chrono::steady_clock::now();
   auto secs = [&](std::chrono::steady_clock::time_point a) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();

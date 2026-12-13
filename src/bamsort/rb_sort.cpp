@@ -37,6 +37,7 @@
 #include <htslib/hts.h>
 
 #include "rb_map_cli.h"
+#include "impl/rb_threads.h"
 #include "rb_bam_sort.h"
 
 static void sort_usage() {
@@ -46,7 +47,7 @@ static void sort_usage() {
       "       rabbitbin bwa ... | rabbitbin sortbam -o out.sorted.bam -\n\n"
       "Options:\n"
       "  -o, --out FILE     Output sorted BAM (default: stdout)\n"
-      "  -t, --threads N    BGZF read+write threads (default: 8)\n"
+      "  -t, --threads N    BGZF read+write threads (default: all available CPUs)\n"
       "  -l, --level N      Output compression level 0-9 (default: 6)\n"
       "      --write-index  Also write <out>.bai (output must be a file)\n"
       "  -h, --help         Show this help\n\n"
@@ -294,7 +295,7 @@ int rb_write_sorted_bam(sam_hdr_t *hdr, std::vector<bam1_t *> &recs,
 
 int rb_cmd_sortbam(int ac, char *av[]) {
   std::string in_path, out_path;
-  int threads = 8, level = 6;
+  int threads = 0, level = 6;
   bool write_index = false;
 
   enum { OPT_WRITE_INDEX = 1000 };
@@ -319,7 +320,7 @@ int rb_cmd_sortbam(int ac, char *av[]) {
   }
   if (optind < ac) in_path = av[optind];
   if (in_path.empty()) in_path = "-";  // read BAM from stdin
-  if (threads < 1) threads = 1;
+  threads = rb_threads::configure(std::max(0, threads));
 
   fprintf(stderr, "[rabbitbin sortbam] reading %s (%d threads)\n",
           in_path.c_str(), threads);

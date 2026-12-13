@@ -25,6 +25,10 @@ add_test(NAME test_bam_aux COMMAND test_bam_aux)
 
 find_package(Python3 3.6 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME test_cpu_affinity COMMAND ${Python3_EXECUTABLE}
+             ${CMAKE_CURRENT_SOURCE_DIR}/test_cpu_affinity.py $<TARGET_FILE:rabbitbin>)
+  endif()
   add_test(NAME test_candidates
            COMMAND ${Python3_EXECUTABLE}
                    ${CMAKE_CURRENT_SOURCE_DIR}/test_candidates.py
@@ -142,3 +146,12 @@ if(RABBITBIN_NATIVE_ARCH AND COMPILER_SUPPORTS_MARCH_NATIVE)
   target_compile_options(test_distance PRIVATE -march=native)
 endif()
 add_test(NAME test_distance COMMAND test_distance)
+
+find_package(OpenMP REQUIRED COMPONENTS CXX)
+add_executable(test_threads test_threads.cpp)
+target_link_libraries(test_threads PRIVATE OpenMP::OpenMP_CXX)
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/test-threads/job/step)
+add_test(NAME test_threads COMMAND test_threads
+         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/test-threads)
+set_tests_properties(test_threads PROPERTIES ENVIRONMENT
+                     "OMP_THREAD_LIMIT=3;OMP_NUM_THREADS=1;OMP_DYNAMIC=true")

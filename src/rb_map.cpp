@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include <omp.h>
+#include "impl/rb_threads.h"
 
 #include <htslib/sam.h>
 
@@ -69,7 +70,7 @@ void map_usage() {
       "                     Each non-empty/non-# line is TAB-separated:\n"
       "                       <out.bam> <reads1> [<reads2>]\n"
       "                     2 cols => reads1 is interleaved (-p); 3 cols => -1/-2.\n"
-      "  -t, --threads N    Threads (default: all online CPUs)\n"
+      "  -t, --threads N    Threads (default: all available CPUs)\n"
       "  -l, --level N      Output compression level 0-9 (default 6)\n"
       "  -k INT             Minimizer k (default 19)\n"
       "  -w INT             Minimizer window (default 19)\n"
@@ -308,11 +309,7 @@ int rb_cmd_map(int ac, char *av[]) {
     return 1;
   }
 
-  long onln = sysconf(_SC_NPROCESSORS_ONLN);
-  if (threads <= 0) threads = (onln > 0) ? (int)onln : 1;
-  // Make OpenMP-backed parallel algorithms (e.g. the parallel stable sort in
-  // rb_stable_coord_sort, __gnu_parallel) honour the requested thread count.
-  omp_set_num_threads(threads);
+  threads = rb_threads::configure(std::max(0, threads));
 
   // Build the index ONCE and reuse it (and the header) for every sample.
   // Two engines: the vendored strobealign (default; faster + better binning)

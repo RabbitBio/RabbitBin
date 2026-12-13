@@ -36,6 +36,7 @@
 #include <htslib/kseq.h>
 
 #include "rb_map_cli.h"
+#include "impl/rb_threads.h"
 #include "sa_index.h"
 #include "sa_map.h"
 #include "rb_align_api.h"
@@ -252,7 +253,7 @@ void align_usage() {
       "  -2 FILE            Read 2 FASTQ(.gz)\n"
       "  -p, --interleaved FILE   Interleaved paired FASTQ(.gz)\n"
       "  -o, --out FILE     Output (default stdout). .bam => BAM, else SAM\n"
-      "  -t, --threads N    Threads (default: all online CPUs)\n"
+      "  -t, --threads N    Threads (default: all available CPUs)\n"
       "  -k INT             Seed k-mer (minimizer k / strobe k; default 19)\n"
       "  -w INT             Minimizer window (default 19; minimizer mode only)\n"
       "      --seed MODE    minimizer (default) | randstrobe\n"
@@ -663,8 +664,7 @@ int rb_cmd_bwa(int ac, char *av[]) {
     fprintf(stderr, "[Error!] --ref and reads are required\n");
     return 1;
   }
-  long onln = sysconf(_SC_NPROCESSORS_ONLN);
-  if (threads <= 0) threads = (onln > 0) ? (int)onln : 1;
+  threads = rb_threads::configure(std::max(0, threads));
 
   SaIndex idx;
   idx.use_randstrobe = use_rs;

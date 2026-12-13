@@ -147,7 +147,7 @@ separate marker command.
 
 ```bash
 rabbitbin bin --assembly contigs.fa --bam-list bams.txt \
-  --output results/out --threads 8
+  --output results/out
 ```
 
 Add `--no-marker` to use a single partition. Both modes write the usual
@@ -158,9 +158,11 @@ sequence-only runs, graph caches, custom size thresholds and incompatible
 graph options keep the single-partition workflow. The log explains the choice.
 Use `--marker` to require a compatible input mode.
 
-The examples assume `rabbitbin --version` works. Replace the input paths with
-your own. `--threads 8` is a resource choice; `--seed 1` fixes the random seed
-for reproducibility. Neither changes the default thresholds.
+Omit `--threads` or use `--threads 0` to use all available logical CPUs.
+On Linux, RabbitBin accounts for CPU affinity and cgroup CPU quotas, rounding
+fractional quotas up to a whole worker. It also respects `OMP_THREAD_LIMIT`.
+Use `--threads 8` to request a smaller team. The examples use `--seed 1` for
+reproducibility.
 
 ### From one BAM
 

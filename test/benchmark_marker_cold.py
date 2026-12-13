@@ -30,6 +30,7 @@ def evict(path):
 
 def benchmark(args, output):
     bams = [Path(s.strip()) for s in args.bam_list.read_text().splitlines() if s.strip()]
+    thread_args = ["--threads", str(args.threads)] if args.threads else []
     writer = csv.writer(output, delimiter="\t", lineterminator="\n")
     writer.writerow(
         [
@@ -65,8 +66,7 @@ def benchmark(args, output):
                 args.assembly,
                 "--bam-list",
                 args.bam_list,
-                "--threads",
-                str(args.threads),
+                *thread_args,
                 "--seed",
                 "42",
                 "--output",
@@ -129,8 +129,7 @@ def benchmark(args, output):
                         "200000",
                         "--output",
                         run / "bins.tsv",
-                        "--threads",
-                        str(args.threads),
+                        *thread_args,
                     ],
                     stdout=log,
                     stderr=subprocess.STDOUT,
@@ -169,11 +168,11 @@ if __name__ == "__main__":
     for option in ("binary", "assembly", "bam-list", "gold", "output"):
         parser.add_argument("--" + option, type=Path, required=True)
     parser.add_argument("--dataset", required=True)
-    parser.add_argument("--threads", type=int, required=True)
+    parser.add_argument("--threads", type=int, default=0, help="default: let RabbitBin choose")
     parser.add_argument("--pairs", type=int, default=2)
     args = parser.parse_args()
-    if args.pairs < 1 or args.threads < 1:
-        parser.error("pairs and threads must be positive")
+    if args.pairs < 1 or args.threads < 0:
+        parser.error("pairs must be positive and threads nonnegative")
     args.binary = args.binary.resolve()
     args.output.mkdir(parents=True)
     with (args.output / "times.tsv").open("w", newline="") as output:

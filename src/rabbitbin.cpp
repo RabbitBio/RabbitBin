@@ -40,6 +40,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <omp.h>
+#include "impl/rb_threads.h"
 #include "impl/rb_tasks.h"
 #include "impl/rb_input_pool.h"
 // ── mmap parallel FASTA reader ───────────────────────────────────────────
@@ -47,7 +48,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <cstdio>   // sysconf(_SC_NPROCESSORS_ONLN) for true online-CPU count
+#include <cstdio>
 #ifdef HAVE_LIBNUMA
 #include <numa.h>
 #include <numaif.h>   // mbind / MPOL_INTERLEAVE
@@ -3511,7 +3512,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       ("min-coverage,x", po::value<Distance>(&minCV)->default_value(1), "Min per-sample mean coverage")
       ("min-coverage-sum", po::value<Distance>(&minCVSum)->default_value(1), "Min total mean coverage")
       ("min-bin-size,s", po::value<size_t>(&min_bin_bp)->default_value(200000), "Min output bin size (bp)")
-      ("threads,t", po::value<size_t>(&numThreads)->default_value(0), "Threads (0=all online CPUs)")
+      ("threads,t", po::value<size_t>(&numThreads)->default_value(0), "Threads (0=all available CPUs)")
       ("labels-only,l", po::value<bool>(&onlyLabel)->zero_tokens(), "Output contig names only")
       ("save-matrix", po::value<bool>(&saveCls)->zero_tokens(), "Save membership matrix")
       ("unbinned", po::value<bool>(&outUnbinned)->zero_tokens(), "Write unbinned FASTA")
@@ -3798,19 +3799,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
   min_edge_weight /= 100.;
 
-  // Thread count: honor the user's explicit `-t N`, capping only to the number
-  // of CPUs physically online on the host. We deliberately IGNORE the OMP-based
-  // cap (omp_get_max_threads() echoes a stale OMP_NUM_THREADS, e.g. =32, which
-  // would silently shrink `-t 64` to 32 → looks like "64 is slower than 32").
-  {
-    long onln = sysconf(_SC_NPROCESSORS_ONLN);
-    size_t hw = (onln > 0) ? (size_t)onln : (size_t)omp_get_num_procs();
-    if (hw == 0) hw = numThreads ? numThreads : 1;
-    if (numThreads == 0)
-      numThreads = hw;                       // auto: use all online CPUs
-    else
-      numThreads = std::min(numThreads, hw); // explicit -t: cap to online CPUs
-  }
+  const bool auto_threads = numThreads == 0;
+  numThreads = rb_threads::configure(numThreads);
   const size_t requested_threads = numThreads;
   rb_tasks::InputPool *input_pool = nullptr;
 #ifdef RABBITBIN_ENABLE_MARKER
@@ -3842,11 +3832,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     verbose_message("Phase thread budget: %s = %zu (request %zu)\n",phase,numThreads,requested_threads);
   };
   apply_phase_thread_budget("input");
-  // Pin the OpenMP default and override any inherited OMP_NUM_THREADS so the
-  // num_threads(numThreads) clauses and bare parallel regions all use it.
-  omp_set_num_threads((int)numThreads);
-  omp_set_dynamic(0);  // disable runtime auto-reduction of the team size
-  verbose_message("Executing with %d threads\n", numThreads);
+  verbose_message("Executing with %zu threads%s\n", numThreads, auto_threads ? " (auto)" : "");
 
   // ── (KmerSketch needs no LUT pre-computation) ─
 
@@ -6136,7 +6122,7 @@ static int rb_cmd_depth(int ac, char *av[]) {
       ("output", po::value<std::string>(&out_path), "Alias for --out")
       ("reference", po::value<std::string>(&reference), "Reference FASTA (required for CRAM input)")
       ("long-read", po::value<bool>(&long_read)->zero_tokens(), "Long-read (ONT/PacBio) preset (percent-identity default 80)")
-      ("threads,t", po::value<size_t>(&threads)->default_value(0), "Threads (0=all online CPUs)")
+      ("threads,t", po::value<size_t>(&threads)->default_value(0), "Threads (0=all available CPUs)")
       ("percent-identity", po::value<int>(&pctid), "Min mapped-read percent identity (default 97; 80 with --long-read)")
       ("min-contig-length", po::value<int>(&min_contig_len)->default_value(1), "Min contig length emitted")
       ("min-contig-depth", po::value<double>(&min_contig_depth)->default_value(0.0), "Min contig depth emitted")
@@ -6171,9 +6157,7 @@ static int rb_cmd_depth(int ac, char *av[]) {
     return vm.count("help") ? 0 : 1;
   }
 
-  long onln = sysconf(_SC_NPROCESSORS_ONLN);
-  size_t hw = (onln > 0) ? (size_t)onln : 1;
-  if (threads == 0) threads = hw; else threads = std::min(threads, hw);
+  threads = rb_threads::configure(threads);
   if (pctid < 0) pctid = long_read ? 80 : 97;          // long-read preset
 
   // CRAM (or an explicit --reference) routes through the generic htslib path;

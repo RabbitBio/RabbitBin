@@ -148,7 +148,7 @@ static int rb_cmd_amber(int ac, char *av[]) {
       ("min-length", po::value<size_t>(&min_length)->default_value(0), "Ignore GS contigs shorter than this")
       ("min-bin-size", po::value<size_t>(&min_bin_size)->default_value(0),
        "Ignore predicted bins whose total GS bp is below this (e.g. 200000)")
-      ("threads,t", po::value<size_t>(&threads)->default_value(0), "Threads (0=all online CPUs)")
+      ("threads,t", po::value<size_t>(&threads)->default_value(0), "Threads (0=all available CPUs)")
       ("quiet,q", po::value<bool>(&quiet_amber)->zero_tokens(), "Only print the summary");
 
   po::variables_map vm;
@@ -166,10 +166,7 @@ static int rb_cmd_amber(int ac, char *av[]) {
     return vm.count("help") ? 0 : 1;
   }
 
-  long onln = sysconf(_SC_NPROCESSORS_ONLN);
-  size_t hw = (onln > 0) ? (size_t)onln : 1;
-  if (threads == 0) threads = hw; else threads = std::min(threads, hw);
-  omp_set_num_threads((int)threads);
+  threads = rb_threads::configure(threads);
 
   auto t_start = std::chrono::steady_clock::now();
   auto secs = [&](std::chrono::steady_clock::time_point a) {

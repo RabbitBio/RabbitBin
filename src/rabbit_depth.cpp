@@ -15,6 +15,7 @@
 #include "rabbit_depth_fuse.h"
 #include "impl/rb_fragment_depth.h"
 #include "impl/rb_input_pool.h"
+#include "impl/rb_threads.h"
 #include "version.h"
 
 #include "IOThreadBuffer.h"
@@ -2165,6 +2166,8 @@ int main(int argc, char *argv[]) {
 
   cerr << "rabbit_depth " << RabbitBin_VERSION << " "
        << RabbitBin_BUILD_DATE << endl;
+  // The standalone depth tool accepts its explicit limit via the environment.
+  rb_threads::configure(getenv("OMP_NUM_THREADS") ? omp_get_max_threads() : 0);
   cerr << "Running with " << omp_get_max_threads()
        << " threads to save memory you can reduce the number of threads with "
           "the OMP_NUM_THREADS variable"
