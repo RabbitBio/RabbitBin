@@ -52,9 +52,18 @@ struct Stats {
   size_t candidates = 0, contigs = 0, bases = 0, index_bytes = 0;
   double wait = 0, write = 0, read = 0;
 };
+
+// A span of length k has (n-k+1)(m-k+1) possible pairs of starts. Sum over
+// all nonempty spans of the ORF and profile. Under a uniform code the cost of
+// specifying one such match is log2(count) bits. Both lengths are positive.
+inline double ungapped_match_bits(size_t n, size_t m) {
+  const double a = std::min(n, m), b = std::max(n, m);
+  return std::log2(a * (a + 1) * (3 * b - a + 1) / 6);
+}
+
 template <class Consumer>
 Stats scan(const char *assembly, size_t minimum, int threads,
-           const std::vector<uint32_t> &model_lengths, const std::vector<float> &gates,
+           const std::vector<uint32_t> &model_lengths,
            const std::vector<std::vector<float>> &matrices, std::vector<Seed> seeds,
            Consumer consume, rb_tasks::InputPool *pool = nullptr) {
   const uint32_t profiles = model_lengths.size();
@@ -178,9 +187,10 @@ Stats scan(const char *assembly, size_t minimum, int threads,
                     if (ps.checked_diagonal == diagonal)
                       continue;
                     ps.checked_diagonal = diagonal;
-                    // Cheap ungapped profile score on the seed diagonal. This
-                    // screen can miss homologs; the downstream HMM remains the
-                    // authority for accepting a marker. No CAMI labels enter it.
+                    // The diagonal's log-odds gain must cover the match location
+                    // and length. This heuristic can miss homologs. The full
+                    // HMM still decides whether to accept the marker.
+                    const double threshold = ungapped_match_bits(end - begin, model_lengths[p]);
                     float score = 0.f, best = 0.f;
                     const int low = std::max(0, -diagonal);
                     const int high = std::min(int(model_lengths[p]), int(end - begin) - diagonal);
@@ -191,10 +201,10 @@ Stats scan(const char *assembly, size_t minimum, int threads,
                       best = std::max(best, score);
                       // Only the threshold decision is used. Once it passes,
                       // the remaining positions cannot change the result.
-                      if (best >= gates[p])
+                      if (best >= threshold)
                         break;
                     }
-                    if (best < gates[p])
+                    if (best < threshold)
                       continue;
                     const int context = std::max(100, int(2 * model_lengths[p]));
                     const int left = std::max(0, t - context),

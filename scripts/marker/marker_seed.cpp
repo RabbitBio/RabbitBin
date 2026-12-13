@@ -13,9 +13,9 @@ int main(int argc, char **argv) {
   if (threads < 1 || min_hits != 2)
     throw std::runtime_error("invalid screen configuration");
   std::ifstream seed_file(argv[2], std::ios::binary);
-  char magic[8];
-  seed_file.read(magic, 8);
-  if (std::string(magic, 8) != "RBSEED02")
+  std::string version(8, '\0');
+  seed_file.read(version.data(), version.size());
+  if (version != "RBSEED03" && version != "RBSEED02")
     throw std::runtime_error("unsupported seed version");
   uint32_t profiles = 0, nseeds = 0;
   seed_file.read((char *)&profiles, 4);
@@ -24,8 +24,9 @@ int main(int argc, char **argv) {
     throw std::runtime_error("invalid seed file");
   std::vector<uint32_t> model_lengths(profiles);
   seed_file.read((char *)model_lengths.data(), 4 * profiles);
-  std::vector<float> gates(profiles);
-  seed_file.read((char *)gates.data(), 4 * profiles);
+  // Legacy --seeds files store an obsolete fixed threshold per profile.
+  if (version == "RBSEED02")
+    seed_file.ignore(4 * profiles);
   std::vector<std::vector<float>> matrices(profiles);
   for (uint32_t p = 0; p < profiles; ++p) {
     if (!model_lengths[p] || model_lengths[p] > 10000)
@@ -89,7 +90,7 @@ int main(int argc, char **argv) {
     }
   };
   const auto stats =
-      scan(argv[1], minimum, threads, model_lengths, gates, matrices, std::move(seeds), emit);
+      scan(argv[1], minimum, threads, model_lengths, matrices, std::move(seeds), emit);
   metadata.flush();
   for (auto &file : output) {
     file.flush();

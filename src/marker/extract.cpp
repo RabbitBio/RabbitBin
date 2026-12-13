@@ -85,7 +85,7 @@ struct Profiles {
   vector<Model> hmms;
   vector<int> groups;
   vector<uint32_t> lengths;
-  vector<float> cutoffs, gates;
+  vector<float> cutoffs;
   vector<vector<float>> matrices;
   vector<Seed> seeds;
 
@@ -134,9 +134,7 @@ struct Profiles {
       const bool trusted = strncmp(hmm->acc, "TIGR", 4) == 0;
       if (!(hmm->flags & (trusted ? p7H_TC : p7H_GA)))
         throw runtime_error("missing HMM cutoff");
-      const float t = hmm->cutoff[trusted ? p7_TC1 : p7_GA1];
-      cutoffs.push_back(t);
-      gates.push_back(min(32.f, t * .5f + 8.f));
+      cutoffs.push_back(hmm->cutoff[trusted ? p7_TC1 : p7_GA1]);
       lengths.push_back(hmm->M);
     }
     if (hmms.empty() || hmms.size() != mapping.size() || abc->type != eslAMINO)
@@ -313,8 +311,7 @@ string compute(const string &assembly, const string &reference, rb_tasks::InputP
         names.push_back(move(r.name));
     }
   };
-  scan(assembly.c_str(), 1000, team.size(), db.lengths, db.gates, db.matrices, move(db.seeds),
-       accept, &team);
+  scan(assembly.c_str(), 1000, team.size(), db.lengths, db.matrices, move(db.seeds), accept, &team);
   vector<int> order(n);
   iota(order.begin(), order.end(), 0);
   sort(order.begin(), order.end(),

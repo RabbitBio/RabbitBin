@@ -53,24 +53,17 @@ def build_seeds(hmms, output, alternatives=True):
     background = np.asarray(
         pyhmmer.plan7.Background(pyhmmer.easel.Alphabet.amino()).residue_frequencies
     )
-    gates = []
     matrices = []
     for hmm in hmms:
-        accession = hmm.accession
-        if isinstance(accession, bytes):
-            accession = accession.decode()
-        cutoff = (hmm.cutoffs.trusted if accession.startswith("TIGR") else hmm.cutoffs.gathering)[0]
-        gates.append(min(32.0, 0.5 * cutoff + 8.0))
         matrices.append(
             np.log2(np.maximum(np.asarray(hmm.match_emissions)[1:, :20], 1e-9) / background).astype(
                 "<f4"
             )
         )
     with Path(output).open("wb") as f:
-        f.write(b"RBSEED02")
+        f.write(b"RBSEED03")
         f.write(struct.pack("<II", len(hmms), len(rows)))
         f.write(struct.pack("<" + "I" * len(hmms), *[h.M for h in hmms]))
-        f.write(np.asarray(gates, dtype="<f4").tobytes())
         for matrix in matrices:
             f.write(matrix.tobytes())
         packed = np.empty(

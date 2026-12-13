@@ -1,5 +1,38 @@
 # Marker performance and accuracy
 
+## Length-dependent ungapped screen
+
+We compared the [description length screen](../scripts/marker/README.md#ungapped-marker-screening)
+with the fixed per-profile screen in `46981d8`. All six assemblies used the
+same rule, 72 CPU threads and fresh marker extraction. A third run bypassed
+only the ungapped score check, keeping seed search, window selection, HMM
+confirmation and marker grouping. We counted distinct (contig, marker group)
+pairs in this third run as the reference. Each missed count is the number
+of reference pairs absent from that screen's output.
+
+| Assembly | Reference pairs | Missed, fixed | Missed, length-dependent | HMM targets, fixed | HMM targets, length-dependent |
+|---|---:|---:|---:|---:|---:|
+| CAMI1 Low | 3,629 | 11 | 2 | 5,822 | 7,069 |
+| CAMI1 Medium | 12,333 | 42 | 35 | 17,641 | 22,098 |
+| CAMI2 Marine | 50,762 | 161 | 109 | 73,914 | 92,176 |
+| CAMI2 Plant Associated | 12,006 | 27 | 23 | 21,214 | 31,260 |
+| CAMI2 Strain Madness | 41,765 | 181 | 177 | 9,226 | 12,164 |
+| MiDAS | 219,656 | 1,155 | 815 | 463,886 | 576,639 |
+
+The new screen recovered more reference pairs on each assembly and sent
+more distinct targets for HMM scoring. On MiDAS it gained 355 pairs and
+lost 17 relative to the fixed screen. Two fixed-screen pairs were absent
+from the bypass run. Window selection and deduplication can change the set
+of hits, so this comparison measures agreement with a pipeline control.
+It provides no guarantee of biological sensitivity or fixed error rate.
+
+We also ran complete binning with seed 42 on CAMI1 Low, CAMI1 Medium and
+CAMI2 Marine. RabbitBin AMBER reported the same HQ counts for both screens
+(32, 98 and 341 respectively). Bin membership was identical on both CAMI1
+assemblies. On Marine, 549 of 551 bins had identical members. Weighted
+purity changed from 92.87% to 92.86% and mean completeness per genome
+from 49.07% to 49.12%. The earlier benchmarks below used the fixed screen.
+
 ## Interleaved BAM reads on CAMI2
 
 Build `cec5c08` schedules byte ranges from different BAM files together.

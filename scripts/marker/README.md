@@ -70,6 +70,9 @@ PYTHON="$PYTHON" bash scripts/marker/build.sh
 The reference uses the same two files and builds private helper libraries.
 The C++ and Python implementations may differ near floating-point decision
 boundaries. See the [accuracy comparison](../../docs/marker-performance.md).
+Rebuild the helpers after updating. The seed writer now emits `RBSEED03`.
+The scanner also reads `RBSEED02` files supplied with `--seeds` and skips
+their obsolete per-profile thresholds.
 
 ### Retaining the diagnostic files
 
@@ -109,6 +112,31 @@ cutoffs and their mapping to 120 marker groups. The archaeal and bacterial
 panels contain 55 and 104 groups respectively, with overlap. This workflow
 computes hits from each new assembly. It does not train on a gold partition,
 read CAMI labels during binning or select a profile set by dataset name.
+
+### Ungapped marker screening
+
+The native and diagnostic paths share a [scanner](marker_scan.h). For an
+open reading frame of length `n` and a profile of length `m`, a gapless
+match of length `k` has `(n-k+1)(m-k+1)` possible pairs of starts. Summing
+over every nonempty length gives
+
+```text
+a = min(n, m)
+b = max(n, m)
+N = a(a+1)(3b-a+1) / 6
+```
+
+Giving each placement and length combination equal weight costs `log2(N)`
+bits to specify a match. The scanner sends a candidate to HMMER when its
+ungapped log-odds score on a seed diagonal covers that cost, including
+equality. This applies the [two-part minimum description length
+principle](https://arxiv.org/pdf/math/0406077#page=11) to the
+[position-specific scores](https://journals.plos.org/ploscompbiol/article?id=10.1371/journal.pcbi.1002195).
+The count includes all placements even though seeds select only some
+diagonals. This heuristic can miss hits. Final confirmation still uses each
+profile's curated TC or GA cutoff.
+
+### Bin selection
 
 Marker conflicts constrain merges. The final selector favors bins with many
 distinct markers and few duplicate markers. It rejects candidates with marker

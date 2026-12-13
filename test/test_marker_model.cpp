@@ -5,6 +5,7 @@
 #include <random>
 #include "src/impl/rb_tasks.h"
 #include "scripts/marker/kernels.h"
+#include "scripts/marker/marker_scan.h"
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -16,6 +17,20 @@
 #include <unistd.h>
 
 using namespace rb_marker;
+
+static void check_ungapped_match_bits() {
+  // Count start pairs separately for each length to check the closed form.
+  // The largest case would overflow a 32-bit product.
+  for (size_t n : {1, 20, 101, 100000})
+    for (size_t m : {1, 5, 20, 100, 10000}) {
+      uint64_t count = 0;
+      for (size_t k = 1; k <= std::min(n, m); ++k)
+        count += uint64_t(n - k + 1) * (m - k + 1);
+      const double bits = rb_scan::ungapped_match_bits(n, m);
+      if (!std::isfinite(bits) || std::abs(bits - std::log2(double(count))) > 1e-12)
+        throw std::runtime_error("incorrect ungapped match description length");
+    }
+}
 
 static void check_shared_workers() {
   for (int workers : {1, 2, 5}) {
@@ -278,6 +293,7 @@ static void check_nearest_screen() {
 #endif
 
 int main() {
+  check_ungapped_match_bits();
 #ifdef RB_MARKER_AVX512
   check_nearest_screen();
 #endif

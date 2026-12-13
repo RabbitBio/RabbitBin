@@ -213,7 +213,7 @@ int main(int argc,char**argv) {
             environment = dict(
                 os.environ, OPENBLAS_NUM_THREADS="1", OMP_WAIT_POLICY="PASSIVE", GOMP_SPINCOUNT="0"
             )
-            for mode in ("serial", "stream", "strict", "full_alignments"):
+            for mode in ("serial", "stream", "strict", "full_alignments", "legacy_seeds"):
                 output = root / mode / "markers.tsv"
                 command = [
                     sys.executable,
@@ -237,6 +237,20 @@ int main(int argc,char**argv) {
                     ]
                 if mode == "full_alignments":
                     command += ["--full-hmm-alignments"]
+                if mode == "legacy_seeds":
+                    # Old --seeds files contain one fixed threshold per HMM.
+                    # A prohibitive value makes accidental reuse observable.
+                    raw = (root / "serial" / "markers.tsv.seeds").read_bytes()
+                    self.assertEqual(raw[:8], b"RBSEED03")
+                    offset = 16 + 4 * len(hmms)
+                    legacy = root / "legacy.seeds"
+                    legacy.write_bytes(
+                        b"RBSEED02"
+                        + raw[8:offset]
+                        + struct.pack("<f", 1e30) * len(hmms)
+                        + raw[offset:]
+                    )
+                    command += ["--seeds", legacy]
                 subprocess.run(
                     command, env=environment, capture_output=True, check=True, timeout=30
                 )
