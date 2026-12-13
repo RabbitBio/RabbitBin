@@ -21,10 +21,11 @@ struct Choice {
   }
 };
 
+constexpr size_t queries = 4;
 #if defined(__AVX512F__)
-constexpr size_t queries = 4, width = 32;
+constexpr size_t width = 32;
 #else
-constexpr size_t queries = 1, width = 16;
+constexpr size_t width = 16;
 #endif
 
 // Each tile is [sample][core], including a tightly packed final partial tile.
@@ -172,27 +173,43 @@ __attribute__((target("avx2"))) inline bool assign(const float *x, size_t n, siz
   return changed;
 }
 
-// Independent cores occupy separate lanes. Accumulate each dot product in
-// input sample order, keeping its partial sum in a register across samples.
-__attribute__((target("avx2"))) inline size_t score(const double *q, const double *transposed,
-                                                    size_t samples, size_t count, double *out) {
-  size_t c = 0;
-  for (; c + width <= count; c += width) {
-    __m256d a = _mm256_setzero_pd(), b = a, e = a, f = a;
-    for (size_t k = 0; k < samples; ++k) {
-      const __m256d v = _mm256_set1_pd(q[k]);
-      const double *row = transposed + c * samples + k * width;
-      a = _mm256_add_pd(a, _mm256_mul_pd(v, _mm256_loadu_pd(row)));
-      b = _mm256_add_pd(b, _mm256_mul_pd(v, _mm256_loadu_pd(row + 4)));
-      e = _mm256_add_pd(e, _mm256_mul_pd(v, _mm256_loadu_pd(row + 8)));
-      f = _mm256_add_pd(f, _mm256_mul_pd(v, _mm256_loadu_pd(row + 12)));
+} // namespace rb_distance
+#endif
+
+#ifndef __AVX512F__
+namespace rb_distance {
+// Score four queries against the same tile. Keep each dot in input order,
+// consume scores immediately and visit tied cores in their original order.
+#ifdef RB_DISTANCE_DISPATCH
+__attribute__((target_clones("avx2", "default")))
+#endif
+inline void best_batch(const double *query, const double *packed, const double *denom,
+                       size_t samples, size_t cores, size_t exclude, Choice *choices) {
+  for (size_t c = 0; c < cores; c += width) {
+    const size_t size = std::min(width, cores - c);
+    const double *tile = packed + c * samples;
+    double sums[queries][width]{};
+    if (size == width) {
+      for (size_t k = 0; k < samples; ++k) {
+        const double *row = tile + k * width;
+#pragma omp simd
+        for (size_t j = 0; j < width; ++j) {
+          for (size_t r = 0; r < queries; ++r)
+            sums[r][j] += query[r * samples + k] * row[j];
+        }
+      }
+    } else {
+      for (size_t k = 0; k < samples; ++k)
+        for (size_t j = 0; j < size; ++j)
+          for (size_t r = 0; r < queries; ++r)
+            sums[r][j] += query[r * samples + k] * tile[k * size + j];
     }
-    _mm256_storeu_pd(out + c, a);
-    _mm256_storeu_pd(out + c + 4, b);
-    _mm256_storeu_pd(out + c + 8, e);
-    _mm256_storeu_pd(out + c + 12, f);
+    for (size_t j = 0; j < size; ++j) {
+      if (c + j == exclude || !(denom[c + j] > 0.)) continue;
+      for (size_t r = 0; r < queries; ++r)
+        choices[r].offer(c + j, std::max(-1.0, std::min(1.0, sums[r][j] / denom[c + j])));
+    }
   }
-  return c;
 }
 } // namespace rb_distance
 #endif

@@ -7,11 +7,11 @@
 #include <stdexcept>
 #include <vector>
 
-int main() {
-#ifdef __AVX512F__
+static void check_scores() {
   using namespace rb_distance;
   std::mt19937 rng(124);
   std::uniform_real_distribution<double> random(-1., 1.);
+#ifdef __AVX512F__
   for (size_t tail = 0; tail < 16; ++tail) {
     float a[16], b[16];
     double partial[4]{};
@@ -29,8 +29,9 @@ int main() {
     if (squared_tail(a, b, tail, .125) != expected)
       throw std::runtime_error("K-means distance tail changed reduction order");
   }
-  for (size_t d : {3, 23, 46, 100}) {
-    for (size_t n : {2, 7, 8, 15, 32, 33, 63, 65, 128, 2398}) {
+#endif
+  for (size_t d : {3, 4, 7, 16, 20, 23, 31, 46, 62, 100, 200, 211}) {
+    for (size_t n : {2, 7, 8, 15, 16, 17, 32, 33, 63, 65, 128, 2398}) {
       std::vector<double> x(queries * d), cores(n * d), packed(n * d), denom(n);
       for (double &v : x) v = random(rng);
       for (double &v : cores) v = random(rng);
@@ -49,11 +50,14 @@ int main() {
           for (size_t c = 0; c < n; ++c) {
             if (c == exclude || !denom[c]) continue;
             double sum = 0;
-            // Reference the original full vectors and strided scalar tail.
+#ifdef __AVX512F__
+            // Only the native full vectors use fused additions.
             if (c < n / 8 * 8) {
               for (size_t j = 0; j < d; ++j)
                 sum = std::fma(x[r * d + j], cores[j * n + c], sum);
-            } else {
+            } else
+#endif
+            {
               for (size_t j = 0; j < d; ++j)
                 sum += x[r * d + j] * cores[j * n + c];
             }
@@ -66,7 +70,10 @@ int main() {
       }
     }
   }
-#endif
+}
+
+int main() {
+  check_scores();
 #ifdef RB_DISTANCE_DISPATCH
   if (!__builtin_cpu_supports("avx2"))
     return 0;
@@ -108,28 +115,6 @@ int main() {
       };
       if (!assign() || actual != expected || assign())
         throw std::runtime_error("cluster assignments or convergence changed");
-      std::vector<double> q(d), t(d * k), out(k);
-      for (auto &v : q)
-        v = std::uniform_real_distribution<double>(-1, 1)(rng);
-      for (auto &v : t)
-        v = std::uniform_real_distribution<double>(-1, 1)(rng);
-      std::vector<double> packed(t.size());
-      for (size_t j = 0; j < d; ++j)
-        for (int c = 0; c < k; ++c)
-          packed.at(rb_distance::offset(c, j, d, k)) = t[j * k + c];
-      const auto done = rb_distance::score(q.data(), packed.data(), d, k, out.data());
-      if (done != (size_t(k) / 16) * 16)
-        throw std::runtime_error("tile length mismatch");
-      for (size_t c = 0; c < size_t(k); ++c) {
-        if (c >= done)
-          for (size_t j = 0; j < d; ++j)
-            out[c] += q[j] * packed[done * d + j * (k - done) + c - done];
-        double want = 0;
-        for (size_t j = 0; j < d; ++j)
-          want += q[j] * t[j * k + c];
-        if (out[c] != want)
-          throw std::runtime_error("recruitment score changed");
-      }
     }
   }
   std::cout << "SIMD assignments and recruitment match scalar reductions\n";
