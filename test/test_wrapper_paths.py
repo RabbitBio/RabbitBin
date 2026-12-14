@@ -35,10 +35,10 @@ def main():
         stale = work / (assembly.name + ".depth.txt")
         stale.write_text("stale depth must not be used\n")
         log = run(command, work, env)
-        if "V6-QU" not in log or "Computing depth in-process from 1 BAM" not in log:
+        if "[marker]" not in log or "Computing depth in-process from 1 BAM" not in log:
             raise AssertionError(log)
         members = list(work.glob("*.rabbitbin-*/out.members.tsv"))
-        if len(members) != 1 or len(members[0].read_text().splitlines()) != 1:
+        if len(members) != 1 or len(members[0].read_text().splitlines()) != 2:
             raise AssertionError("unexpected output from the tiny assembly")
         if stale.read_text() != "stale depth must not be used\n":
             raise AssertionError("wrapper modified an existing depth table")

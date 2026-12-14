@@ -8,10 +8,10 @@ The exact source commit is embedded in `rabbitbin --version` and `BUILDINFO.txt`
 Installation fixes include explicit Conda channels and an environment file,
 GCC 15 header compatibility, dependency-prefix discovery, Git source-archive
 revision metadata, CTest fixture dependencies, and shell quoting/error handling.
-V6-QU is the sole binning pipeline. It requires a FASTA and sorted BAMs.
-It performs one graph clustering, a marker-constrained merge and one
-calibrated recruitment pass. The 200,000 bp default output minimum is
-unchanged. Keep the reference files in `share/` with the binary.
+Binning requires a FASTA and sorted BAMs. After graph clustering and
+depth splitting, every nonempty cluster can participate in marker-constrained
+merging. Merging and one-pass recruitment share a depth distance. The
+200,000 bp default core length applies after merging. Keep the reference files in `share/` with the binary.
 
 Release CI builds on Rocky Linux 8 with portable CPU settings, runs the full
 CTest suite, and gates publication on unpacked-binary tests in fresh Rocky

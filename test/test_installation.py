@@ -81,7 +81,7 @@ def main():
         outputs += list(work.glob("*.rabbitbin-*/out.members.tsv"))
         if len(outputs) != 3:
             raise AssertionError("missing smoke-test binning output")
-        # The bundled 5.4 kb sequence is below the 20 kb merge floor.
+        # The bundled 5.4 kb sequence is below the default output threshold.
         for path in outputs:
             if path.read_text().splitlines() != ["BinNum\tSequenceName\tTotalDepth"]:
                 raise AssertionError("unexpected smoke-test membership: " + str(path))

@@ -1,24 +1,29 @@
 #pragma once
 #include "pipeline.h"
-#include "../phmap.h"
-#include <array>
-#include <utility>
+#include <bitset>
 
 namespace rb_marker {
-using Projection = std::array<float, 32>;
-struct Model {
-  int n, d;
-  std::vector<uint64_t> lengths;
-  std::vector<float> x, noise;
-  // Each hit is a presence, stored once per (row, group). Most rows are empty.
-  std::vector<size_t> marker_offsets;
-  std::vector<uint8_t> marker_groups;
+struct DepthFeatures {
+  int d = 0;
   Names names;
+  std::vector<uint64_t> lengths;
+  std::vector<float> x;
+  const float *row(size_t i) const { return x.data() + i * d; }
 };
-Model prepare_model(Inputs in, CountRows counts, rb_tasks::InputPool &pool);
-void load_hits(Model &m, const std::string &table);
-double quantile(std::vector<double> &values, double fraction);
-Labels compact(Labels labels, const Model &m, size_t floor, Labels *retained = nullptr);
-inline constexpr size_t merge_min_bp = 20000;
-Labels refine_partition(Model &m, Labels split, size_t floor, int threads);
+
+using MarkerSet = std::bitset<120>;
+struct Bin {
+  uint64_t bp = 0;
+  float count = 0; // Keep the same single precision as the centre update.
+  MarkerSet markers;
+  std::vector<float> mean;
+  void join(const Bin &other);
+};
+
+DepthFeatures prepare_depth(Inputs in, rb_tasks::InputPool &pool);
+void assign_markers(std::vector<Bin> &bins, const Names &names, const Labels &labels,
+                    const std::string &hits);
+float depth_distance(const float *x, const float *y, const std::vector<float> &scale);
+Labels refine_partition(const DepthFeatures &m, Labels labels, size_t minimum, int threads,
+                        const std::string &hits = {});
 } // namespace rb_marker

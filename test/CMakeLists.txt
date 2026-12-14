@@ -113,8 +113,13 @@ add_test(NAME test_version_metadata
                  "-DWORK_DIR=${CMAKE_BINARY_DIR}/test-version-metadata"
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/test_version_metadata.cmake)
 
+find_package(OpenMP REQUIRED COMPONENTS CXX)
+add_executable(test_marker_index ../scripts/marker/test_marker_index.cpp)
+target_compile_options(test_marker_index PRIVATE -UNDEBUG)
+add_test(NAME test_marker_index COMMAND test_marker_index)
+
 add_executable(test_marker_model test_marker_model.cpp)
-target_link_libraries(test_marker_model PRIVATE rb_marker)
+target_link_libraries(test_marker_model PRIVATE rb_marker OpenMP::OpenMP_CXX)
 add_test(NAME test_marker_model COMMAND test_marker_model)
 add_test(NAME test_marker_installation
          COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/marker_smoke.sh $<TARGET_FILE:rabbitbin>)
@@ -131,7 +136,6 @@ if(RABBITBIN_NATIVE_ARCH AND COMPILER_SUPPORTS_MARCH_NATIVE)
 endif()
 add_test(NAME test_distance COMMAND test_distance)
 
-find_package(OpenMP REQUIRED COMPONENTS CXX)
 add_executable(test_threads test_threads.cpp)
 target_link_libraries(test_threads PRIVATE OpenMP::OpenMP_CXX)
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/test-threads/job/step)

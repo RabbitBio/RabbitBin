@@ -21,7 +21,7 @@ namespace rb_tasks {
 // wait on completion. A worker always executes a leaf job, then pulls again.
 class InputPool {
 public:
-  enum Source { screen, composition, scoring, depth, assembly, graph, sources };
+  enum Source { screen, post_depth, scoring, depth, assembly, graph, sources };
   using Loop = std::function<void(std::size_t)>;
 
 private:

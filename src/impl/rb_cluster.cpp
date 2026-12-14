@@ -433,5 +433,3 @@ void compute_node_confidence(Graph &g,
     second_score[v1]  = (best_other_k == SIZE_MAX) ? 0.0f : (float)best_other;
   }
 }
-
-StoredDistance get_element(Matrix const &m, int i, int j) { return m(i, j); }

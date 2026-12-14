@@ -21,25 +21,9 @@ static void abundance_guided_split_current(BinMap &cls) {
     const size_t s = c - nobs;
     return (double)small_depth_matrix(s, i);
   };
-  auto bin_bp = [&](const ContigVector &contigs) -> size_t {
-    size_t bp = 0;
-    for (size_t c : contigs)
-      bp += (c < nobs) ? seq_lens[c] : small_seq_lens[c - nobs];
-    return bp;
-  };
-
-  const bool audit_splits = getenv("RB_SPLIT_AUDIT") != nullptr;
-  struct SplitAudit {
-    bool attempted = false, passed = false;
-    int best_k = 1;
-    double best_sil = -1.0;
-  };
-
   auto split_bin = [&](const ContigVector &items, size_t bi,
-                       std::vector<ContigVector> &sub,
-                       SplitAudit *audit) -> bool {
+                       std::vector<ContigVector> &sub) -> bool {
     const size_t n = items.size();
-    if (audit) audit->attempted = true;
     // No legal k in [2, n-1]. Do not allocate a feature matrix or seed a
     // generator for the many singletons retained for marker merging.
     if (n < 3) return false;
@@ -77,11 +61,6 @@ static void abundance_guided_split_current(BinMap &cls) {
     }
 
     const bool passed = best_k > 1 && best_sil >= g_split_sil;
-    if (audit) {
-      audit->best_k = best_k;
-      audit->best_sil = best_sil;
-      audit->passed = passed;
-    }
     if (!passed) return false;
 
     sub.assign((size_t)best_k, ContigVector());
@@ -106,7 +85,6 @@ static void abundance_guided_split_current(BinMap &cls) {
     bool split = false;
   };
   std::vector<BinResult> results(nbins);
-  std::vector<SplitAudit> audits(audit_splits ? nbins : 0);
 
   rb_tasks::dynamic(nbins, numThreads, [&](size_t oi) {
     const size_t bi = order[oi];
@@ -114,35 +92,13 @@ static void abundance_guided_split_current(BinMap &cls) {
 
     std::vector<ContigVector> children;
     auto &result = results[bi];
-    if (split_bin(contigs, bi, children, audit_splits ? &audits[bi] : nullptr)) {
+    if (split_bin(contigs, bi, children)) {
       for (auto &child : children)
         if (!child.empty()) result.emit.push_back(std::move(child));
       result.split = !result.emit.empty();
     }
     if (!result.split) result.emit.push_back(contigs);
   });
-
-  if (audit_splits) {
-    std::ofstream out(outFile + ".split_audit.tsv");
-    if (!out) throw std::runtime_error("Cannot write split audit");
-    out.precision(17);
-    out << "parent_index\tparent_contigs\tparent_bp\tattempted\tbest_k"
-           "\tbest_silhouette\tthreshold\tthreshold_pass\tretained_pieces"
-           "\tretained_contigs\tretained_bp\n";
-    for (size_t bi = 0; bi < nbins; ++bi) {
-      size_t retained_contigs = 0, retained_bp = 0;
-      for (const auto &piece : results[bi].emit) {
-        retained_contigs += piece.size();
-        retained_bp += bin_bp(piece);
-      }
-      const SplitAudit &audit = audits[bi];
-      out << bi << '\t' << bins[bi]->size() << '\t' << bin_bp(*bins[bi])
-          << '\t' << audit.attempted << '\t' << audit.best_k << '\t'
-          << audit.best_sil << '\t' << g_split_sil << '\t' << audit.passed
-          << '\t' << results[bi].emit.size() << '\t' << retained_contigs
-          << '\t' << retained_bp << '\n';
-    }
-  }
 
   BinMap refined;
   int next = 0;

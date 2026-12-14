@@ -1,10 +1,11 @@
 # RabbitBin
 
 RabbitBin groups assembled metagenomic contigs into genome bins using sequence
-composition, coverage and single-copy marker genes. `rabbitbin bin` runs
-**V6-QU** on a FASTA and coordinate-sorted BAMs. It constructs one graph,
-clusters it once and uses whole-contig statistics to merge compatible
-clusters and recruit unassigned contigs in one pass. The installed program
+composition, coverage and single-copy marker genes. `rabbitbin bin` reads
+an assembly FASTA and coordinate-sorted BAMs. It builds one sparse graph
+from ProbMinHash sketches and dual-channel depth, runs Fisher label
+propagation and splits clusters by depth. A [shared depth distance](docs/pipeline.md#post-clustering)
+guides marker-constrained merging and one pass of selective recruitment. The installed program
 works offline without Python or external `samtools`.
 
 [Install](#installation) · [Prepare inputs](#input-requirements) ·
@@ -14,8 +15,8 @@ works offline without Python or external `samtools`.
 
 Choose **one** of the following routes. Linux is the tested platform.
 
-Build from this checkout for V6-QU. Check that `rabbitbin bin --help`
-identifies V6-QU before reproducing a run. Previously published archives
+Build from this checkout to reproduce the current pipeline. Record the
+revision reported by `rabbitbin --version`. Previously published archives
 retain the behavior of their original revisions.
 
 ### Option A: precompiled binary (no compilation)
@@ -156,8 +157,9 @@ rabbitbin bin --assembly contigs.fa --bam-list bams.txt \
 | `results/out.unbinned.fa` | Unbinned contigs, only with `--unbinned` |
 
 Without `--bin-fasta`, the membership and statistics tables are still written.
-A tiny assembly may produce header-only tables. The internal 20,000 bp
-threshold for forming merge cores is independent of `--min-bin-size`.
+Every nonempty split cluster can merge, including singletons. A merged
+cluster must reach `--min-bin-size` (default 200,000 bp) to become a core.
+If none does, both tables contain only their headers.
 
 For reproducibility, save the command, `rabbitbin --version`, compiler and
 build options, ordered BAM list, input checksums and console output.
@@ -170,11 +172,11 @@ build options, ordered BAM list, input checksums and console output.
   markers, and the convenience wrapper
 - [Default pipeline and PMH validation](docs/pipeline.md)
 - [Performance diagnostics and optimization checks](docs/performance.md)
-- [Historical marker benchmarks before V6-QU](docs/marker-performance.md)
+- [Historical marker benchmarks](docs/marker-performance.md)
 
 Run `rabbitbin bin --help` or `rabbitbin <command> --help` for the full options.
 `--markers FILE` supplies a contig map for optional QC annotations only.
-V6-QU extracts its own marker features from the assembly.
+RabbitBin extracts its own marker features from the assembly.
 RabbitBin uses [RabbitBAM](https://github.com/RabbitBio/RabbitBAM/tree/sortedbam)
 for parallel BAM I/O.
 

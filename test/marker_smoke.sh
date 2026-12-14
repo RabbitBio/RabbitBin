@@ -14,13 +14,18 @@ printf '%s\n' "$work/sample one.bam" >bam.list
 args=(bin -a 'assembly space.fa' --bam-list bam.list --threads 2 --seed 42)
 "$binary" "${args[@]}" -o first >first.log 2>&1 || { cat first.log; exit 1; }
 grep -F '[marker] computed' first.log
-# A 5.4 kb assembly is below the merge floor. Never emit a fallback bin.
-grep -F '(V6-QU)' first.log
+# The only contig is below the default output threshold.
 test "$(wc -l < first.members.tsv)" -eq 1
 test "$(wc -l < first.bins.tsv)" -eq 1
 "$binary" "${args[@]}" -o repeat >repeat.log 2>&1
 grep -F '[marker] hit' repeat.log
 test "$(cat first.members.tsv)" = "$(cat repeat.members.tsv)"
+# The output threshold alone determines whether this singleton survives.
+"$binary" "${args[@]}" -o singleton --min-bin-size 5404 >singleton.log 2>&1
+test "$(wc -l < singleton.members.tsv)" -eq 2
+grep -F $'1\tNODE_1_length_5374_cov_8.558988\t' singleton.members.tsv
+"$binary" "${args[@]}" -o below --min-bin-size 5405 >below.log 2>&1
+cmp first.members.tsv below.members.tsv
 cache=("$XDG_CACHE_HOME"/rabbitbin/markers/*.hits)
 test -s "${cache[0]}"
 printf 'truncated\n' >"${cache[0]}"
@@ -44,4 +49,4 @@ export RABBITBIN_MARKER_HOME="$work/missing"
 if "$binary" "${args[@]}" -o missing >missing.log 2>&1; then exit 1; fi
 grep -F 'missing marker files' missing.log
 test ! -e missing.members.tsv
-echo "V6-QU marker smoke tests passed"
+echo "Native marker smoke tests passed"

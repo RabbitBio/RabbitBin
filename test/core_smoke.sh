@@ -23,7 +23,7 @@ cp "$fixtures/contigs-1000.fastq.bam" 'sample two.bam'
 gzip -c 'assembly space.fa' > 'assembly space.fa.gz'
 printf '%s\n' "$work/sample one.bam" "$work/sample two.bam" > 'bams list.txt'
 
-# The 5.4 kb fixture cannot form a 20 kb merge core. Verify all input
+# The 5.4 kb fixture is below the default output threshold. Verify all input
 # routes preserve that decision and the sequence is reported as unbinned.
 common=(--threads 2 --seed 42 --unbinned)
 "$binary" bin --assembly 'assembly space.fa' --bam 'sample one.bam' \

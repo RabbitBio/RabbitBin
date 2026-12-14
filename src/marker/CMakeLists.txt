@@ -84,7 +84,7 @@ target_compile_definitions(libeasel PRIVATE _DEFAULT_SOURCE)
 target_compile_options(libhmmer PRIVATE -ffp-contract=off)
 target_compile_options(libeasel PRIVATE -ffp-contract=off)
 
-add_library(rb_marker STATIC extract.cpp pipeline.cpp prepare.cpp model.cpp "${helpers}/kernels.cpp")
+add_library(rb_marker STATIC extract.cpp pipeline.cpp prepare.cpp model.cpp)
 add_dependencies(rb_marker libhmmer)
 if(EXTRA_DEPENDENCIES)
   add_dependencies(rb_marker ${EXTRA_DEPENDENCIES})
@@ -93,6 +93,9 @@ target_compile_definitions(rb_marker PRIVATE RB_MARKER_ZLIB RB_MAPPING_SHA="${ma
 target_include_directories(rb_marker PRIVATE "${helpers}" ${ZLIB_INCLUDE_DIRS})
 target_link_libraries(rb_marker PRIVATE libhmmer OpenSSL::Crypto OpenMP::OpenMP_CXX ${ZLIB_LIBRARIES} ${Boost_LIBRARIES})
 target_compile_options(rb_marker PRIVATE -fno-math-errno -fno-trapping-math -ffp-contract=off)
+if(RABBITBIN_NATIVE_ARCH AND COMPILER_SUPPORTS_MARCH_NATIVE)
+  set_property(SOURCE model.cpp APPEND PROPERTY COMPILE_OPTIONS -march=native)
+endif()
 target_link_libraries(rabbitbin rb_marker)
 install(FILES "${reference}/marker.py" "${reference}/markers.gz"
         "${PROJECT_SOURCE_DIR}/data/marker/README.md" "${PROJECT_SOURCE_DIR}/data/marker/LICENSE"

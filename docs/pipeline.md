@@ -2,12 +2,12 @@
 
 [Back to the README](../README.md)
 
-## V6-QU
+## Overview
 
 RabbitBin estimates dual-channel depth from the sorted BAMs and sketches the
 assembly. It constructs a single sparse graph and runs Fisher-style label
 propagation once. Depth splitting, marker-constrained merging and one
-calibrated recruitment pass operate on that partition. The [native marker
+selective recruitment pass operate on that partition. The [native marker
 scanner](../scripts/marker/README.md) can run concurrently with the graph
 work. No reference genome labels are needed.
 
@@ -95,56 +95,88 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    score; a contig that revisits an earlier label is frozen to break strict-score
    cycles. Propagation stops after a complete round with no label changes.
 
-## Marker-constrained merging and calibrated recruitment
+5. **Depth splitting.** K-means uses log-transformed raw depth. Keep the
+   best split when its silhouette is at least 0.70. Preserve every nonempty
+   child and long singleton in the split partition.
 
-1. **Depth split.** The original K-means step tests splits in log-depth
-   space, retaining the best split if its silhouette is at least 0.70.
-   Singleton long contigs and small split children remain available.
-   Clusters of at least 20,000 bp enter the merge. Smaller clusters release
-   their members for recruitment. This internal floor is independent of the
-   default 200,000 bp output minimum.
-2. **Shared statistics.** The FASTA reader supplies the same canonical 4-mer
-   counts to sketching and refinement. Refinement projects the square roots
-   of 136 frequencies onto 32 principal components fitted on large contigs.
-   It appends log-transformed, sample-normalized all-read depth. Each cluster
-   accumulates one weighted mean and variance per coordinate, using weights
-   `min(length / 2500, 20)`. The pooled within-cluster scatter divided by
-   the sum of `weight * 2500 / length` gives an empirical scale per coordinate.
-3. **Neighbour union (U).** Each cluster looks up eight nearest centres
-   in the combined composition and depth space. Skip self matches. An
-   unordered pair is considered once if either centre lists the other.
-   This avoids losing a one-way relation because of the numerical order
-   of the cluster IDs. The clusters must have disjoint marker groups and
-   a mean squared centre difference of at most one after division by
-   the sum of their per-coordinate uncertainty estimates. Process pairs
-   in ascending distance order, checking both conditions again against the
-   current merged clusters. Each merge updates the weighted mean and
-   variance directly, including the between-cluster variation.
-4. **One recruitment pass.** Merged clusters reaching `--min-bin-size`
-   become fixed cores. For each unassigned long or short contig, take the
-   union of up to six nearest cores by composition and six by depth.
-   The Gaussian score uses the core variance plus the empirical scale
-   multiplied by `2500 / length`. To calibrate the score on the core's own
-   members, assume one additional independent, zero-mean perturbation of
-   that length-dependent variance. Add this variance to both the expected
-   squared residual and the scoring variance. This gives an expected score
-   for each full core member without sampling or refitting the model.
-   A proposal must reach the first percentile of these scores across all
-   core members and have normalized probability at least 0.90 among its
-   candidate cores.
-5. **Per-core quality check (Q).** Calculate the following score for each
-   of the two overlapping marker panels, using its own size `m`, number
-   of present groups `u`, duplicated groups `d` and excess copies `e`.
+## Post-clustering
 
-   $$Q = u/m - 0.5 d / \max(1,u) - 0.5 e/m.$$
+### Shared depth statistics
 
-   Compare the larger of the two panel scores before and after the
-   proposed additions to each core. If the score drops, leave those
-   additions unassigned. Otherwise keep them. The original members stay
-   fixed. No second assignment pass, alternative partition or bin ranking
-   is involved. With no detected markers both scores are zero.
+For each contig, let $A$ and $U$ be its all-read and MAPQ-filtered mean
+depths across $m$ samples. Use the raw measurements before rank conversion.
+Let $\lambda$ be the mean of all $U$ entries of long contigs. The $d=2m$
+coordinates are
 
-### PMH representation validation
+$$
+x_i=\left[\sqrt{A_i},\ \sqrt{U_i/(\lambda+\sum_t U_{it})}\right].
+$$
+
+The first block preserves abundance magnitude. The second represents the
+sample profile and downweights profiles with little MAPQ support. A zero
+denominator produces an all-zero second block.
+
+Use equal contig weights for each split cluster's mean $\mu_B$ and population
+variance $v_B$. Pool only clusters with at least two members to estimate
+the fixed within-cluster scale in coordinate $j$:
+
+$$
+s_j = \frac{\sum_{B:n_B\ge2} n_B v_{Bj}}
+{\sum_{B:n_B\ge2}\sum_{i\in B} 2500/L_i},
+\qquad
+D(x,y)=\frac{1}{2d}\sum_{j=1}^{d}\frac{(x_j-y_j)^2}{s_j}.
+$$
+
+Here $L_i$ is length in bp. The reference length of 2,500 bp scales the
+pooled scatter. It is independent of the contig length options. Clamp
+negative roundoff in each variance to zero. If the pooled estimate is
+nonpositive or there are no eligible clusters, use $10^{-8}$ for that
+coordinate. Positive estimates below this value remain unchanged.
+
+### Marker-constrained merging
+
+Generate each pair of nonempty initial clusters once, including singletons.
+Keep pairs with $D(\mu_A,\mu_B)\le1$ and disjoint marker group sets. Sort
+by distance and then by the two split IDs in ascending order. For each
+pair, find its current roots. Skip identical roots and recheck the marker
+and distance conditions before joining. Update the centre as
+$(n_A\mu_A+n_B\mu_B)/(n_A+n_B)$ and combine member counts, lengths and
+marker sets. The candidate list and scale stay fixed throughout.
+
+### Selective recruitment
+
+Freeze the centres of merged clusters reaching `--min-bin-size` (default
+200,000 bp). Query every remaining eligible contig, including short contigs
+and members of smaller clusters. Find the two smallest distances $D_1,D_2$
+over all frozen centres. Assign the contig to the closest core exactly when
+
+$$
+D_1\le1,\qquad D_1<D_2,\qquad D_1(1+\sqrt{2/d})\le D_2.
+$$
+
+The radius limits absolute mismatch, and the gap rejects ambiguous matches.
+These are decision rules without a formal significance guarantee. Equal
+best distances fail. A single core has $D_2=+\infty$. Without any core,
+all contigs remain unassigned. Recruitment runs once and keeps centres fixed.
+
+### Exact batched search
+
+The search covers all centres. A block holds one centre per bit in a
+32-bit mask. The width affects storage and loop scheduling only. Each
+coordinate is processed in input order, with independent centres in
+parallel. For $a_j=2s_j$, the implementation rounds $1/a_j$ to a float
+and steps one representable value toward zero. Multiplying a nonnegative
+squared difference by this reciprocal bounds the corresponding rounded
+division from below. Summing in the same order and disabling fused
+multiply-add contraction preserves the bound.
+
+Skip a pair only when the lower bound exceeds the merge radius or the
+current runner-up distance. Recompute surviving distances with the original
+divisions. Visit candidates in increasing ID order for recruitment. For
+merging, sort disjoint key ranges in parallel using the full distance and
+ID key, then process joins sequentially.
+
+## PMH representation validation
 
 `--validate-pmh-gold` is a terminal, gold-aware diagnostic for testing the PMH
 candidate representation independently of abundance and clustering. It samples

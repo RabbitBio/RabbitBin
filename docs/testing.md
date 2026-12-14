@@ -22,13 +22,15 @@ bash test/core_smoke.sh "$HOME/.local/bin/rabbitbin"
 
 The source-build check covers one BAM, a BAM list, compressed FASTA,
 space-containing paths and a separate depth export. The supplied 5,404 bp
-contig cannot form a 20,000 bp merge core. It must stay unbinned. The check
+contig stays unbinned at the default output threshold. The check
 prints its temporary directory so the files can be inspected.
 
 The regression suite also builds a 200,000 bp core to verify inclusive
-output filtering and bin FASTA emission. Marker tests cover one-way nearest
-neighbours, marker conflicts, per-bin rejection of additions, cache repair
-and rejection of retired binning switches. No CAMI run is launched by CTest.
+output filtering and bin FASTA emission. The marker tests also check the
+5,404 bp singleton on either side of the output threshold, zero-depth
+and zero-variance inputs, tied distances, marker conflicts after a join,
+frozen core centres, cross-block ties, partial blocks, cache repair and
+rejection of retired options. No CAMI run is launched by CTest.
 
 ## Full regression suite (for development)
 

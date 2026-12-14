@@ -7,7 +7,7 @@ libraries are included in `lib/`. Keep `bin/`, `lib/` and `share/` together when
 the package. No root access, Conda, compiler, external samtools or Python is
 needed for the main BAM-binning executable.
 
-Binning uses the V6-QU pipeline with the installed marker profiles.
+Binning uses the installed marker profiles.
 Keep both reference files and their license in `share/rabbitbin/marker/`.
 The program runs offline.
 
@@ -37,8 +37,8 @@ bash test/binary_smoke.sh
 python3 test/test_installation.py --prefix . --source .
 ```
 
-The 5,404 bp fixture stays unbinned even with `--min-bin-size 0` because
-the internal merge floor is 20,000 bp. Shell self-test output is left in
+The 5,404 bp fixture forms a singleton bin with `--min-bin-size 0` and
+stays unbinned at the default 200,000 bp threshold. Shell self-test output is left in
 the temporary directory printed at completion.
 
 ## Provenance, optional features and licenses

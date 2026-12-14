@@ -1,13 +1,13 @@
 # Native marker-guided binning
 
 A standard Linux [source build](../../INSTALL.md) compiles the scanner,
-HMMER scoring, composition projection, merging and calibrated recruitment
+HMMER scoring, depth modelling, merging and selective recruitment
 into `rabbitbin`. The [reference files](../../data/marker/README.md)
 are installed in `share/rabbitbin/marker/`. The executable resolves them
 relative to its own location. An explicit `RABBITBIN_MARKER_HOME` may point
 to a copy of that directory. The program checks both hashes before reuse.
 
-## Run V6-QU
+## Binning
 
 ```bash
 mkdir -p results
@@ -72,6 +72,7 @@ profile's curated TC or GA cutoff.
 ## Implementation
 
 The [pipeline](../../src/marker/pipeline.cpp) connects the scanner and
-composition features to the one split partition. The [model](../../src/marker/model.cpp)
-implements merging and recruitment. The C++ kernels here are compiled into
-the executable. The installed `marker.py` is read as reference data.
+[dual-depth transform](../../src/marker/prepare.cpp) to the split partition.
+The [model](../../src/marker/model.cpp) pools within-cluster variation and
+uses the same distance for merging and recruitment. Marker groups constrain
+merges only. The installed `marker.py` is read as reference data.

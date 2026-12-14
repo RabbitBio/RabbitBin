@@ -8,7 +8,7 @@
  * Composition similarity uses weighted ProbMinHash4 on canonical 4-mers.
  *
  * Pipeline: FASTA + sorted BAM → sketch → graph → label propagation →
- *           abundance split → marker merge → calibrated recruitment → output bins.
+ *           abundance split → marker merge → selective recruitment → output bins.
  */
 
 #ifdef RABBITBIN_FUSE
@@ -840,9 +840,9 @@ static inline double graph_sim(size_t i, size_t j) {
   return pmh_sim_rows(a, b, g_pmh_m);
 }
 
-// The sketch and the projection consume exactly the same raw observations.
+// The canonical counts remain local to the original PMH construction.
 static size_t collect_fourmers(const char *seq, size_t len, std::vector<uint64_t> &scratch,
-                               uint64_t (&base_cnt)[4], rb_marker::Counts &counts) {
+                               uint64_t (&base_cnt)[4]) {
   constexpr size_t NB = rabbit_pmh::words;
   scratch.assign(NB, 0);
   size_t total = 0;
@@ -855,18 +855,7 @@ static size_t collect_fourmers(const char *seq, size_t len, std::vector<uint64_t
     word = uint8_t((word << 2) | b);
     if (++valid >= 4) { ++scratch[rabbit_pmh::canonical_key[word]]; ++total; }
   }
-  size_t i = 0;
-  for (size_t key = 0; key < NB; ++key)
-    if (rabbit_pmh::canonical_key[key] == key) counts[i++] = float(scratch[key]);
   return total;
-}
-
-static rb_marker::CountRow short_counts(const char *seq, size_t len) {
-  static thread_local std::vector<uint64_t> scratch;
-  uint64_t bases[4] = {};
-  auto row = std::make_unique<rb_marker::Counts>();
-  collect_fourmers(seq, len, scratch, bases, *row);
-  return row;
 }
 
 // Build a weighted ProbMinHash4 sketch for one contig and copy its
@@ -884,7 +873,7 @@ static const rabbit_pmh::Table *pmh_table(uint32_t m, uint64_t seed) {
 static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
                               uint64_t seed, uint32_t *out_winners32,
                               std::vector<uint64_t> &scratch,
-                              rb_marker::Counts &counts, uint8_t *out_codes = nullptr) {
+                              uint8_t *out_codes = nullptr) {
   // Thread-local pooled sketch: reuse one ProbMinHash4 per worker thread across
   // all contigs instead of constructing/destroying one per contig.  This removes
   // the per-contig register/winner/permutation malloc+free (and the allocator
@@ -911,7 +900,7 @@ static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
   if (len >= g_pmh_k) {
     constexpr size_t NB = rabbit_pmh::words;
     uint64_t base_cnt[4] = {};
-    const size_t total = collect_fourmers(seq, len, scratch, base_cnt, counts);
+    const size_t total = collect_fourmers(seq, len, scratch, base_cnt);
     if (total) {
       // E(v) = P(v) + 1_{v != rc(v)} P(rc(v)), matching canonical counts.
       const size_t vb = base_cnt[0]+base_cnt[1]+base_cnt[2]+base_cnt[3];
@@ -1203,7 +1192,6 @@ static void parse_fasta_buf(const char* buf, size_t len, CB&& cb) {
 // failure so the caller can use the kseq fallback.
 
 struct ContigRec {
-  rb_marker::CountRow counts;
   std::string  name;
   // Sequence location.  Exactly one of:
   //   seq_view_ptr != nullptr        → single-line: zero-copy slice of the mmap
@@ -1494,18 +1482,17 @@ static bool parse_fasta_mmap_parallel(
 
       if (is_large) {
         SketchRec rec;
-        rec.counts = std::make_unique<rb_marker::Counts>();
         rec.name = std::move(name);
         rec.len  = seq_len;
         if (byte_rows) {
           rec.codes.resize(pmh_m_arg);
           build_pmh_winners(seq_bytes, seq_len, pmh_k_arg, pmh_m_arg, 42u,
-                            nullptr, my_scratch, *rec.counts, rec.codes.data());
+                            nullptr, my_scratch, rec.codes.data());
         } else if (stream_pmh_arg) {
           rec.winners.resize(pmh_m_arg, 0u);
           build_pmh_winners(seq_bytes, seq_len,
                             pmh_k_arg, pmh_m_arg, /*seed=*/42u,
-                            rec.winners.data(), my_scratch, *rec.counts);
+                            rec.winners.data(), my_scratch);
         }
         if (!no_store_seqs_arg) {
           rec.seq_view_ptr = view_ptr;   // zero-copy (single-line) or nullptr
@@ -1515,7 +1502,6 @@ static bool parse_fasta_mmap_parallel(
         my_large.push_back(std::move(rec));
       } else if (is_small) {
         ContigRec rec;
-        rec.counts = short_counts(seq_bytes, seq_len);
         rec.name = std::move(name);
         rec.len  = seq_len;
         if (!no_store_seqs_arg) {
@@ -1908,14 +1894,13 @@ static bool parse_fasta_stream_parallel(
 
         if (is_large) {
           SketchRec rec;
-          rec.counts = std::make_unique<rb_marker::Counts>();
           rec.name     = std::move(name);
           rec.len      = seq_len;
           if (stream_pmh_arg) {
             rec.winners.resize(pmh_m_arg, 0u);
             build_pmh_winners(seq_bytes, seq_len,
                               pmh_k_arg, pmh_m_arg, /*seed=*/42u,
-                              rec.winners.data(), scratch, *rec.counts);
+                              rec.winners.data(), scratch);
           }
           if (!no_store_seqs_arg) {
             rec.arena_tid = cidx;     // arena slice retained
@@ -1927,7 +1912,6 @@ static bool parse_fasta_stream_parallel(
           out.large.push_back(std::move(rec));
         } else {                       // is_small (always stored, matches mmap)
           ContigRec rec;
-          rec.counts = short_counts(seq_bytes, seq_len);
           rec.name      = std::move(name);
           rec.len       = seq_len;
           rec.arena_tid = cidx;
@@ -2382,7 +2366,7 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
 // bin subcommand (also the legacy default entry point)
 // ═══════════════════════════════════════════════════════════════════════════
 static int rb_cmd_bin(int ac, char *av[]) try {
-  po::options_description desc("RabbitBin bin (V6-QU) options", 100, 50);
+  po::options_description desc("RabbitBin bin options", 100, 50);
   desc.add_options()
       ("help,h", "Show help")
       ("assembly,a", po::value<std::string>(&inFile), "Contig FASTA assembly (gzip ok) [required]")
@@ -2405,7 +2389,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       ("audit-graph-gold", po::value<std::string>(&g_audit_graph_gold), "Diagnostic only: audit production candidate/retained edges against CAMI gold without affecting binning")
       ("audit-graph-out", po::value<std::string>(&g_audit_graph_out), "[--audit-graph-gold] Output TSV (default: <output>.graph_audit.tsv)")
       ("full-header", po::value<bool>(&fullHeader)->zero_tokens(), "Keep full FASTA headers")
-      ("min-bin-size,s", po::value<size_t>(&min_bin_bp)->default_value(200000), "Min output bin size (bp)")
+      ("min-bin-size,s", po::value<size_t>(&min_bin_bp)->default_value(200000), "Minimum merged core size before recruitment (bp)")
       ("threads,t", po::value<size_t>(&numThreads)->default_value(0), "Threads (0=all available CPUs)")
       ("labels-only,l", po::value<bool>(&onlyLabel)->zero_tokens(), "Output contig names only")
       ("save-matrix", po::value<bool>(&saveCls)->zero_tokens(), "Save membership matrix")
@@ -2479,15 +2463,15 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   }
 
   if (fuse_bams.empty())
-    throw std::runtime_error("V6-QU requires coordinate-sorted BAMs (--bam or --bam-list) "
+    throw std::runtime_error("RabbitBin bin requires coordinate-sorted BAMs (--bam or --bam-list) "
                              "to measure dual depths");
   for (const auto &bam : fuse_bams)
     if (bam.size() >= 5 && bam.compare(bam.size() - 5, 5, ".cram") == 0)
-      throw std::runtime_error("V6-QU needs sorted BAM input for the native dual-depth reader");
+      throw std::runtime_error("RabbitBin bin needs sorted BAM input for the native dual-depth reader");
   if (fuse_dual_depth <= 0 || fuse_dual_depth > 255)
-    throw std::runtime_error("--dual-depth must be in [1, 255] for V6-QU");
+    throw std::runtime_error("--dual-depth must be in [1, 255] for binning");
   if (getenv("RABBIT_DEPTH_B2") && atoi(getenv("RABBIT_DEPTH_B2")) == 0)
-    throw std::runtime_error("V6-QU requires the B2 dual-depth reader. Unset RABBIT_DEPTH_B2");
+    throw std::runtime_error("RabbitBin bin requires the B2 dual-depth reader. Unset RABBIT_DEPTH_B2");
   if (vm.count("marker-cache-dir") && vm.count("no-marker-cache"))
     throw std::runtime_error("choose either --no-marker-cache or --marker-cache-dir");
   if (g_qc_annotate && g_markers_file.empty())
@@ -2541,7 +2525,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     }
   }
 
-  print_message("RabbitBin (%s) V6-QU using minContig %zu, "
+  print_message("RabbitBin (%s) using minContig %zu, "
                 "min_edge_weight %.16g, maxEdges %zu, "
                 "min_bin_bp %zu, PMH k=%d, sketch-m %u, seed=%llu\n",
                 version.c_str(), minContig, min_edge_weight,
@@ -2719,7 +2703,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
               g_seq_store.emplace_back(seq_ptr, seq_len);   // owned (buffer is transient)
               small_seqs.push_back(std::string_view(g_seq_store.back()));
               small_seq_lens.push_back(seq_len);
-              marker.small.push_back(short_counts(seq_ptr, seq_len));
               nobs1++;
             } else {
               if (outUnbinned && os) {
@@ -2896,7 +2879,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
           // store instead of copying (the map keeps its own key copy).
           contig_names.push_back(std::move(rec.name));
           seq_lens.push_back(rec.len);
-          marker.large.push_back(std::move(rec.counts));
           if (!no_store_seqs_mmap) seqs.push_back(rec_view(rec));
           if (byte_rows) {
             std::memcpy(g_win8.data() + r * blocks_per_row, rec.codes.data(), pmh_m_mmap);
@@ -2921,7 +2903,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
           small_contig_names.push_back(std::move(rec.name));
           if (!no_store_seqs_mmap) small_seqs.push_back(rec_view(rec));
           small_seq_lens.push_back(rec.len);
-          marker.small.push_back(std::move(rec.counts));
           nobs1++;
         }
         // If no single-line view referenced the mmap (e.g. a fully multi-line
@@ -3067,15 +3048,14 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                 const uint32_t pm = s_pmh_m;
                 const int      pk = s_pmh_k;
                 const size_t   ri = r;
-                auto *raw = marker.large.emplace_back(std::make_unique<rb_marker::Counts>()).get();
-#pragma omp task firstprivate(ri, sc, sl, pm, pk, raw)
+#pragma omp task firstprivate(ri, sc, sl, pm, pk)
                 {
                   const int tid = omp_get_thread_num();
                   // g_win_flat.data() is read at task execution time; safe
                   // because any reallocation is guarded by taskwait above.
                   uint32_t *wrow = g_win_flat.data() + ri * pm;
                   build_pmh_winners(sc, sl, pk, pm, /*seed=*/42u,
-                                    wrow, s_pmh_scratch[tid], *raw);
+                                    wrow, s_pmh_scratch[tid]);
                   free(sc);
                 }
               }
@@ -3089,7 +3069,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
               g_seq_store.emplace_back(seq->seq.s, seq->seq.l);  // kseq buffer is reused
               small_seqs.push_back(std::string_view(g_seq_store.back()));
               small_seq_lens.push_back(seq->seq.l);
-              marker.small.push_back(short_counts(seq->seq.s, seq->seq.l));
               nobs1++;
             } else {
               if (outUnbinned && os) {
@@ -3246,9 +3225,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       size_t ignored_too_small = 0;
 
       depth_matrix.resize(nobs, num_depth_samples, false);
-      // depth_var_matrix is intentionally left unallocated: its only reader,
-      // cal_depth_dist(), has no live call sites, so allocating + zero-filling
-      // nobs×S floats here was pure waste.  Revive both if cal_depth_dist returns.
       small_depth_matrix.resize(nobs1, num_depth_samples, false);
       depthMergeMark("depth_matrix_alloc", nobs + nobs1);
 
@@ -3290,9 +3266,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
         if (mean_bytes)
           std::memcpy(&depth_matrix(row, 0), means, mean_bytes);
-        // NOTE: depth_var_matrix is intentionally NOT filled — its only reader,
-        // cal_depth_dist(), has no live call sites, so the per-element variance
-        // store here was dead work.  Re-add this if cal_depth_dist is revived.
         r++;  num++;  totalSize += seq_lens[idx];
       }
       depthMergeMark("depth_large_copy", r);
@@ -3322,7 +3295,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       }
       depthMergeMark("depth_small_copy", r1);
 
-      // Release the contiguous matrix before allocating rank and marker
+      // Release the contiguous matrix before allocating rank and depth
       // features. Only per-name destruction benefits from asynchronous cleanup.
       // The contigs / small_contigs dedup maps are also done being read here;
       // fold their (string-key) teardown into the same detached thread.
@@ -3386,7 +3359,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       verbose_message("ProbMinHash4 (streaming pre-built): %zu rows of %d-bit winners\n",
                       nobs, g_win_bits);
     } else {
-      marker.large.resize(nobs);
       g_win_flat.assign((size_t)nobs * g_pmh_m, 0u);
     }
     verbose_message("ProbMinHash4 (k=%d, m=%u, baseline corrected)\n", g_pmh_k, g_pmh_m);
@@ -3399,7 +3371,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   // Per-thread reusable k-mer code buffer for the weighted ProbMinHash path.
   std::vector<std::vector<uint64_t>> threadPmhScratch(numThreads);
 
-  // Both the depth split and the marker model need the pre-rank values.
+  // Both the depth split and post-clustering need the pre-rank values.
   const auto *first = &depth_matrix(0, 0);
   g_depth_raw.assign(first, first + size_t(nobs) * num_depth_samples);
   // Normalize columns to compensate for different library sizes.
@@ -3420,9 +3392,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       if (!g_pmh_built_streaming) {
         const int tid = omp_get_thread_num();
         uint32_t *wrow32 = g_win_flat.data() + (size_t)r * g_pmh_m;
-        marker.large[r] = std::make_unique<rb_marker::Counts>();
         build_pmh_winners(seqs[r].data(), seqs[r].size(), g_pmh_k, g_pmh_m,
-                          g_pmh_seed, wrow32, threadPmhScratch[tid], *marker.large[r]);
+                          g_pmh_seed, wrow32, threadPmhScratch[tid]);
       }
 
       // ── Spearman ranking (Fusion E): rank depth_matrix[r] in-place per thread
@@ -3543,9 +3514,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     if (!g_win8.empty()) std::vector<rb_winners::WinnerBlock>().swap(g_win8);
     if (!g_win16.empty()) std::vector<uint16_t>().swap(g_win16);
     if (!g_win_flat.empty()) std::vector<uint32_t>().swap(g_win_flat);
-    // Build the marker matrix while scoring and clustering the graph. Its
-    // source projections and destination must coexist during the join, so
-    // wait until the packed winners and bounded neighbour heaps are gone.
+    // Transform existing dual depths while the CPU workers score the graph.
     marker.prepare(rb_marker_inputs());
     if (!g_gfa_file.empty()) inject_gfa_edges(g);
 
@@ -3655,7 +3624,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     rb_phase("depth split done");
     auto labels = marker.refine(rb_split_labels(cls));
     rb_assign_bins(cls, labels);
-    rb_phase("marker merge and calibrated recruitment done");
+    rb_phase("marker merge and selective recruitment done");
     if (g_emit_confidence) {
       // Final IDs differ from the original propagation labels.
       for (size_t i = 0; i < nobs; ++i)
@@ -3837,11 +3806,11 @@ int main(int ac, char *av[]) {
 #endif
     if (sub == "--help" || sub == "-h") {
       cout << "RabbitBin " << version << " (commit " << RabbitBin_GIT_COMMIT << ")\n\n"
-           << "Sketch-based metagenome binning with V6-QU marker refinement.\n\n"
+           << "Sketch-based metagenome binning with marker-constrained merging.\n\n"
            << "Usage: rabbitbin <command> [options]\n"
            << "       rabbitbin -a contigs.fa --bam sample.bam -o out\n\n"
            << "Commands:\n"
-           << "  bin     V6-QU binning from FASTA and coordinate-sorted BAMs\n"
+           << "  bin     Binning from FASTA and coordinate-sorted BAMs\n"
            << "  depth   BAM/CRAM -> MetaBAT/JGI depth TSV (supports --long-read, --reference)\n"
            << "  qc      Score a binning by SCG completeness/contamination (no gold standard)\n"
            << "  amber   Fast AMBER-compatible genome-binning evaluation (HQ/MQ/LQ)\n"

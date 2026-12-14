@@ -1,21 +1,15 @@
 #pragma once
-#include <array>
 #include <cstdint>
-#include <future>
 #include <memory>
 #include <string>
 #include <vector>
-#include "extract.h"
+#include "../impl/rb_input_pool.h"
 
 namespace rb_marker {
 using Labels = std::vector<int32_t>;
-using Counts = std::array<float, 136>;
-using CountRow = std::unique_ptr<Counts>;
-using CountRows = std::vector<CountRow>;
-struct Model;
+
 // Frozen after the FASTA/depth join. The pipeline joins its tasks before
-// the caller releases these names and row-major matrices. Only the first
-// half of each dual-coverage row is consumed by the marker model.
+// the caller releases the row-major dual depths and contig names.
 struct Names {
   const std::string *large = nullptr, *small = nullptr;
   size_t nlong = 0;
@@ -23,6 +17,7 @@ struct Names {
     return i < nlong ? large[i] : small[i - nlong];
   }
 };
+
 struct Inputs {
   Names names;
   std::vector<uint64_t> lengths;
@@ -42,9 +37,6 @@ public:
   rb_tasks::InputPool &pool();
   void prepare(Inputs input);
   Labels refine(Labels split);
-  // The input reader owns each row until the corresponding sketch task completes.
-  CountRows large, small;
-
 private:
   struct State;
   std::unique_ptr<State> s;

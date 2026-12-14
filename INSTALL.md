@@ -18,7 +18,7 @@ HTSlib is a C library linked into RabbitBin, not the `samtools` executable.
 Optional Python/Perl helper scripts need their respective interpreters only
 when invoked.
 
-V6-QU requires native marker support.
+Binning requires native marker support.
 The repository carries the [two reference files](data/marker/README.md) and
 [HMMER C sources](thirdparty/README.md). CMake checks their SHA-256 digests
 and uses local copies first. Only missing files trigger a download at configure
@@ -27,7 +27,7 @@ The installed program never downloads marker data.
 
 Keep `share/rabbitbin/marker/` beside the installation's `bin/` directory.
 If the references are missing, restore both files from the same source
-revision or reinstall the package. Check `rabbitbin bin --help` for V6-QU.
+revision or reinstall the package.
 
 ## Precompiled Linux release
 
@@ -78,8 +78,7 @@ On Ubuntu/Debian, install the needed development packages:
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends build-essential cmake git pkg-config \
   libboost-program-options-dev libboost-filesystem-dev libboost-system-dev \
-  libboost-graph-dev libboost-serialization-dev libboost-iostreams-dev \
-  libboost-regex-dev zlib1g-dev libhts-dev libdeflate-dev libssl-dev patch
+  libboost-iostreams-dev zlib1g-dev libhts-dev libdeflate-dev libssl-dev patch
 ```
 
 This avoids the all-components Boost package and does not request Python or
@@ -146,8 +145,9 @@ scripts needing those tools are outside the default image workflow.
   library locations; do not move/remove those dependencies after installing.
   A precompiled release must keep its sibling `lib/` directory.
 - **No bin FASTA files:** add `--bin-fasta`; the default output is TSV tables.
-- **Small assemblies** can produce empty output tables. V6-QU uses a 20,000 bp
-  merge floor even when the 200,000 bp output threshold is lowered.
+- **Small assemblies** can produce empty output tables. All nonempty clusters
+  can merge. Only clusters that reach `--min-bin-size` after merging can
+  recruit contigs. The default minimum is 200,000 bp.
   Recruitment requires at least one merged core that meets the output minimum.
 - **BAM/depth contigs do not match:** check that the exact same assembly was
   used for mapping and that IDs match its first whitespace-delimited headers.

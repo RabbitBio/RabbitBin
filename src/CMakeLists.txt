@@ -2,8 +2,7 @@
 set(Boost_NO_BOOST_CMAKE ON) # for backwards comptibility of cmake and boost >= 1.70
 option(RABBITBIN_STATIC_BOOST "Link Boost libraries statically" OFF)
 set(Boost_USE_STATIC_LIBS ${RABBITBIN_STATIC_BOOST})
-find_package(Boost 1.66.0 COMPONENTS program_options filesystem system graph
-  serialization iostreams regex REQUIRED)
+find_package(Boost 1.66.0 COMPONENTS program_options filesystem system iostreams REQUIRED)
 include_directories( ${Boost_INCLUDE_DIRS} )
 
 # find and use OpenMP
@@ -38,7 +37,7 @@ if(RABBITBIN_USE_VENDORED_BAM)
 endif()
 
 # RabbitBin: sketch-based metagenome binning.
-# Binning always computes dual and half-contig depths from BAM. The
+# Binning computes dual depths from BAM. The
 # standalone rabbit_depth binary also exposes the depth table writer.
 set(RABBITBIN_SRC rabbitbin.cpp probmh.cpp)
 list(APPEND RABBITBIN_SRC rabbit_depth.cpp)
@@ -293,6 +292,6 @@ install(TARGETS ${targets}
 
 # Build the native marker model.
 if(DEFINED RABBITBIN_ENABLE_MARKER AND NOT RABBITBIN_ENABLE_MARKER)
-  message(FATAL_ERROR "V6-QU requires native marker support. Remove -DRABBITBIN_ENABLE_MARKER=OFF.")
+  message(FATAL_ERROR "RabbitBin bin requires native marker support. Remove -DRABBITBIN_ENABLE_MARKER=OFF.")
 endif()
 add_subdirectory(marker)

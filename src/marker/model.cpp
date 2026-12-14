@@ -1,526 +1,277 @@
-// Single-partition marker merging and whole-contig recruitment.
 #include "model.h"
-#include "nearest_screen.h"
 #include "../impl/rb_tasks.h"
-#include "kernels.h"
 #include <algorithm>
-#include <bitset>
+#include <array>
 #include <cmath>
-#include <cstring>
 #include <limits>
-#include <memory>
 #include <numeric>
 #include <stdexcept>
+#include <tuple>
+#include <utility>
 
 namespace rb_marker {
 using namespace std;
 
-Labels compact(Labels labels, const Model &m, size_t minimum, Labels *retained) {
-  // Preserve numeric order when removing empty or undersized clusters.
-  int extent = 0;
-  for (int id : labels)
-    if (id >= 0) extent = max(extent, id + 1);
-  if (!extent) return labels;
-  vector<uint64_t> sizes(extent);
-  for (int i = 0; i < m.n; ++i)
-    if (labels[i] >= 0)
-      sizes[labels[i]] += m.lengths[i];
-  Labels ids(extent, -1);
-  int count = 0;
-  for (int j = 0; j < extent; ++j)
-    if (sizes[j] >= minimum && sizes[j]) {
-      if (retained) retained->push_back(j);
-      ids[j] = count++;
-    }
-  for (int &id : labels)
-    if (id >= 0) id = ids[id];
-  return labels;
+void Bin::join(const Bin &other) {
+  const float total = count + other.count;
+  for (size_t j = 0; j < mean.size(); ++j)
+    mean[j] = (count * mean[j] + other.count * other.mean[j]) / total;
+  count = total;
+  bp += other.bp;
+  markers |= other.markers;
+}
+
+float depth_distance(const float *x, const float *y, const vector<float> &scale) {
+  float sum = 0;
+  for (size_t j = 0; j < scale.size(); ++j) {
+    const float diff = x[j] - y[j];
+    sum += diff * diff / (2.f * scale[j]);
+  }
+  return sum / scale.size();
 }
 
 namespace {
-struct Parameters {
-  int k, d;
-  vector<float> mass, mean, variance, occupancy;
-  double exposure = 0;
+// Keep input order within bins and split ID order across bins. Both the
+// floating-point reductions and the tie break for equal distances depend on it.
+vector<Bin> fit_bins(const DepthFeatures &m, Labels &labels, int threads, vector<float> &scale) {
+  vector<Labels> members;
+  for (size_t i = 0; i < labels.size(); ++i) {
+    const int b = labels[i];
+    if (b < 0) continue;
+    if (size_t(b) >= members.size()) members.resize(size_t(b) + 1);
+    members[b].push_back(i);
+  }
+  members.erase(remove_if(members.begin(), members.end(),
+                          [](const Labels &rows) { return rows.empty(); }), members.end());
 
-  Parameters(const Model &m, const CoreRows &index, int threads)
-      : k(index.size()), d(m.d), mass(k), mean(size_t(k) * d), variance(size_t(k) * d), occupancy(k) {
-    vector<double> measured(k);
-    core_moments(index, d, m.x.data(), m.lengths.data(), threads,
-                 mass.data(), mean.data(), variance.data(), measured.data(), occupancy.data());
-    for (int b = 0; b < k; ++b) {
-      exposure += measured[b];
-      for (int q = 0; q < d; ++q) {
-        const size_t j = size_t(b) * d + q;
-        const float mu = mean[j] /= mass[b];
-        variance[j] = max(variance[j] / mass[b] - mu * mu, 0.f);
+  // Singletons supply a centre for merging but no within-bin information.
+  struct Within {
+    vector<float> variance;
+    double exposure = 0.;
+  };
+  vector<Within> within(members.size());
+  vector<Bin> bins(members.size());
+  rb_tasks::dynamic(bins.size(), threads, [&](size_t b) {
+    auto &bin = bins[b];
+    auto &w = within[b];
+    bin.count = float(members[b].size());
+    if (members[b].size() == 1) {
+      const int i = members[b].front();
+      labels[i] = b;
+      bin.bp = m.lengths[i];
+      bin.mean.assign(m.row(i), m.row(i) + m.d);
+      return;
+    }
+
+    constexpr double reference_bp = 2500.;
+    bin.mean.resize(m.d);
+    w.variance.resize(m.d);
+    for (int i : members[b]) {
+      labels[i] = b;
+      bin.bp += m.lengths[i];
+      w.exposure += reference_bp / m.lengths[i];
+      const auto *x = m.row(i);
+#pragma omp simd
+      for (int j = 0; j < m.d; ++j) {
+        bin.mean[j] += x[j];
+        w.variance[j] += x[j] * x[j];
       }
     }
-  }
-
-  // A merge uses the within/between decomposition of the second moment.
-  // The distance test keeps its own conservative uncertainty envelope.
-  void join(int a, int b) {
-    const float x = mass[a], y = mass[b], total = x + y;
-    for (int q = 0; q < d; ++q) {
-      const size_t i = size_t(a) * d + q, j = size_t(b) * d + q;
-      const float diff = mean[i] - mean[j];
-      variance[i] = (x * variance[i] + y * variance[j] + (x * y / total) * diff * diff) / total;
-      mean[i] = (x * mean[i] + y * mean[j]) / total;
+    for (int j = 0; j < m.d; ++j) {
+      bin.mean[j] /= bin.count;
+      w.variance[j] = max(w.variance[j] / bin.count - bin.mean[j] * bin.mean[j], 0.f);
     }
-    mass[a] = total;
+  });
+
+  // Pool scatter per unit of inverse length once, before any centres move.
+  double total = 0.;
+  vector<double> scatter(m.d);
+  for (size_t i = 0; i < bins.size(); ++i) {
+    if (bins[i].count < 2) continue;
+    total += within[i].exposure;
+    for (int j = 0; j < m.d; ++j)
+      scatter[j] += double(within[i].variance[j]) * bins[i].count;
+  }
+  scale.resize(m.d);
+  for (int j = 0; j < m.d; ++j) {
+    const float v = total > 0 ? float(scatter[j] / total) : 0.f;
+    scale[j] = v > 0 ? v : 1e-8f;
+  }
+  return bins;
+}
+
+// A block holds one centre per mask bit. Traverse coordinates in their
+// original order and vectorize across centres, never across the reduction.
+class DepthBlocks {
+public:
+  static constexpr int width = numeric_limits<uint32_t>::digits;
+
+  DepthBlocks(int n, const vector<float> &scale)
+      : count(n), d(scale.size()), columns(size_t((n + width - 1) / width) * d), lower(d) {
+    // The rounded reciprocal can lie above the true reciprocal. Stepping
+    // toward zero makes every product a lower bound on the original division.
+    for (int j = 0; j < d; ++j)
+      lower[j] = nextafter(1.f / (2.f * scale[j]), 0.f);
   }
 
-  // Recruitment only needs the retained means and variances, in label order.
-  void retain(const Labels &roots) {
-    k = roots.size();
-    for (int i = 0; i < k; ++i) {
-      const int src = roots[i];
-      if (src == i) continue;
-      copy_n(mean.data() + size_t(src) * d, d, mean.data() + size_t(i) * d);
-      copy_n(variance.data() + size_t(src) * d, d, variance.data() + size_t(i) * d);
+  void set(int i, const float *x) {
+    auto *block = columns.data() + size_t(i / width) * d;
+    for (int j = 0; j < d; ++j) block[j][i % width] = x[j];
+  }
+
+  // Only rule out distances strictly above the current bound. All survivors
+  // use depth_distance, including exact ties and the radius boundary.
+  template<class Visit>
+  void visit(const float *x, int start, float limit, Visit candidate) const {
+    const auto *block = columns.data() + size_t(start / width) * d;
+    Column sum{};
+    for (int j = 0; j < d; ++j) {
+#pragma omp simd
+      for (int b = 0; b < width; ++b) {
+        const float diff = x[j] - block[j][b];
+        sum[b] += diff * diff * lower[j];
+      }
+    }
+    uint32_t mask = 0;
+#pragma omp simd reduction(|:mask)
+    for (int b = 0; b < width; ++b)
+      if (!(sum[b] / d > limit)) mask |= uint32_t(1) << b;
+    while (mask) {
+      const int i = start + __builtin_ctz(mask);
+      if (i < count) candidate(i);
+      mask &= mask - 1;
     }
   }
 
-  // Pool the observed within-cluster scatter per unit of inverse length.
-  // This is an empirical scale, not a separate estimate of technical error.
-  vector<float> pooled_scale() const {
-    vector<double> scatter(d);
-    for (int b = 0; b < k; ++b)
-      for (int q = 0; q < d; ++q)
-        scatter[q] += double(variance[size_t(b) * d + q]) * mass[b];
-    vector<float> scale(d, 1e-8f);
-    for (int q = 0; q < d; ++q)
-      if (scatter[q] > 0 && exposure > 0) scale[q] = scatter[q] / exposure;
-    return scale;
-  }
+private:
+  using Column = array<float, width>;
+  int count, d;
+  vector<Column> columns;
+  vector<float> lower;
 };
 
-// Compare several queries against a contiguous tile of transposed centroids.
-// Vector lanes are distinct centroids, so SIMD width cannot reorder a sum.
-constexpr int lanes = 32;
-#ifdef RB_MARKER_AVX512
-constexpr int queries = NearestScreen::batch;
-#else
-constexpr int queries = 4;
-#endif
-#ifdef RB_MARKER_AVX512
-// Keep the queries' sums in registers for the entire tile. The marker
-// target disables contraction, so each square rounds before the addition.
-__attribute__((target("avx512f")))
-void distances512(const float *centers, const float *x, int dims, const float *limit,
-                  float *out, uint32_t *passed) {
-  static_assert(lanes == 32 && queries == 8);
-  __m512 left[queries], right[queries];
-  for (int r = 0; r < queries; ++r)
-    left[r] = right[r] = _mm512_setzero_ps();
-  for (int j = 0; j < dims; ++j) {
-    const __m512 lo = _mm512_loadu_ps(centers + j * lanes);
-    const __m512 hi = _mm512_loadu_ps(centers + j * lanes + 16);
-    for (int r = 0; r < queries; ++r) {
-      const __m512 value = _mm512_set1_ps(x[r * dims + j]);
-      const __m512 a = _mm512_sub_ps(lo, value);
-      const __m512 b = _mm512_sub_ps(hi, value);
-      left[r] = _mm512_add_ps(left[r], _mm512_mul_ps(a, a));
-      right[r] = _mm512_add_ps(right[r], _mm512_mul_ps(b, b));
-    }
+using Edge = tuple<float, int, int>;
+
+// The complete key (distance, left ID, right ID) is unique. Disjoint
+// key ranges can be sorted independently without changing the join order.
+void order_edges(Edge *begin, Edge *end, int workers) {
+  if (workers <= 1 || end - begin <= 1) {
+    sort(begin, end);
+    return;
   }
-  for (int r = 0; r < queries; ++r) {
-    const __m512 cutoff = _mm512_set1_ps(limit[r]);
-    // Unordered values must reach the scalar tie/NaN handling below.
-    const uint32_t lo = _mm512_cmp_ps_mask(left[r], cutoff, _CMP_NGE_UQ);
-    const uint32_t hi = _mm512_cmp_ps_mask(right[r], cutoff, _CMP_NGE_UQ);
-    passed[r] = lo | (hi << 16);
-    if (passed[r]) {
-      _mm512_storeu_ps(out + r * lanes, left[r]);
-      _mm512_storeu_ps(out + r * lanes + 16, right[r]);
-    }
-  }
+  auto *mid = begin + (end - begin) / 2;
+  nth_element(begin, mid, end);
+#pragma omp task firstprivate(begin, mid, workers)
+  { order_edges(begin, mid, workers / 2); }
+  order_edges(mid, end, workers - workers / 2);
+#pragma omp taskwait
 }
 
-__attribute__((target_clones("avx2", "default")))
-#endif
-void distances(const float *centers, const float *x, int dims, const float *limit,
-               float *out, uint32_t *passed) {
-  alignas(64) float sums[queries][lanes] = {};
-  // Keep one partial distance live across four coordinates. This reduces
-  // loads and stores of the tile while preserving the original addition
-  // order, including tails and exact ties in the nearest-centre list.
-  int q = 0;
-  for (; q + 4 <= dims; q += 4) {
-    const float *row = centers + q * lanes;
-#pragma omp simd
-    for (int b = 0; b < lanes; ++b) {
-      for (int r = 0; r < queries; ++r) {
-        const float *v = x + r * dims + q;
-        float sum = sums[r][b];
-        const float d0 = row[b] - v[0];
-        const float d1 = row[lanes + b] - v[1];
-        const float d2 = row[2 * lanes + b] - v[2];
-        const float d3 = row[3 * lanes + b] - v[3];
-        sum += d0 * d0;
-        sum += d1 * d1;
-        sum += d2 * d2;
-        sum += d3 * d3;
-        sums[r][b] = sum;
-      }
-    }
-  }
-  for (; q < dims; ++q) {
-    const float *row = centers + q * lanes;
-    for (int r = 0; r < queries; ++r) {
-      float val = x[r * dims + q];
-#pragma omp simd
-      for (int b = 0; b < lanes; ++b) {
-        float diff = row[b] - val;
-        sums[r][b] += diff * diff;
-      }
-    }
-  }
-  // The kth distance can only decrease as we insert finite candidates.
-  // Skip whole tiles without writing them out, then visit the remaining
-  // lanes in order so equal distances still favour the earlier centre.
-  static_assert(lanes == 32, "one bit per centre");
-  for (int r = 0; r < queries; ++r) {
-    uint32_t bits = 0;
-#pragma omp simd reduction(| : bits)
-    for (int u = 0; u < lanes; ++u)
-      bits |= uint32_t(!(sums[r][u] >= limit[r])) << u;
-    passed[r] = bits;
-    if (bits) std::memcpy(out + r * lanes, sums[r], sizeof(sums[r]));
-  }
-}
+vector<Edge> merge_edges(const vector<Bin> &bins, const vector<float> &scale, int threads) {
+  const int n = bins.size();
+  constexpr int width = DepthBlocks::width;
+  DepthBlocks index(n, scale);
+  for (int i = 0; i < n; ++i) index.set(i, bins[i].mean.data());
 
-struct Nearest {
-  int first, d, blocks;
-  size_t active;
-  vector<float> scale, centers;
-#ifdef RB_MARKER_AVX512
-  unique_ptr<NearestScreen> filter;
-#endif
-  Nearest(const Parameters &p, int start, int dims, bool merging = false)
-      : first(start), d(dims), active(p.k), scale(d) {
-    if (!active)
-      throw runtime_error("marker model has no active components");
-    blocks = (active + lanes - 1) / lanes;
-    centers.resize(size_t(blocks) * lanes * d);
-    for (int j = 0; j < d; ++j) {
-      float mean = 0, var = 0;
-      auto value = [&](int i) { return p.mean[size_t(i) * p.d + first + j]; };
-      for (size_t i = 0; i < active; ++i)
-        mean += value(i);
-      mean /= active;
-      for (size_t i = 0; i < active; ++i) {
-        float diff = value(i) - mean;
-        var += diff * diff;
-      }
-      scale[j] = max(sqrt(var / active), merging ? 1e-5f : 1e-4f);
-      for (size_t b = 0; b < active; ++b)
-        centers[(size_t(b) / lanes * d + j) * lanes + b % lanes] = value(b) / scale[j];
-    }
-#ifdef RB_MARKER_AVX512
-    filter = make_unique<NearestScreen>(centers.data(), active, d);
-#endif
-  }
-  struct Buffer {
-    vector<float> query, scratch;
-    vector<uint32_t> masks;
-    explicit Buffer(const Nearest &index) : query(size_t(queries) * index.d) {
-#ifdef RB_MARKER_AVX512
-      scratch.resize(index.filter->scratch_size());
-      masks.resize(scratch.size() / lanes);
-#endif
-    }
-  };
-  void search(const float *x, int stride, const int32_t *rows, size_t nrows, int top,
-              int width, int offset, int32_t *ids, Buffer &buffer) const {
-    const int k = min<int>(top, active);
-    auto &query = buffer.query;
-    auto measure = distances;
-#ifdef RB_MARKER_AVX512
-    if (__builtin_cpu_supports("avx512f")) measure = distances512;
-    static_assert(queries == NearestScreen::batch && lanes == NearestScreen::width);
-    const auto &screen = *filter;
-    auto &scratch = buffer.scratch;
-    auto &masks = buffer.masks;
-#endif
-    for (int t = 0; t < int(nrows); t += queries) {
-      int count = min<int>(queries, nrows - t);
-      // Keep the insertion lists local while scanning all centres.
-      // Commit each result once, in query order, including unset slots.
-      float best[queries][8];
-      int32_t nearest[queries][8];
-      for (int r = 0; r < count; ++r) {
-        fill_n(best[r], k, numeric_limits<float>::infinity());
-        fill_n(nearest[r], k, -1);
-        const size_t row = rows ? rows[t + r] : t + r;
-        const float *src = x + row * stride + first;
-        for (int j = 0; j < d; ++j)
-          query[r * d + j] = src[j] / scale[j];
-      }
-      auto insert = [&](int r, int c, float v) {
-        auto *indices = nearest[r];
-        int a = k - 1;
-        while (a && v < best[r][a - 1]) {
-          best[r][a] = best[r][a - 1];
-          indices[a] = indices[a - 1];
-          --a;
-        }
-        best[r][a] = v;
-        indices[a] = c;
-      };
-#ifdef RB_MARKER_AVX512
-      if (!scratch.empty() && count == queries && k <= 8 &&
-          screen.candidates(centers.data(), query.data(), scratch.data(), masks.data(), k)) {
-        for (int r = 0; r < queries; ++r) {
-          for (int b = 0; b < blocks; ++b) {
-            uint32_t bits = masks[r * blocks + b];
-            while (bits) {
-              const int c = b * lanes + __builtin_ctz(bits);
-              bits &= bits - 1;
-              const float v = screen.distance(c, query.data() + r * d);
-              if (v < best[r][k - 1]) insert(r, c, v);
-            }
-          }
-        }
-      } else
-#endif
-      {
-        for (int b = 0; b < blocks; ++b) {
-          alignas(64) float dist[queries * lanes];
-          float limit[queries] = {};
-          for (int r = 0; r < count; ++r) limit[r] = best[r][k - 1];
-          uint32_t passed[queries];
-          measure(&centers[size_t(b) * lanes * d], query.data(), d, limit, dist, passed);
-          const int size = min<int>(lanes, active - b * lanes);
-          const uint32_t valid = ~uint32_t(0) >> (lanes - size);
-          for (int r = 0; r < count; ++r) {
-            uint32_t bits = passed[r] & valid;
-            while (bits) {
-              const int u = __builtin_ctz(bits);
-              bits &= bits - 1;
-              float v = dist[r * lanes + u];
-              if (v >= best[r][k - 1])
-                continue;
-              // A NaN breaks monotonicity. Resume the scalar scan for
-              // every subsequent lane, even those above the old cutoff.
-              if (std::isnan(v)) bits = valid & (~uint32_t(1) << u);
-              insert(r, b * lanes + u, v);
-            }
-          }
-        }
-      }
-      for (int r = 0; r < count; ++r)
-        copy_n(nearest[r], k, ids + size_t(t + r) * width + offset);
-    }
-  }
-};
-
-// Predict the expected score of each core member after one additional
-// independent perturbation with the same inverse-length variance. The
-// expected squared residual increases by eta, and the variance by eta.
-double cutoff(const Model &m, const Labels &labels, const Labels &cores,
-              const Parameters &p, int threads) {
-  vector<double> scores(cores.size());
-  rb_tasks::ranges(scores.size(), threads, [&](size_t start, size_t end) {
-    vector<double> terms(m.d);
-    for (size_t r = start; r < end; ++r) {
-      const size_t i = cores[r], at = size_t(labels[i]) * m.d;
-      scores[r] = row_score(m.d, m.x.data() + i * m.d, p.mean.data() + at,
-                            p.variance.data() + at, m.noise.data(), m.lengths[i],
-                            Observation::Core, terms.data());
-    }
-  });
-  return quantile(scores, .01);
-}
-} // namespace
-
-// Utility of the better supported marker panel. Penalize both the proportion
-// of duplicated groups and the excess copy count relative to panel size.
-using MarkerCounts = array<int, 120>;
-static double marker_utility(const MarkerCounts &counts) {
-  double best = -numeric_limits<double>::infinity();
-  for (auto [first, last] : {pair{0, 55}, pair{16, 120}}) {
-    int present = 0, duplicated = 0, extra = 0;
-    for (int j = first; j < last; ++j) {
-      present += counts[j] > 0;
-      duplicated += counts[j] > 1;
-      extra += max(counts[j] - 1, 0);
-    }
-    const double score = double(present) / (last - first) -
-                         .5 * duplicated / max(present, 1) - .5 * extra / (last - first);
-    best = max(best, score);
-  }
-  return best;
-}
-
-// The core is fixed. A single batch of additions is accepted or declined
-// per core, without ranking bins or assigning a rejected row to another core.
-static void check_additions(const Model &m, int k, const Labels &core, const Labels &query,
-                            Labels &next) {
-  vector<MarkerCounts> counts(k);
-  auto add = [&](int row, int bin) {
-    for (size_t h = m.marker_offsets[row]; h < m.marker_offsets[row + 1]; ++h)
-      ++counts[bin][m.marker_groups[h]];
-  };
-  for (int i = 0; i < m.n; ++i)
-    if (core[i] >= 0) add(i, core[i]);
-  vector<double> before(k);
-  for (int j = 0; j < k; ++j)
-    before[j] = marker_utility(counts[j]);
-  for (int i : query)
-    if (next[i] >= 0) add(i, next[i]);
-  vector<unsigned char> decline(k);
-  for (int j = 0; j < k; ++j)
-    decline[j] = marker_utility(counts[j]) < before[j];
-  for (int i : query)
-    if (next[i] >= 0 && decline[next[i]]) next[i] = -1;
-}
-
-static Labels recruit(const Model &m, Labels labels, const Parameters &p, int threads) {
-  const int k = p.k;
-  if (!k) return labels;
-  Labels query, cores;
-  for (int i = 0; i < m.n; ++i)
-    (labels[i] < 0 ? query : cores).push_back(i);
-  if (query.empty()) return labels;
-  Nearest a(p, 0, 32), b(p, 32, m.d - 32);
-  const int half = min<int>(6, a.active), width = 2 * half;
-  const double threshold = cutoff(m, labels, cores, p, threads);
-  // Each worker carries a tile all the way from both nearest-neighbour
-  // searches to the posterior. No synchronization is needed between tiles.
-  // Only the last tile can have a partial SIMD group.
-  constexpr size_t tile = 1024;
-  static_assert(tile % queries == 0, "do not split SIMD query groups");
-  const size_t total = query.size();
-  const size_t tiles = (total + tile - 1) / tile;
-  const size_t blocks = min(tiles, size_t(threads) * 8);
-  vector<size_t> starts(blocks + 1);
-  for (size_t i = 0; i <= blocks; ++i)
-    starts[i] = min(total, (tiles * i / blocks) * tile);
-  Labels next = labels;
-  rb_tasks::each(blocks, threads, [&](size_t block) {
-    Nearest::Buffer left(a), right(b);
-    Labels ids(tile * width);
-    vector<float> scores(tile * width);
-    vector<double> terms(m.d);
-    for (size_t first = starts[block]; first < starts[block + 1]; first += tile) {
-      const size_t count = min(tile, starts[block + 1] - first);
-      const auto *rows = query.data() + first;
-      const float *x = m.x.data();
-      const auto *lengths = m.lengths.data();
-      a.search(x, m.d, rows, count, 6, width, 0, ids.data(), left);
-      b.search(x, m.d, rows, count, 6, width, half, ids.data(), right);
-      for (size_t z = 0; z < count; ++z) {
-        int32_t *row = &ids[z * width];
-        sort(row, row + width);
-        for (int j = width - 1; j > 0; --j)
-          if (row[j] == row[j - 1]) row[j] = -1;
-      }
-      rb_score_block(count, m.d, width, rows, x, lengths, ids.data(), p.mean.data(),
-                     p.variance.data(), m.noise.data(), terms.data(), scores.data());
-      for (size_t z = 0; z < count; ++z) {
-        const auto *c = &ids[z * width];
-        auto *scores_row = &scores[z * width];
-        const int best = max_element(scores_row, scores_row + width) - scores_row;
-        const float peak = scores_row[best];
-        if (peak < threshold || !isfinite(peak)) continue;
-        // The best softmax numerator is one after shifting by the peak.
-        float sum = 0;
-        for (int j = 0; j < width; ++j) sum += exp(scores_row[j] - peak);
-        if (1.f / sum >= .9f) next[rows[z]] = c[best];
+  vector<vector<Edge>> rows((n + width - 1) / width);
+  rb_tasks::dynamic(rows.size(), threads, [&](int r) {
+    for (int k = r * width; k < n; k += width) {
+      for (int i = r * width; i < min(n, (r + 1) * width); ++i) {
+        const auto *x = bins[i].mean.data();
+        index.visit(x, k, 1.f, [&](int j) {
+          if (j <= i) return;
+          const float d = depth_distance(x, bins[j].mean.data(), scale);
+          if (d <= 1 && (bins[i].markers & bins[j].markers).none())
+            rows[r].emplace_back(d, i, j);
+        });
       }
     }
   });
-  check_additions(m, k, labels, query, next);
-  return next;
+  size_t count = 0;
+  for (const auto &row : rows) count += row.size();
+  vector<Edge> edges;
+  edges.reserve(count);
+  for (const auto &row : rows) edges.insert(edges.end(), row.begin(), row.end());
+  rows.clear();
+  if (!edges.empty())
+    rb_tasks::run(threads, [&] { order_edges(edges.data(), edges.data() + edges.size(), threads); });
+  return edges;
 }
 
-static void merge_cores(const Model &m, Labels &labels, Parameters &p, int threads) {
-  const int k = p.k;
-  vector<bitset<120>> present(k);
-  for (int i = 0; i < m.n; ++i)
-    if (labels[i] >= 0)
-      for (size_t j = m.marker_offsets[i]; j < m.marker_offsets[i + 1]; ++j)
-        present[labels[i]].set(m.marker_groups[j]);
-  const int d = m.d;
-  vector<float> spread(p.variance.size());
-  for (int i = 0; i < k; ++i)
-    for (int j = 0; j < d; ++j) {
-      const size_t at = size_t(i) * d + j;
-      spread[at] = (p.variance[at] + m.noise[j]) / max(1.f, sqrt(p.occupancy[i]));
-    }
-  Labels uf(k);
-  iota(uf.begin(), uf.end(), 0);
-  Labels near(size_t(k) * 8, -1);
-  const Nearest index(p, 0, d, true);
-  rb_tasks::ranges((k + queries - 1) / queries, threads, [&](size_t begin, size_t end) {
-    Nearest::Buffer buf(index);
-    size_t first = begin * queries;
-    index.search(p.mean.data() + first * d, d, nullptr, min<size_t>(k, end * queries) - first,
-                 8, 8, 0, near.data() + first * 8, buf);
-  });
-  auto distance = [&](int i, int j) {
-    float sum = 0;
-    for (int q = 0; q < d; ++q) {
-      size_t a = size_t(i) * d + q, b = size_t(j) * d + q;
-      float diff = p.mean[a] - p.mean[b];
-      sum += diff * diff / (spread[a] + spread[b]);
-    }
-    return sum / d;
-  };
+using Centers = vector<vector<float>>;
+Centers merge_bins(vector<Bin> bins, const vector<float> &scale, Labels &labels,
+                   size_t minimum, int threads) {
+  Labels parent(bins.size());
+  iota(parent.begin(), parent.end(), 0);
   auto root = [&](int i) {
-    while (uf[i] != i) {
-      uf[i] = uf[uf[i]];
-      i = uf[i];
+    while (parent[i] != i) {
+      parent[i] = parent[parent[i]];
+      i = parent[i];
     }
     return i;
   };
-  vector<tuple<float, int, int>> edges;
-  for (int i = 0; i < k; ++i)
-    for (int q = 0; q < 8; ++q) {
-      int j = near[size_t(i) * 8 + q];
-      if (j < 0 || j == i || (present[i] & present[j]).any())
-        continue;
-      // In the union of two directed neighbour lists, the reverse edge
-      // is redundant only if the smaller index also listed the larger.
-      if (j < i) {
-        const auto first = near.begin() + size_t(j) * 8;
-        if (find(first, first + 8, i) != first + 8) continue;
-      }
-      float score = distance(i, j);
-      if (score <= 1)
-        edges.emplace_back(score, min(i, j), max(i, j));
-    }
-  sort(edges.begin(), edges.end());
-  for (auto [score, a, b] : edges) {
-    int i = root(a), j = root(b);
-    if (i == j || (present[i] & present[j]).any() || distance(i, j) > 1)
-      continue;
-    p.join(i, j);
-    for (int q = 0; q < d; ++q) {
-      const size_t u = size_t(i) * d + q, v = size_t(j) * d + q;
-      spread[u] = max(spread[u], spread[v]);
-    }
-    present[i] |= present[j];
-    uf[j] = i;
+  // Generate candidates once. Recheck current roots because a previous
+  // join may have changed either centre or introduced a marker conflict.
+  for (auto [score, a, b] : merge_edges(bins, scale, threads)) {
+    const int i = root(a), j = root(b);
+    if (i == j || (bins[i].markers & bins[j].markers).any()) continue;
+    if (depth_distance(bins[i].mean.data(), bins[j].mean.data(), scale) > 1) continue;
+    bins[i].join(bins[j]);
+    parent[j] = i;
   }
-  for (int &id : labels)
-    if (id >= 0)
-      id = root(id);
+
+  // A small component releases its members for the single recruitment pass.
+  Centers cores;
+  Labels ids(bins.size(), -1);
+  for (int i = 0; i < int(bins.size()); ++i) {
+    if (parent[i] != i || bins[i].bp < minimum) continue;
+    ids[i] = cores.size();
+    cores.push_back(std::move(bins[i].mean));
+  }
+  for (int i = 0; i < int(ids.size()); ++i) ids[i] = ids[root(i)];
+  for (int &b : labels)
+    if (b >= 0) b = ids[b];
+  return cores;
 }
 
-Labels refine_partition(Model &m, Labels split, size_t floor, int threads) {
-  if (split.empty()) return split;
-  Labels labels = compact(std::move(split), m, merge_min_bp);
-  const int k = *max_element(labels.begin(), labels.end()) + 1;
-  if (!k) return labels;
-  Parameters p(m, CoreRows(m.n, k, labels.data(), threads), threads);
-  m.noise = p.pooled_scale();
-  merge_cores(m, labels, p, threads);
-  Labels roots;
-  labels = compact(std::move(labels), m, floor, &roots);
-  p.retain(roots);
-  return recruit(m, std::move(labels), p, threads);
+void recruit(const DepthFeatures &m, Labels &labels, const Centers &cores,
+             const vector<float> &scale, int threads) {
+  DepthBlocks index(cores.size(), scale);
+  for (int i = 0; i < int(cores.size()); ++i) index.set(i, cores[i].data());
+  const double factor = 1. + sqrt(2. / m.d);
+  rb_tasks::each(labels.size(), threads, [&](size_t i) {
+    if (labels[i] >= 0) return;
+    // Include ties in the runner-up distance so an ambiguous query is rejected.
+    float best = numeric_limits<float>::infinity(), second = best;
+    int winner = -1;
+    for (int k = 0; k < int(cores.size()); k += DepthBlocks::width) {
+      index.visit(m.row(i), k, second, [&](int b) {
+        const float v = depth_distance(m.row(i), cores[b].data(), scale);
+        if (v < best) {
+          second = best;
+          best = v;
+          winner = b;
+        } else if (v < second) {
+          second = v;
+        }
+      });
+    }
+    if (best <= 1 && best < second && best * factor <= second)
+      labels[i] = winner;
+  });
+}
+} // namespace
+
+Labels refine_partition(const DepthFeatures &m, Labels labels, size_t minimum, int threads,
+                        const string &hits) {
+  if (labels.size() != m.lengths.size())
+    throw runtime_error("inconsistent depth and split rows");
+  vector<float> scale;
+  auto bins = fit_bins(m, labels, threads, scale);
+  if (bins.empty()) return labels;
+  assign_markers(bins, m.names, labels, hits);
+  const auto cores = merge_bins(std::move(bins), scale, labels, minimum, threads);
+  if (!cores.empty()) recruit(m, labels, cores, scale, threads);
+  return labels;
 }
 } // namespace rb_marker

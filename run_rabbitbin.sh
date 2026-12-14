@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pass BAMs directly so V6-QU sees the same whole and half-contig depths.
+# Pass sorted BAMs directly to the native dual-depth reader.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 export PATH="$script_dir:$PATH"

@@ -38,17 +38,17 @@ Measured results, cache conditions and equivalence checks are documented in
 ## Native marker execution
 
 The [historical cold-input measurements](marker-performance.md) cover
-earlier versions. They do not measure V6-QU.
+earlier versions of the binning pipeline.
 
 * Four-base PMH sketches up to 2,048 registers share a table generated from
   the configured width and seed. Each register checks possible arrivals in
   time order, using the maximum input weight for a conservative stopping
   bound. Equal times retain the original ascending word order. Larger
   sketch widths use the direct generator.
-* The FASTA reader collects canonical 4-mer counts once per retained contig.
-  PMH and the composition projection share the large-contig counts. Only
+* Canonical 4-mer counts are local to sketch construction for large
+  contigs. Post-clustering uses whole-contig depth. Only
   `--export-fragment-depth` requests half-contig measurements from the BAM reader.
 * Marker scanning can overlap BAM reading and sketch construction. The
-  whole-contig projection can overlap graph scoring and clustering. V6-QU
+  dual-depth transform can overlap graph scoring and clustering. The merge
   waits for both after depth splitting. Measure elapsed time for the full
   process to account for this overlap.

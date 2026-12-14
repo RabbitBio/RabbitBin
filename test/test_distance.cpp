@@ -79,6 +79,6 @@ int main() {
         throw std::runtime_error("cluster assignments or convergence changed");
     }
   }
-  std::cout << "SIMD assignments and recruitment match scalar reductions\n";
+  std::cout << "SIMD assignments and distances match scalar reductions\n";
 #endif
 }

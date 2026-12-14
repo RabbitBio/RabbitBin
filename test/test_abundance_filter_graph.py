@@ -1,4 +1,4 @@
-"""Verify identical graph edges and QU bins with scalar and batched depth filters."""
+"""Verify identical graph edges and final bins with scalar and batched depth filters."""
 
 import csv
 import os
@@ -78,7 +78,7 @@ def main():
         outputs.append((graph, bins, prefix.with_suffix(".members.tsv").read_bytes()))
         if outputs[-1] != outputs[0]:
             raise AssertionError(f"graph, bin stats or members differ: {label}")
-    print("Batched depth filters match scalar graph and QU memberships")
+    print("Batched depth filters match scalar graph and final memberships")
 
 
 if __name__ == "__main__":

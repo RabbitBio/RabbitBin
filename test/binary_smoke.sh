@@ -23,7 +23,7 @@ gzip -c 'assembly space.fa' > 'assembly space.fa.gz'
 RB_LABEL='binary test' "$package/bin/run_rabbitbin.sh" \
   --min-bin-size 0 --threads 2 --seed 42 'assembly space.fa' 'sample one.bam'
 for members in bam.members.tsv gz.members.tsv ./*.rabbitbin-*/out.members.tsv; do
-  test "$(wc -l < "$members")" -eq 1
+  test "$(wc -l < "$members")" -eq 2
   grep -F $'BinNum\tSequenceName\tTotalDepth' "$members"
 done
 bash "$package/test/marker_smoke.sh" "$package/bin/rabbitbin"

@@ -1,6 +1,6 @@
 # Additional commands and options
 
-For installation and a first V6-QU run, see the [README](../README.md).
+For installation and a first run, see the [README](../README.md).
 The [pipeline description](pipeline.md) covers the graph and marker rules.
 
 ## Commands
@@ -16,7 +16,7 @@ Use `rabbitbin bin -a contigs.fa --bam sample.bam -o out` for a single BAM.
 Read-mapping subcommands (`map`, `bwa`, `sortbam`, `bai`) exist only in builds
 configured with `-DRABBITBIN_ENABLE_MAP=ON`.
 
-## Coverage for V6-QU
+## Dual-channel coverage
 
 Each sample contributes an all-read channel and a MAPQ-filtered channel.
 Merging and recruitment use whole-contig measurements. Binning requires
@@ -51,7 +51,7 @@ rabbitbin amber \
 | `-t, --threads` | 0 (all) | Worker threads |
 | `-m, --min-contig` | 2500 | Minimum length of a clustered contig (must be ≥1500) |
 | `--min-small-contig` | 1000 | Minimum length of a recruitable short contig (must be ≥1000); shorter contigs are discarded |
-| `-s, --min-bin-size` | 200000 | Minimum output bin size (bp) |
+| `-s, --min-bin-size` | 200000 | Minimum merged core length before recruitment (bp) |
 | `--max-edges` | 200 | Maximum PMH neighbours per contig among production-feasible pairs, before mutual filtering |
 | `--sketch-m` | 500 | Number of ProbMinHash registers |
 | `--validate-pmh-gold` | — | Evaluate sequence-only PMH top-N neighbourhoods against CAMI gold, write TSV, and exit |

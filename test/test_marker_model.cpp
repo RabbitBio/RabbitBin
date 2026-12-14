@@ -1,17 +1,14 @@
-// Small numerical regression checks independent of the CAMI datasets.
+// Numerical regression checks independent of external data.
 #include "src/marker/model.h"
-#include "src/marker/nearest_screen.h"
-#include <algorithm>
-#include <random>
-#include <numeric>
 #include "src/impl/rb_tasks.h"
-#include "scripts/marker/kernels.h"
 #include "scripts/marker/marker_scan.h"
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <future>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
-#include <tuple>
 
 using namespace rb_marker;
 
@@ -36,7 +33,7 @@ static void check_shared_workers() {
     for (auto &v : visits) v = 0;
     std::vector<std::future<void>> futures;
     for (auto source : {rb_tasks::InputPool::depth, rb_tasks::InputPool::screen,
-                        rb_tasks::InputPool::composition, rb_tasks::InputPool::scoring,
+                        rb_tasks::InputPool::post_depth, rb_tasks::InputPool::scoring,
                         rb_tasks::InputPool::graph}) {
       futures.push_back(pool.submit(source, visits.size(), [&](size_t i) { ++visits[i]; }));
     }
@@ -51,323 +48,133 @@ static void check_shared_workers() {
     pool.each(rb_tasks::InputPool::assembly, visits.size(), [&](size_t i) { ++visits[i]; });
     pool.finish();
 
-    std::future<void> background;
     rb_tasks::run(workers, [&] {
-      background = rb_tasks::submit([&] {
-        rb_tasks::dynamic(visits.size(), workers, [&](size_t i) { ++visits[i]; });
-      });
+      rb_tasks::dynamic(visits.size(), workers, [&](size_t i) { ++visits[i]; });
       rb_tasks::each(visits.size(), workers, [&](size_t i) { ++visits[i]; });
     });
-    background.get();
     for (auto &v : visits)
       if (v != 8) throw std::runtime_error("range repeated or skipped");
   }
 }
 
-static void check_moments(int d) {
-  const int n = 353, k = 13;
-  std::vector<float> x(n*d);
-  std::vector<uint64_t> lengths(n);
-  Labels labels(n);
+static void check_depth() {
+  rb_tasks::InputPool pool(2);
+  float large[] = {4, 9, 0, 4, 1, 0, 0, 0}, small[] = {0, 16, 1, 2};
+  Inputs input{{nullptr, nullptr, 2}, {2500, 3000, 1500}, large, small, 2};
+  // The two long rows give a prior of 1, regardless of the short row.
+  const auto depth = prepare_depth(input, pool);
+  const std::vector<float> expected = {2, 3, 0, float(std::sqrt(4./5)), 1, 0, 0, 0,
+                                       0, 4, .5f, float(std::sqrt(.5))};
+  if (depth.d != 4 || depth.x != expected) throw std::runtime_error("dual depth transform");
+  large[3] = 0;
+  if (prepare_depth(input, pool).x[3] != 0) throw std::runtime_error("zero MAPQ total");
+  for (float invalid : {-1.f, std::numeric_limits<float>::infinity(),
+                        std::numeric_limits<float>::quiet_NaN()}) {
+    small[2] = invalid;
+    try { prepare_depth(input, pool); } catch (const std::runtime_error &) { continue; }
+    throw std::runtime_error("accepted invalid depth");
+  }
+  pool.finish();
+}
+
+// One sample, all MAPQ features zero. Nonnegative first coordinates are
+// already square-root transformed. Every row is 2500 bp.
+static void check_partition(const char *name, const std::vector<float> &x, const Labels &split,
+                            size_t minimum, const Labels &expected, const std::string &hits = {}) {
+  std::vector<std::string> names;
+  DepthFeatures depth;
+  depth.d = 2;
+  for (float v : x) {
+    names.push_back(std::to_string(names.size()));
+    depth.lengths.push_back(2500);
+    depth.x.insert(depth.x.end(), {v, 0});
+  }
+  depth.names = {names.data(), nullptr, names.size()};
+  for (int workers : {1, 4})
+    if (refine_partition(depth, split, minimum, workers, hits) != expected)
+      throw std::runtime_error(name);
+}
+
+static void check_scale_and_markers() {
+  // Lengths set the shared scale but do not weight the centre. The
+  // two-member bin has mean 1, variance 1 and scale 2 / (1 + 1/4) = 1.6.
+  const std::string names[] = {"a", "b", "c", "d"};
+  const DepthFeatures depth{2, {names, nullptr, 4}, {2500, 10000, 2500, 2500},
+                            {0, 0, 2, 0, 3.5f, 0, 3.6f, 0}};
+  const Labels split{0, 0, -1, -1};
+  if (refine_partition(depth, split, 12500, 2) != Labels{0, 0, 0, -1})
+    throw std::runtime_error("pooled inverse-length scale");
+  const float a[] = {0, 4, 3, 1}, b[] = {2, 2, 7, 1};
+  if (depth_distance(a, b, {1, 2, 4, 1}) != 1.25f)
+    throw std::runtime_error("shared distance normalization");
+
+  std::vector<Bin> bins(2);
+  const std::string repeated[] = {"r", "r", "a", "b"};
+  assign_markers(bins, {repeated, nullptr, 4}, {-1, 0, 0, 1},
+                 "r 7\na 2 2\na 119\nb 0\n");
+  if (bins[0].markers.count() != 2 || !bins[0].markers[2] || !bins[0].markers[119] ||
+      bins[1].markers.count() != 1 || !bins[1].markers[0])
+    throw std::runtime_error("repeated marker groups or names");
+  try { assign_markers(bins, depth.names, split, "a 120\n"); }
+  catch (const std::runtime_error &) { return; }
+  throw std::runtime_error("accepted invalid marker ID");
+}
+
+static void check_block_boundaries() {
+  // Every centre shares a marker, so none can merge. The final singleton
+  // in a partial block ties the first centre. Moving the first centre
+  // makes the last one the unique nearest neighbour.
+  const int n = 67;
+  std::vector<float> x(n + 2, 100);
+  Labels split(n + 2, -1);
+  std::string hits;
   for (int i = 0; i < n; ++i) {
-    for (int q = 0; q < d; ++q) x[i*d+q] = float((i+q) % 19) / 29;
-    lengths[i] = 1001 + 791 * i;
-    labels[i] = i % 6 ? (2*i) % (k-1) : -1;
+    split[i] = i;
+    hits += std::to_string(i) + " 0\n";
   }
-  // Compare with the original scalar, row-ordered sum. In particular the
-  // final partial vector must neither read nor write the following bin.
-  auto moments = [&](int threads) {
-    std::vector<float> mass(k), sums(k*d), squares(k*d), occ(k);
-    std::vector<double> measured(k);
-    if (!threads) {
-      for (int i = 0; i < n; ++i) {
-        const int b = labels[i];
-        if (b < 0) continue;
-        const float weight = std::min(lengths[i] / 2500., 20.);
-        mass[b] += weight;
-        occ[b] += 1.f;
-        volatile double weighted = double(weight) * (2500. / lengths[i]);
-        measured[b] += weighted;
-        for (int q = 0; q < d; ++q) {
-          const float v = x[i*d+q];
-          volatile float first = weight * v, second = weight * (v * v);
-          sums[b*d+q] += first;
-          squares[b*d+q] += second;
-        }
-      }
-    } else {
-      CoreRows index(n, k, labels.data(), threads);
-      core_moments(index, d, x.data(), lengths.data(), threads,
-                   mass.data(), sums.data(), squares.data(), measured.data(), occ.data());
-    }
-    return std::make_tuple(mass, sums, squares, measured, occ);
-  };
-  const auto reference = moments(0);
-  for (int threads : {1, 3, 8})
-    if (moments(threads) != reference)
-      throw std::runtime_error("core moment sum or accumulation order changed");
-}
+  x[0] = x[n - 1] = x[n] = 0;
+  x[31] = x[n + 1] = 1;
+  Labels expected = split;
+  expected[n + 1] = 31;
+  check_partition("cross-block tie", x, split, 0, expected, hits);
+  x[0] = 2;
+  expected[n] = n - 1;
+  check_partition("last-block nearest", x, split, 0, expected, hits);
 
-static void check_shared_score() {
-  for (int d : {33, 42, 53, 132}) {
-    std::vector<float> x(d), mean(d), variance(d), noise(d);
-    for (int j = 0; j < d; ++j) {
-      x[j] = (j % 11) / 9.f;
-      mean[j] = (j % 5) / 7.f;
-      variance[j] = (j % 13) / 20.f;
-      noise[j] = (j + 1) / 53.f;
-    }
-    std::vector<double> terms(d);
-    for (auto mode : {Observation::Query, Observation::Core}) {
-      double sums[2] = {};
-      for (int j = 0; j < d; ++j) {
-        float diff = x[j] - mean[j];
-        const bool core = mode == Observation::Core;
-        double err = 2500. / 3721 * noise[j];
-        double v = variance[j] + (core ? 2 : 1) * err;
-        double sq = core ? double(diff) * diff + err : double(diff * diff);
-        sums[j >= 32] -= .5 * (std::log(v) + sq / v);
-      }
-      double expected = 16. * (sums[0] / 32 + sums[1] / (d - 32));
-      double got = row_score(d, x.data(), mean.data(), variance.data(), noise.data(), 3721, mode, terms.data());
-      if (!std::isfinite(got) || std::abs(expected - got) > 1e-8)
-        throw std::runtime_error("shared score differs from the scalar reference");
-    }
-  }
+  // The only in-radius pair crosses two block boundaries. All other
+  // components are too short to become cores or too far to join the core.
+  for (int i = 0; i < n; ++i) x[i] = float(i + 1);
+  x[n - 1] = x[0];
+  x[n] = x[n + 1] = 100;
+  expected.assign(n + 2, -1);
+  expected[0] = expected[n - 1] = 0;
+  check_partition("cross-block merge", x, split, 5000, expected);
 }
-
-// Whole rows cross the old byte-packing boundary and repeat beyond 4096.
-static void check_composition() {
-  rb_tasks::InputPool pool(3);
-  Inputs in{};
-  in.samples = 1;
-  in.names.nlong = 3;
-  in.lengths.assign(4103, 1000);
-  std::fill_n(in.lengths.begin(), 3, 2500);
-  std::vector<float> depth(2 * in.lengths.size(), 1.f);
-  in.large = depth.data();
-  in.small = depth.data()+6;
-  CountRows counts;
-  for (size_t i = 0; i < in.lengths.size(); ++i) {
-    auto row = std::make_unique<Counts>();
-    if (i != 1) (*row)[0] = 255;
-    if (i == 1 || i == 2 || i == 3) (*row)[1] = 256;
-    counts.push_back(std::move(row));
-  }
-  auto m = prepare_model(std::move(in), std::move(counts), pool);
-  auto row = [&](int i) { return m.x.data() + size_t(i)*m.d; };
-  if (m.n != 4103 || m.d != 33 || std::equal(row(0), row(1), row(1)) ||
-      !std::equal(row(0), row(1), row(4102)) || !std::equal(row(2), row(3), row(3)))
-    throw std::runtime_error("projection rows do not agree");
-}
-
-static Model example() {
-  Model m{};
-  m.d = 34;
-  m.n = 10;
-  m.x.resize(m.n * m.d);
-  m.noise.assign(m.d, .01f);
-  m.lengths.assign(m.n, 50000);
-  m.marker_offsets.assign(m.n + 1, 0);
-  for (int i = 0; i < m.n; ++i) {
-    for (int j = 0; j < m.d; ++j)
-      m.x[i * m.d + j] = (i % 2) * 3.f;
-  }
-  return m;
-}
-
-// A higher-numbered cluster has a one-way neighbour. Seven nearer clusters
-// fill the smaller ID's list, but conflict with both endpoints.
-static void check_neighbour_union() {
-  Model m = example();
-  // One extra member supplies within-cluster scatter and keeps centre 8 at 0.05.
-  Labels split{0, 1, 2, 3, 4, 5, 6, 7, 8, 8};
-  for (int i = 0; i < m.n; ++i) {
-    float pos = i == 0 ? 0.f : i == 8 ? -.05f : i == 9 ? .15f : -.01f;
-    std::fill_n(m.x.data() + i * m.d, m.d, pos);
-    if (i < 8) m.marker_groups.push_back(0);
-    if (i != 0) m.marker_groups.push_back(1);
-    m.marker_offsets[i + 1] = m.marker_groups.size();
-  }
-  auto expected = split;
-  expected[8] = expected[9] = 0;
-  for (int threads : {1, 3})
-    if (refine_partition(m, split, merge_min_bp, threads) != expected)
-      throw std::runtime_error("one-way neighbour omitted or marker conflict ignored");
-}
-
-static void check_quality_guard() {
-  Model m = example();
-  const Labels cores{0, 1, 0, 1, 0, 1, 0, 1, -1, -1};
-  // Row 8 duplicates a marker of core 0. Row 9 improves core 1.
-  m.marker_groups = {0, 0, 1};
-  m.marker_offsets = {0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 3};
-  auto expected = cores;
-  expected[9] = 1;
-  if (refine_partition(m, cores, 200000, 3) != expected)
-    throw std::runtime_error("quality guard must be independent for each core");
-  // Both proposals now target core 0. Reject the entire batch, including
-  // the complementary row, and leave the original members untouched.
-  std::fill_n(m.x.data() + 9 * m.d, m.d, 0.f);
-  if (refine_partition(m, cores, 200000, 1) != cores)
-    throw std::runtime_error("quality guard must reject the whole batch");
-  m.marker_groups[1] = 2;
-  expected[8] = expected[9] = 0;
-  if (refine_partition(m, cores, 200000, 3) != expected)
-    throw std::runtime_error("complementary markers should preserve additions");
-}
-
-// Exercise multiple query tiles, a partial final group, and an assigned
-// row at the end of the input that must never be overwritten.
-static void check_batch_boundary() {
-  Model m = example();
-  m.n = (1 << 18) + 23;
-  m.x.resize(size_t(m.n) * m.d);
-  m.lengths.resize(m.n, 50000);
-  m.marker_offsets.resize(m.n + 1, 0);
-  Labels expected(m.n), seeds(m.n, -1);
-  for (int i = 0; i < m.n; ++i) {
-    expected[i] = i % 2;
-    std::fill_n(m.x.data() + size_t(i) * m.d, m.d, expected[i] * 3.f);
-    if (i < 9 || i == m.n - 1) seeds[i] = expected[i];
-  }
-  if (refine_partition(m, seeds, 200000, 3) != expected)
-    throw std::runtime_error("marker assignment changed across a batch boundary");
-}
-
-static void check_compact_scores(Model m) {
-  constexpr int width = 3;
-  Labels ids;
-  for (int i = 0; i < m.n; ++i) {
-    m.lengths[i] += 131 * i;
-    ids.insert(ids.end(), {i % 2, -1, 1 - i % 2});
-  }
-  std::vector<float> variance(2 * m.d, .5f), full(ids.size());
-  Labels all(m.n);
-  std::iota(all.begin(), all.end(), 0);
-  std::vector<double> terms(m.d);
-  rb_score_block(m.n, m.d, width, all.data(), m.x.data(), m.lengths.data(), ids.data(),
-                 m.x.data(), variance.data(), m.noise.data(), terms.data(), full.data());
-  Labels rows{7, 0, 4, 9, 1}, compact_ids;
-  std::vector<float> expected;
-  for (int i : rows) {
-    compact_ids.insert(compact_ids.end(), &ids[i * width], &ids[i * width] + width);
-    expected.insert(expected.end(), &full[i * width], &full[i * width] + width);
-  }
-  std::vector<float> actual(expected.size());
-  rb_score_block(rows.size(), m.d, width, rows.data(), m.x.data(), m.lengths.data(),
-                compact_ids.data(), m.x.data(), variance.data(), m.noise.data(),
-                terms.data(), actual.data());
-  if (actual != expected) throw std::runtime_error("compact marker scores changed");
-}
-
-#ifdef RB_MARKER_AVX512
-static void check_nearest_screen() {
-  if (!__builtin_cpu_supports("avx512f")) return;
-  std::mt19937 rng(7472);
-  std::normal_distribution<float> random;
-  constexpr int batch = NearestScreen::batch, width = NearestScreen::width;
-  for (int n : {257, 512, 2365}) {
-    const int blocks = (n + width - 1) / width;
-    for (int d : {8, 23, 32, 55, 128}) {
-      std::vector<float> packed(blocks * width * d), x(batch * d);
-      for (float &v : x) v = random(rng);
-      auto value = [&](int c, int j) -> float & {
-        return packed[(c / width * d + j) * width + c % width];
-      };
-      for (int c = 0; c < n; ++c)
-        for (int j = 0; j < d; ++j) value(c, j) = random(rng);
-      // Exact ties and an almost equal contender in the final block.
-      for (int c : {0, 32, 55, 68, 72, 85, 96, 120, 151, n - 1})
-        for (int j = 0; j < d; ++j) value(c, j) = x[j];
-      value(32, 1) = std::nextafter(x[1], 2.f);
-      for (int j = 0; j < d; ++j) value(n - 2, j) = x[d + j];
-
-      NearestScreen screen(packed.data(), n, d);
-      std::vector<float> scores(screen.scratch_size());
-      std::vector<uint32_t> masks(batch * blocks);
-      for (int k : {6, 8}) {
-        if (scores.empty() ||
-            !screen.candidates(packed.data(), x.data(), scores.data(), masks.data(), k))
-          throw std::runtime_error("unexpected nearest screen fallback");
-        for (int r = 0; r < batch; ++r) {
-          std::vector<std::pair<float, int>> ref, kept;
-          for (int c = 0; c < blocks * width; ++c) {
-            const bool hit = (masks[r * blocks + c / width] >> (c % width)) & 1;
-            if (c >= n) {
-              if (hit) throw std::runtime_error("nearest screen returned padding");
-              continue;
-            }
-            float sum = 0;
-            for (int j = 0; j < d; ++j) {
-              const float delta = value(c, j) - x[r * d + j];
-              sum += delta * delta;
-            }
-            ref.emplace_back(sum, c);
-            if (hit) kept.emplace_back(screen.distance(c, x.data() + r * d), c);
-          }
-          std::sort(ref.begin(), ref.end());
-          std::sort(kept.begin(), kept.end());
-          if (int(kept.size()) < k || !std::equal(ref.begin(), ref.begin() + k, kept.begin()))
-            throw std::runtime_error("nearest screen lost a contender or changed a tie");
-        }
-      }
-      x[0] = std::numeric_limits<float>::quiet_NaN();
-      if (screen.candidates(packed.data(), x.data(), scores.data(), masks.data()))
-        throw std::runtime_error("nonfinite query must fall back");
-      value(10, 0) = std::numeric_limits<float>::infinity();
-      if (NearestScreen(packed.data(), n, d).scratch_size())
-        throw std::runtime_error("nonfinite centre must fall back");
-      std::fill(packed.begin(), packed.end(), 1.f);
-      std::fill(x.begin(), x.end(), 1.f);
-      NearestScreen ties(packed.data(), n, d);
-      if (ties.candidates(packed.data(), x.data(), scores.data(), masks.data()))
-        throw std::runtime_error("dense ties must fall back");
-    }
-  }
-}
-#endif
 
 int main() {
   check_ungapped_match_bits();
-#ifdef RB_MARKER_AVX512
-  check_nearest_screen();
-#endif
   check_shared_workers();
-  for (int d : {1, 7, 16, 17, 32, 33, 48, 49, 55, 64, 65, 119}) check_moments(d);
-  check_shared_score();
-  check_composition();
-  check_neighbour_union();
-  check_quality_guard();
-  Model m = example();
-  check_compact_scores(m);
-  check_batch_boundary();
-  Labels cores{0, 1, 0, 1, 0, 1, 0, 1, -1, -1};
-  Labels expected{0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
-  Labels rejected(m.n, -1);
-  if (compact(cores, m, 200000) != cores || compact(cores, m, 200001) != rejected)
-    throw std::runtime_error("inclusive size threshold failed");
-  for (int threads : {1, 3}) {
-    if (refine_partition(m, cores, 200000, threads) != expected)
-      throw std::runtime_error("recruitment mismatch");
-    if (refine_partition(m, rejected, 200000, threads) != rejected)
-      throw std::runtime_error("empty model gained assignments");
-  }
-  // Give every row a seed to isolate the merge decision from recruitment.
-  Labels split{0, 1, 0, 1, 2, 1, 2, 1, 2, 1};
-  if (refine_partition(m, split, merge_min_bp, 2) != expected)
-    throw std::runtime_error("compatible fragments were not merged");
-  std::vector<std::string> names;
-  for (int i = 0; i < m.n; ++i) names.push_back("row" + std::to_string(i));
-  m.names = {names.data(), names.data() + 4, 4};
-  load_hits(m, "row0\t11\t10\nrow4\t10\nrow0\t10\nignored\t7\n");
-  if (m.marker_groups != std::vector<uint8_t>{10, 11, 10} ||
-      m.marker_offsets != std::vector<size_t>{0, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3})
-    throw std::runtime_error("sparse marker group deduplication failed");
-  if (refine_partition(m, split, merge_min_bp, 2) != split)
-    throw std::runtime_error("shared marker did not veto merge");
-  std::vector<double> values{4, 1, 2, 3};
-  if (std::abs(quantile(values, .95) - 3.85) > 1e-10)
-    throw std::runtime_error("score quantile changed");
-  std::cout << "Native marker model checks passed\n";
+  check_depth();
+  check_scale_and_markers();
+  check_block_boundaries();
+  check_partition("empty", {}, {}, 0, {});
+  check_partition("no seeds", {1, 2}, {-1, -1}, 0, {-1, -1});
+  check_partition("no core", {0, 0}, {0, 1}, 5001, {-1, -1});
+  check_partition("singletons", {0, 0, 0, 1}, {0, 1, -1, -1}, 5000, {0, 0, 0, -1});
+  check_partition("zero scatter", {0, 0, .0001f, .001f}, {0, 0, -1, -1}, 5000, {0, 0, 0, -1});
+  check_partition("marker recheck", {0, 0, 0, 0}, {0, 1, 2, -1}, 0, {0, 0, 1, -1},
+                  "0 119 119\n2 119\n");
+  check_partition("small bin released", {0, 0, 0}, {0, 0, 1}, 5000, {0, 0, 0}, "0 1\n2 1\n");
+  // Rows 0 and 2 in the same bin have centre 1 and scale 1. Singletons
+  // cannot dilute that scale. Both edges have distance 1 before the first
+  // join. The new centre then rules out the second join.
+  check_partition("ID tie and distance recheck", {0, 5, 2, 3}, {0, 5, 0, 3}, 0, {0, 1, 0, 0});
+  // A two-row centre at 1 joins a singleton at 3. The new centre is 5/3,
+  // so 3.8 is out of range. Equal weighting of the two bins would accept it.
+  check_partition("member-weighted join", {0, 2, 3, 3.8f}, {0, 0, 1, -1}, 0, {0, 0, 0, -1});
+  check_partition("frozen centre", {0, 2, 3, 3.1f}, {0, 0, -1, -1}, 5000, {0, 0, 0, -1});
+  // Centres 1 and 3, gap factor 2. A near tie must stay unassigned.
+  check_partition("relative gap", {0, 2, 3, 2, 1.9f, 1.5f, 3}, {0, 0, 1, -1, -1, -1, -1},
+                  0, {0, 0, 1, -1, -1, 0, 1}, "0 0\n2 0\n");
+  std::cout << "Marker, depth, merge and recruitment checks passed\n";
 }

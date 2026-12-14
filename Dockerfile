@@ -9,11 +9,8 @@ RUN apt-get update && \
         libgomp1 \
         libhts3t64 \
         libboost-filesystem1.83.0 \
-        libboost-graph1.83.0 \
         libboost-iostreams1.83.0 \
         libboost-program-options1.83.0 \
-        libboost-regex1.83.0 \
-        libboost-serialization1.83.0 \
         libboost-system1.83.0 && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
@@ -33,10 +30,7 @@ RUN apt-get update && \
         libboost-program-options-dev \
         libboost-filesystem-dev \
         libboost-system-dev \
-        libboost-graph-dev \
-        libboost-serialization-dev \
         libboost-iostreams-dev \
-        libboost-regex-dev \
         libdeflate-dev \
         libtool \
         cmake \

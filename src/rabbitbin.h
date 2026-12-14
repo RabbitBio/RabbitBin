@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
 #include <cstdarg>
 #include <fstream>
 #include <functional>
@@ -35,7 +36,6 @@
 #include "version.h"
 KSEQ_INIT(gzFile, gzread)
 
-#include "cuckoohash_map.hh"
 #include "ranker.h"
 #include "tile.h"
 
@@ -45,17 +45,8 @@ KSEQ_INIT(gzFile, gzread)
 #define BOOST_UBLAS_USE_FAST_SAME
 #define BOOST_UBLAS_TYPE_CHECK 0
 
-#include <boost/dynamic_bitset.hpp>
 #include <boost/filesystem.hpp>
-#include <boost/math/distributions.hpp>
 #include <boost/program_options.hpp>
-#include <boost/system/error_code.hpp>
-#include <string>
-
-#if (BOOST_VERSION / 100000 == 1) && (BOOST_VERSION / 100 % 1000 == 64)
-#include <boost/serialization/array_wrapper.hpp>
-#endif
-
 #include <boost/numeric/ublas/matrix.hpp>
 #include <boost/numeric/ublas/matrix_proxy.hpp>
 
@@ -91,17 +82,9 @@ typedef float StoredDistance;
 typedef double StoredDistance;
 #endif
 
-typedef Distance Similarity;
 #define LOG log
-#define LOG10 log10
-#define SQRT sqrt
-#define EXP exp
-#define POW pow
-#define FABS fabs
 
 typedef std::pair<size_t, StoredDistance> Edge;
-
-typedef boost::math::normal_distribution<StoredDistance> Normal;
 
 static const std::string version = RabbitBin_VERSION;
 static const std::string DATE = RabbitBin_BUILD_DATE;
@@ -114,7 +97,6 @@ static bool quiet = false;
 // FASTA (which then keeps sequences in RAM).
 static bool noBinOut = true;
 static bool binFastaWanted = false;   // set by --bin-fasta → noBinOut = false
-static Distance mergeSamplesCosign = 1.0;
 static size_t min_bin_bp = 200000;
 static size_t minContig = 2500; // minimum contig size for binning
 static std::string inFile;
@@ -143,7 +125,6 @@ static size_t numThreads = 0;
 static constexpr double min_edge_weight = 0.7153318629591614;
 static bool saveCls = false;
 static bool outUnbinned = false;
-static size_t min_sample = 3;
 static unsigned long long totalSize = 0, totalSize1 = 0;
 
 static size_t maxEdges = 200;
@@ -177,10 +158,8 @@ static size_t      g_fasta_mmap_len = 0;
 // FASTA parse path so that size() queries don't need the full sequence in RAM.
 static std::vector<size_t> seq_lens;
 static std::vector<size_t> small_seq_lens;
-static std::vector<StoredDistance> logSizes;
 
 typedef std::vector<size_t> ContigVector;
-typedef std::unordered_set<size_t> ContigSet;
 typedef std::unordered_map<int, ContigVector> BinMap;
 
 static size_t nobs = 0;  //# of large
@@ -190,15 +169,10 @@ typedef boost::numeric::ublas::matrix<StoredDistance> Matrix;
 typedef boost::numeric::ublas::matrix_row<Matrix> MatrixRowType;
 
 static Matrix depth_matrix;
-static Matrix depth_var_matrix;
 static Matrix small_depth_matrix;
 
 static size_t num_depth_samples = 0;
 static unsigned long long seed = 0;
-
-static size_t countLines(const char *f);
-
-
 
 static timeval t1;
 
@@ -243,19 +217,11 @@ public:
             // adjacent list)
   std::vector<StoredDistance> sComp;
   std::vector<StoredDistance> edgeScore; // coverage weight; composition when no depth is available
-  ContigSet connected_nodes;
-  bool hasEdges;
 
-  Graph(size_t num_nodes, bool hasEdges = false)
-      : n(num_nodes), hasEdges(hasEdges) {
+  explicit Graph(size_t num_nodes) : n(num_nodes) {
     if (num_nodes > (size_t)std::numeric_limits<GraphNodeId>::max())
       throw std::length_error("RabbitBin graph exceeds the 32-bit node-ID capacity");
-    if (hasEdges) {
-      incs.resize(num_nodes);
-    }
   }
-
-  ~Graph() {}
 
   size_t getNodeCount() { return n; }
 
@@ -426,6 +392,5 @@ void rb_bin_qc(const ContigVector &contigs, double &comp, double &cont);
 // Per-bin length-weighted majority lineage id (-1 if unknown).
 int  rb_bin_taxon(const ContigVector &contigs);
 double cal_depth_corr(size_t r1, size_t r2, bool second_is_small = false);
-// bool is_small = false, bool is_centroid = false);
 
 #endif
