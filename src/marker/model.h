@@ -22,7 +22,7 @@ struct Model {
   // Each hit is a presence, stored once per (row, group). Most rows are empty.
   std::vector<size_t> marker_offsets;
   std::vector<uint8_t> marker_groups;
-  std::vector<std::string> names;
+  Names names;
   bool usable() const { return !parents.empty(); }
 };
 Composition composition(const std::string &assembly, rb_tasks::InputPool &pool);

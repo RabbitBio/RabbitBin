@@ -27,7 +27,11 @@
 // ── ProbMinHash4 weighted path (RabbitSketch), selectable via RABBIT_PMH=1 ──
 #include "probmh.h"
 #include "rabbit_pmh_table.h"
+#include "impl/rb_winner_bytes.h"
 #include <queue>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <cstring>
 #include <atomic>
 #include <limits>
@@ -170,7 +174,11 @@ static double             g_depth_wjac_cut  = 0.0;
 // abundance is anti-correlated across samples; wjac's [0,1] range cannot express
 // "definitely different", so on its own it over-merges strains.
 static bool               g_depth_wjac_gate = false;
-static std::vector<float> g_depth_raw;             // nobs × num_depth_samples (raw, pre-rank)
+static std::vector<float> g_depth_raw;  // pre-rank depth, shared by graph and refinement
+static bool g_share_large_means = false;
+static inline const std::vector<float> &large_means() {
+  return g_share_large_means ? g_depth_raw : g_large_means;
+}
 static std::vector<double> g_depth_colnorm;        // num_depth_samples (empty = no norm)
 // Per-contig non-negative coverage totals T_i = Σ_s max(0, d̃_is) on the same
 // column-normalised scale as cal_depth_wjac. Used only after mutual top-N, to
@@ -238,11 +246,16 @@ static std::vector<uint32_t> g_win_flat;  // nobs × g_pmh_m winner identities (
 // chance collision is absorbed by the baseline correction (re-estimated on the
 // packed data).  g_win_bits selects which array the similarity kernel reads.
 static std::vector<uint16_t> g_win16;
-static int g_win_bits = 32;               // 32 = g_win_flat (uint32); 16 = g_win16
-static inline uint16_t fold_win16(uint32_t w) {
-  if (w == 0) return 0;                    // preserve the unset-winner sentinel
-  uint16_t h = (uint16_t)(w ^ (w >> 16));
-  return h ? h : (uint16_t)1;              // never alias the 0 sentinel
+static std::vector<rb_winners::WinnerBlock> g_win8;
+static bool g_win8_complete = true;
+static int g_win_bits = 32;
+static inline uint16_t fold_win16(uint32_t w) { return rabbit_pmh::fold16(w); }
+
+static inline uint32_t pmh_match_bytes(size_t i, size_t j) {
+  const size_t blocks = (size_t(g_pmh_m) + 63) / 64;
+  // The masked kernel ignores both padding and genuinely empty registers.
+  static const auto count = rb_winners::counter(false);
+  return count(g_win8.data() + i * blocks, g_win8.data() + j * blocks, blocks);
 }
 
 // Baseline-corrected winner-match estimator.  At small k all contigs share
@@ -1191,16 +1204,15 @@ static inline double jaccard_raw(const uint64_t* __restrict__ a,
 }
 #endif
 
-// ── Weighted ProbMinHash4 similarity (winner-identity positional match) ───
-// Two registers "collide" iff the SAME element won register k in both sketches
-// (winners encode element identity); collision fraction = weighted Jaccard.
-// Winners are folded to 32-bit identities (collision prob ≈ 2^-32 per register,
-// negligible bias) so the kernel scans half the bytes and vectorises 16-wide.
-// Raw winner-match fraction (uncorrected) in [0, 1].
-// Returns the raw number of matching non-zero winner registers (numerator of
-// the winner-match fraction).  Callers multiply by a precomputed 1/m to avoid
-// a per-pair division in the hot loop.
-// Env-gated coarse phase timer: prints wall ms since first call to stderr.
+static inline void rb_release_scratch_pages() {
+#ifdef __GLIBC__
+  // Pool workers survive stage transitions. Give unused arena pages back
+  // at those boundaries, never from an inner loop or from every worker.
+  malloc_trim(0);
+#endif
+}
+
+// Env-gated coarse phase timer.
 static inline void rb_phase(const char *label) {
   static const bool on = (getenv("RB_TIMING") != nullptr);
   if (!on) return;
@@ -1219,33 +1231,6 @@ static inline void rb_phase(const char *label) {
   }
   fprintf(stderr, "[RB_TIMING] %-28s %8.1f ms   RSS=%ldMB peak=%ldMB\n",
           label, ms, rss_mb, hwm_mb);
-}
-
-// Env-gated sequence-integrity self-check: order-independent 64-bit hash over
-// every contig name and stored sequence. Prints to stderr when RB_SEQHASH is set.
-static inline void rb_seq_integrity_check(const char *label) {
-  if (getenv("RB_SEQHASH") == nullptr) return;
-  auto fnv = [](const char *p, size_t n, uint64_t h) {
-    for (size_t i = 0; i < n; ++i) { h ^= (uint8_t)p[i]; h *= 1099511628211ULL; }
-    return h;
-  };
-  uint64_t acc = 0;
-  uint64_t totbp = 0;
-  for (size_t i = 0; i < contig_names.size() && i < seqs.size(); ++i) {
-    uint64_t h = 1469598103934665603ULL;
-    h = fnv(contig_names[i].data(), contig_names[i].size(), h);
-    h = fnv(seqs[i].data(), seqs[i].size(), h);
-    acc ^= h; totbp += seqs[i].size();
-  }
-  for (size_t i = 0; i < small_contig_names.size() && i < small_seqs.size(); ++i) {
-    uint64_t h = 1469598103934665603ULL;
-    h = fnv(small_contig_names[i].data(), small_contig_names[i].size(), h);
-    h = fnv(small_seqs[i].data(), small_seqs[i].size(), h);
-    acc ^= h; totbp += small_seqs[i].size();
-  }
-  fprintf(stderr, "[RB_SEQHASH] %-12s seqhash=%016llx large=%zu small=%zu totbp=%llu\n",
-          label, (unsigned long long)acc, seqs.size(), small_seqs.size(),
-          (unsigned long long)totbp);
 }
 
 static inline uint32_t pmh_match_count(const uint32_t *__restrict__ a,
@@ -1425,6 +1410,8 @@ static double estimate_pmh_baseline(size_t nobs) {
       const float *a = g_k4cosine_flat.data() + i * 256;
       const float *b = g_k4cosine_flat.data() + j * 256;
       vals.push_back((float)k4_cosine_sim(a, b));
+    } else if (g_win_bits == 8) {
+      vals.push_back(float(double(pmh_match_bytes(i, j)) * g_inv_pmh_m));
     } else if (g_win_bits == 16) {
       if (g_pmh_m == 0) continue;
       const uint16_t *a = g_win16.data() + i * g_pmh_m;
@@ -1485,6 +1472,8 @@ static inline double graph_sim(size_t i, size_t j) {
     return (s < 0.0) ? 0.0 : (s > 1.0) ? 1.0 : s;
   }
   if (g_pmh_mode) {
+    if (g_win_bits == 8)
+      return pmh_sv_from_count(pmh_match_bytes(i, j));
     if (g_win_bits == 16) {
       const uint16_t *a = g_win16.data() + (size_t)i * g_pmh_m;
       const uint16_t *b = g_win16.data() + (size_t)j * g_pmh_m;
@@ -1508,12 +1497,18 @@ static inline double graph_sim(size_t i, size_t j) {
 // out_winners32: folded 32-bit winners (for SIMD pmh_match_frac kernel)
 // out_winners64: full 64-bit winners (for inverted-index key lookup), may be null
 // out_keys:      getWinnerIndexKeys() output (64-bit, for index building), may be null
+static const rabbit_pmh::Table *pmh_table(uint32_t m, uint64_t seed) {
+  static const rabbit_pmh::Table unit(m, seed);
+  return unit.width == m && unit.seed == seed ? &unit : nullptr;
+}
+
 static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
                               uint64_t seed, uint32_t *out_winners32,
                               std::vector<uint64_t> &scratch,
                               uint64_t *out_winners64 = nullptr,
                               std::vector<uint64_t> *out_keys = nullptr,
-                              float *out_k4freq = nullptr) {
+                              float *out_k4freq = nullptr,
+                              uint8_t *out_codes = nullptr) {
   // Thread-local pooled sketch: reuse one ProbMinHash4 per worker thread across
   // all contigs instead of constructing/destroying one per contig.  This removes
   // the per-contig register/winner/permutation malloc+free (and the allocator
@@ -1528,8 +1523,7 @@ static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
   // Other widths, inverted-index requests and longer words use the generator.
   const rabbit_pmh::Table *table = nullptr;
   if (k == 4 && m <= 2048 && !out_keys) {
-    static const rabbit_pmh::Table unit(m, seed);
-    if (unit.width == m && unit.seed == seed) table = &unit;
+    table = pmh_table(m, seed);
   }
   rabbit_pmh::Weights weights{};
   if (!table && (!tl_pmh || tl_m != m || tl_k != k || tl_seed != seed)) {
@@ -1682,7 +1676,8 @@ static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
     }
   }
   if (table) {
-    table->evaluate(weights, out_winners32, out_winners64);
+    if (out_codes) table->evaluate_bytes(weights, out_codes);
+    else table->evaluate(weights, out_winners32, out_winners64);
     return;
   }
   Sketch::ProbMinHash4 &pmh = *tl_pmh;
@@ -1983,7 +1978,11 @@ struct ContigRec {
   int          arena_tid = -1;
   size_t       arena_off = 0;
   size_t       len = 0;
-  bool         is_small = false;
+};
+
+// Only long records carry sketch storage.
+struct SketchRec : ContigRec {
+  std::vector<uint8_t> codes;
   std::vector<uint32_t> winners; // PMH winners (size pmh_m), empty if !stream_pmh
   std::vector<float>    k4freq;  // exact GC-norm k=4 weights [256], for IDF rebuild
 };
@@ -2001,11 +2000,17 @@ static bool parse_fasta_mmap_parallel(
     uint32_t             pmh_m_arg,
     int                  pmh_k_arg,
     // outputs  ──────────────────────────────────────────────────────────
-    std::vector<ContigRec> &large_out,   // large contigs, file order
+    std::vector<SketchRec> &large_out,   // large contigs, file order
     std::vector<ContigRec> &small_out,   // small contigs, file order
     std::vector<std::pair<std::string,std::string>> &tiny_out, // <min_small_contig (name,seq)
     size_t               &num_seqs_out
 ) {
+  // Emit the final byte representation at source. Non-default paths
+  // needing the original identities continue to use full-width rows.
+  const bool byte_rows = stream_pmh_arg && pmh_k_arg == 4 &&
+      pmh_m_arg >= 16 && pmh_m_arg <= 2048 && !g_idf_norm && rb_use_win16() &&
+      g_validate_pmh_gold.empty() && !getenv("RABBIT_NO_COMP_EE") &&
+      !getenv("RABBIT_COMP_EE_STEP") && pmh_table(pmh_m_arg, 42);
   // ── 1. mmap ─────────────────────────────────────────────────────────────
   int fd = ::open(path.c_str(), O_RDONLY);
   if (fd < 0) return false;
@@ -2075,7 +2080,7 @@ static bool parse_fasta_mmap_parallel(
     if (splits[t] > splits[t - 1]) active_threads = t;
 
   // ── 3. Parallel parse per chunk ─────────────────────────────────────────
-  std::vector<std::vector<ContigRec>> tl_large(nthreads);
+  std::vector<std::vector<SketchRec>> tl_large(nthreads);
   std::vector<std::vector<ContigRec>> tl_small(nthreads);
   std::vector<std::vector<std::pair<std::string,std::string>>> tl_tiny(nthreads);
   std::vector<size_t> tl_numseqs(nthreads, 0);
@@ -2126,12 +2131,18 @@ static bool parse_fasta_mmap_parallel(
     // intact.  No-op for single-line assemblies (which keep using mmap views and
     // never double-store, so their peak is already just the mmap).
     const long  _pg       = sysconf(_SC_PAGESIZE);
-    const size_t REL_GRAN = 8u << 20;        // release in ≥8 MB aligned spans
+    const size_t REL_GRAN = 2u << 20;        // release in page-aligned spans
     const char  *rel_base = p;               // start of not-yet-released region
     bool         can_release = true;         // false once an mmap view is kept
 
-    // Fast FASTA parser — same logic as parse_fasta_buf
+    // Also release pages when many consecutive short records are skipped.
     while (p < end) {
+      if (can_release && size_t(p - rel_base) >= REL_GRAN) {
+        uintptr_t a = (uintptr_t(rel_base) + _pg - 1) & ~uintptr_t(_pg - 1);
+        uintptr_t b = uintptr_t(p) & ~uintptr_t(_pg - 1);
+        if (b > a) madvise((void *)a, b - a, MADV_DONTNEED);
+        rel_base = (const char *)b;
+      }
       const char *gt = (const char *)memchr(p, '>', (size_t)(end - p));
       if (!gt) break;
       p = gt + 1;
@@ -2172,15 +2183,6 @@ static bool parse_fasta_mmap_parallel(
           (size_t)(seq_end - seq_region) < (size_t)min_small_contig_arg) {
         p = seq_end;
         ++my_nseq;
-        // MADV_DONTNEED: pages up to current p are consumed for this thread.
-        if (can_release) {
-          uintptr_t a = ((uintptr_t)rel_base + (uintptr_t)_pg - 1) & ~((uintptr_t)_pg - 1);
-          uintptr_t b = (uintptr_t)p & ~((uintptr_t)_pg - 1);
-          if (b > a && (b - a) >= REL_GRAN) {
-            madvise((void *)a, (size_t)(b - a), MADV_DONTNEED);
-            rel_base = (const char *)b;
-          }
-        }
         continue;
       }
       // A record is effectively single-line when the only newlines are the
@@ -2258,11 +2260,14 @@ static bool parse_fasta_mmap_parallel(
                               : ((no_store_seqs_arg ? my_seqbuf : my_arena).data() + arena_off);
 
       if (is_large) {
-        ContigRec rec;
+        SketchRec rec;
         rec.name = std::move(name);
         rec.len  = seq_len;
-        rec.is_small = false;
-        if (stream_pmh_arg) {
+        if (byte_rows) {
+          rec.codes.resize(pmh_m_arg);
+          build_pmh_winners(seq_bytes, seq_len, pmh_k_arg, pmh_m_arg, 42u,
+                            nullptr, my_scratch, nullptr, nullptr, nullptr, rec.codes.data());
+        } else if (stream_pmh_arg) {
           rec.winners.resize(pmh_m_arg, 0u);
           float *k4out = nullptr;
           if ((g_idf_norm || g_exact_cos_cmp) && pmh_k_arg == 4 && g_gc_norm >= 1) {
@@ -2284,7 +2289,6 @@ static bool parse_fasta_mmap_parallel(
         ContigRec rec;
         rec.name = std::move(name);
         rec.len  = seq_len;
-        rec.is_small = true;
         if (!no_store_seqs_arg) {
           rec.seq_view_ptr = view_ptr;
           rec.arena_tid    = arena_tid;
@@ -2297,16 +2301,6 @@ static bool parse_fasta_mmap_parallel(
         my_tiny.emplace_back(std::move(name), std::string(seq_bytes, seq_len));
       }
 
-      // Drop the mmap pages consumed so far (page-aligned, conservative bounds
-      // so the boundary pages shared with neighbour threads are untouched).
-      if (can_release) {
-        uintptr_t a = ((uintptr_t)rel_base + (uintptr_t)_pg - 1) & ~((uintptr_t)_pg - 1);
-        uintptr_t b = (uintptr_t)p & ~((uintptr_t)_pg - 1);
-        if (b > a && (b - a) >= REL_GRAN) {
-          madvise((void *)a, (size_t)(b - a), MADV_DONTNEED);
-          rel_base = (const char *)b;
-        }
-      }
     }
 
     // Tail release: free this thread's remaining (fully consumed) region.
@@ -2343,6 +2337,8 @@ static bool parse_fasta_mmap_parallel(
     std::move(tl_large[t].begin(), tl_large[t].end(), large_out.begin() + off_large[t]);
     std::move(tl_small[t].begin(), tl_small[t].end(), small_out.begin() + off_small[t]);
     std::move(tl_tiny[t].begin(),  tl_tiny[t].end(),  tiny_out.begin()  + off_tiny[t]);
+    std::vector<SketchRec>().swap(tl_large[t]);
+    std::vector<ContigRec>().swap(tl_small[t]);
   });
   rb_phase("  parse serial merge done");
   return true;
@@ -2496,7 +2492,7 @@ static bool parse_fasta_stream_parallel(
     int                  pmh_k_arg,
     bool                 input_is_gz,    // .gz → zlib/igzip; else → plain fread
     // outputs  ──────────────────────────────────────────────────────────
-    std::vector<ContigRec> &large_out,
+    std::vector<SketchRec> &large_out,
     std::vector<ContigRec> &small_out,
     std::vector<std::pair<std::string,std::string>> &tiny_out,
     size_t               &num_seqs_out)
@@ -2513,7 +2509,8 @@ static bool parse_fasta_stream_parallel(
 
   struct Block { std::vector<char> data; size_t id; };
   struct BlockOut {
-    std::vector<ContigRec> large, small;
+    std::vector<SketchRec> large;
+    std::vector<ContigRec> small;
     std::vector<std::pair<std::string,std::string>> tiny;
     size_t nseq = 0;
   };
@@ -2681,10 +2678,9 @@ static bool parse_fasta_stream_parallel(
         const char *seq_bytes = arena.data() + off;  // stable until next append
 
         if (is_large) {
-          ContigRec rec;
+          SketchRec rec;
           rec.name     = std::move(name);
           rec.len      = seq_len;
-          rec.is_small = false;
           if (stream_pmh_arg) {
             rec.winners.resize(pmh_m_arg, 0u);
             float *k4out = nullptr;
@@ -2709,7 +2705,6 @@ static bool parse_fasta_stream_parallel(
           ContigRec rec;
           rec.name      = std::move(name);
           rec.len       = seq_len;
-          rec.is_small  = true;
           rec.arena_tid = cidx;
           rec.arena_off = off;
           out.small.push_back(std::move(rec));
@@ -3184,14 +3179,6 @@ static int apply_incremental_depth(const std::string &add_file) {
 // the Lloyd loop for the same reason: it used to be k+1 fresh allocations per
 // iteration, times 10 restarts, times every k in the sweep.  Arithmetic, RNG
 // draw order and convergence tests are untouched, so labels are bit-identical.
-// RB_KM_PROF diagnostic: where split_bin's time goes, and how much of the
-// 200-iteration Lloyd budget is actually spent -- i.e. whether the cost is
-// convergence or a failure to converge.
-static const bool g_km_prof = getenv("RB_KM_PROF") != nullptr;
-static const bool g_small_prof = getenv("RB_SMALL_PROF") != nullptr;
-static std::array<std::atomic<uint64_t>, 3> g_small_ncand;
-static std::atomic<uint64_t> g_km_restarts{0}, g_km_iters{0}, g_km_capped{0};
-
 // Squared Euclidean distance, the innermost operation of the whole split stage.
 // The obvious single-accumulator loop is a floating-point reduction, so without
 // -ffast-math the compiler must keep it strictly sequential: d dependent double
@@ -3326,8 +3313,7 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
       std::vector<int> &labels = restart_labels[(size_t)init];
       std::vector<double> csum(kd);
       std::vector<int> ccnt((size_t)k);
-      int iter = 0;
-      for (; iter < 200; ++iter) {
+      for (int iter = 0; iter < 200; ++iter) {
         const bool changed = rb_assign_clusters(X, n, d, cent.data(), k, labels.data());
         std::fill(csum.begin(), csum.end(), 0.0);
         std::fill(ccnt.begin(), ccnt.end(), 0);
@@ -3345,11 +3331,6 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
               cc[i] = (float)(sc[i] / ccnt[(size_t)c]);
           }
         if (!changed) break;
-      }
-      if (g_km_prof) {
-        g_km_restarts.fetch_add(1, std::memory_order_relaxed);
-        g_km_iters.fetch_add((uint64_t)iter + 1, std::memory_order_relaxed);
-        if (iter >= 200) g_km_capped.fetch_add(1, std::memory_order_relaxed);
       }
       double inertia = 0;
       for (size_t r = 0; r < n; ++r)
@@ -3404,8 +3385,7 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
     }
     // ── Lloyd iterations ──
     std::fill(labels.begin(), labels.end(), 0);
-    int iter = 0;
-    for (; iter < 200; ++iter) {
+    for (int iter = 0; iter < 200; ++iter) {
       const bool changed = rb_assign_clusters(X, n, d, cent.data(), k, labels.data());
       std::fill(csum.begin(), csum.end(), 0.0);
       std::fill(ccnt.begin(), ccnt.end(), 0);
@@ -3422,11 +3402,6 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
           for (size_t i = 0; i < d; ++i) cc[i] = (float)(sc[i] / ccnt[c]);
         }
       if (!changed) break;
-    }
-    if (g_km_prof) {
-      g_km_restarts.fetch_add(1, std::memory_order_relaxed);
-      g_km_iters.fetch_add((uint64_t)iter + 1, std::memory_order_relaxed);
-      if (iter >= 200) g_km_capped.fetch_add(1, std::memory_order_relaxed);
     }
     double inertia = 0;
     for (size_t r = 0; r < n; ++r)
@@ -3805,6 +3780,16 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   rb_tasks::InputPool *input_pool = nullptr;
 #ifdef RABBITBIN_ENABLE_MARKER
   if (use_marker) {
+#ifdef __GLIBC__
+    // Large short-lived allocations would otherwise raise glibc's dynamic
+    // mmap threshold for the rest of this process. Keep MiB-size worker
+    // buffers separately releasable. Respect explicit allocator settings.
+    const char *tunables = std::getenv("GLIBC_TUNABLES");
+    if (!std::getenv("MALLOC_MMAP_THRESHOLD_") && !std::getenv("MALLOC_MMAP_MAX_") &&
+        !std::getenv("MALLOC_TRIM_THRESHOLD_") &&
+        !(tunables && std::strstr(tunables, "glibc.malloc.")))
+      mallopt(M_MMAP_THRESHOLD, 1 << 20);
+#endif
     marker = std::make_shared<rb_marker::Pipeline>(inFile, rb_marker_reference(),
                                                   rb_marker_cache(vm), numThreads, min_bin_bp);
     input_pool = &marker->pool();
@@ -4164,14 +4149,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       const bool stream_pmh_mmap = rb_env_pmh_on();
       const bool no_store_seqs_mmap = [&]() -> bool {
         if (const char *e = rb_getenv("RABBIT_NOSTORE_SEQS")) return e[0] == '1';
-        // Auto-drop: the stored contig bytes (≈ the whole assembly — the single
-        // largest RAM consumer) are read again ONLY to write per-bin/unbinned
-        // FASTA or for the RB_SEQHASH
-        // debug.  When PMH winners are built during this parse and none of those
-        // consumers is active, the bytes are dead weight, so we skip storing them
-        // and cut peak RSS by roughly the input size.  Bit-identical results.
         return stream_pmh_mmap && noBinOut && !outUnbinned &&
-               getenv("RB_SEQHASH") == nullptr &&
                !g_mge_scan &&  // --mge-scan needs sequences resident for DTR detection
                !(g_certify && g_cert_core_fasta);  // core_bins/ FASTA needs sequences
       }();
@@ -4204,7 +4182,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                       is_gz ? "streaming gzip" : "mmap",
                       parseThreads, getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
 
-      std::vector<ContigRec> mmap_large, mmap_small;
+      std::vector<SketchRec> mmap_large;
+      std::vector<ContigRec> mmap_small;
       std::vector<std::pair<std::string,std::string>> mmap_tiny;
 
       bool producer_ok;
@@ -4279,8 +4258,13 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         // Pack during the first copy while BAM input is still in flight.
         // IDF rebuilds the sketch later and needs the original width.
         const bool fold_now = stream_pmh_mmap && !g_idf_norm && rb_use_win16();
+        const bool byte_rows = !mmap_large.empty() && !mmap_large.front().codes.empty();
+        const size_t blocks_per_row = (size_t(pmh_m_mmap) + 63) / 64;
         if (stream_pmh_mmap) {
-          if (fold_now) g_win16.resize(mmap_large.size() * pmh_m_mmap);
+          if (byte_rows) {
+            g_win8_complete = true;
+            g_win8.resize(mmap_large.size() * blocks_per_row);
+          } else if (fold_now) g_win16.resize(mmap_large.size() * pmh_m_mmap);
           else g_win_flat.resize(mmap_large.size() * pmh_m_mmap);
         }
         // Pre-allocate k4freq flat array if IDF rebuild or exact-cosine is needed
@@ -4307,7 +4291,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         if (!no_store_seqs_mmap) seqs.reserve(seqs.size() + mmap_large.size());
         small_contig_names.reserve(small_contig_names.size() + mmap_small.size());
         small_seq_lens.reserve(small_seq_lens.size() + mmap_small.size());
-        small_seqs.reserve(small_seqs.size() + mmap_small.size());
+        if (!no_store_seqs_mmap) small_seqs.reserve(small_seqs.size() + mmap_small.size());
         if (has_depth) {
           contigs.reserve(contigs.size() + mmap_large.size());
           small_contigs.reserve(small_contigs.size() + mmap_small.size());
@@ -4325,7 +4309,11 @@ static int rb_cmd_bin(int ac, char *av[]) try {
           contig_names.push_back(std::move(rec.name));
           seq_lens.push_back(rec.len);
           if (!no_store_seqs_mmap) seqs.push_back(rec_view(rec));
-          if (stream_pmh_mmap && !rec.winners.empty()) {
+          if (byte_rows) {
+            std::memcpy(g_win8.data() + r * blocks_per_row, rec.codes.data(), pmh_m_mmap);
+            if (g_win8_complete && std::memchr(rec.codes.data(), 0, pmh_m_mmap))
+              g_win8_complete = false;
+          } else if (stream_pmh_mmap && !rec.winners.empty()) {
             const size_t offset = r * pmh_m_mmap;
             if (fold_now)
               std::transform(rec.winners.begin(), rec.winners.end(),
@@ -4366,7 +4354,10 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
         if (stream_pmh_mmap) {
           // Trim to actual nobs (nskip may have reduced it)
-          if (fold_now) {
+          if (byte_rows) {
+            g_win8.resize(nobs * blocks_per_row);
+            g_win_bits = 8;
+          } else if (fold_now) {
             g_win16.resize(nobs * pmh_m_mmap);
             g_win_bits = 16;
           } else {
@@ -4473,12 +4464,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         // RABBIT_NOSTORE_SEQS=1: skip in-RAM sequence storage (saves 100GB+ for
         // huge assemblies); forces label-only output since sequences are gone.
         if (const char *e = rb_getenv("RABBIT_NOSTORE_SEQS")) return e[0] == '1';
-        // Auto-drop when sequences have no downstream consumer (no per-bin/
-        // unbinned FASTA, no RB_SEQHASH) and PMH
-        // winners are produced during this streaming parse — bit-identical, and
-        // removes the dominant (~assembly-sized) memory cost.
         return stream_pmh && noBinOut && !outUnbinned &&
-               getenv("RB_SEQHASH") == nullptr &&
                !g_mge_scan &&  // --mge-scan needs sequences resident for DTR detection
                !(g_certify && g_cert_core_fasta);  // core_bins/ FASTA needs sequences
       }();
@@ -4630,6 +4616,32 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     // depth_future was launched before FASTA decompression and should be
     // complete (or nearly so) by the time we reach here.
     if (has_depth) {
+#ifdef RABBITBIN_FUSE
+      // The parser deduplicates large and small contigs separately. Also
+      // rule out a name shared across the two classes: the original hash
+      // join gives both rows the first BAM occurrence of that name.
+      bool unique_names = !had_dup_names &&
+          contigs.size() == contig_names.size() &&
+          small_contigs.size() == small_contig_names.size();
+      if (unique_names && !contig_names.empty() && !small_contig_names.empty()) {
+        const bool large_is_smaller = contig_names.size() < small_contig_names.size();
+        const auto &names = large_is_smaller ? contig_names : small_contig_names;
+        const auto &other = large_is_smaller ? small_contigs : contigs;
+        for (const auto &name : names) {
+          if (other.find(name) != other.end()) {
+            unique_names = false;
+            break;
+          }
+        }
+      }
+#endif
+      // The name maps are only needed by the legacy duplicate-row path.
+      // Drop both before waiting for the possibly much larger BAM result.
+      if (!had_dup_names) {
+        decltype(contigs)().swap(contigs);
+        decltype(small_contigs)().swap(small_contigs);
+      }
+      rb_release_scratch_pages();
       rb_phase("fasta parse+sketch done");
       verbose_message("Merging abundance data [%.1fGb / %.1fGb]\n",
                       getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
@@ -4670,23 +4682,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         // replaces a string hash table and its random probes with compact row
         // indices. Any mismatch (including an extra/duplicate BAM name) keeps
         // the original name-based join below.
-        // The parser deduplicates large and small contigs separately. Also
-        // rule out a name shared across the two classes: the original hash
-        // join gives both rows the first BAM occurrence of that name.
-        bool unique_names = !had_dup_names &&
-            contigs.size() == contig_names.size() &&
-            small_contigs.size() == small_contig_names.size();
-        if (unique_names && !contig_names.empty() && !small_contig_names.empty()) {
-          const bool large_is_smaller = contig_names.size() < small_contig_names.size();
-          const auto &names = large_is_smaller ? contig_names : small_contig_names;
-          const auto &other = large_is_smaller ? small_contigs : contigs;
-          for (const auto &name : names) {
-            if (other.find(name) != other.end()) {
-              unique_names = false;
-              break;
-            }
-          }
-        }
         if (unique_names) {
           ordered_large_rows.resize(contig_names.size());
           ordered_small_rows.resize(small_contig_names.size());
@@ -4833,12 +4828,15 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       }
       depthMergeMark("depth_small_copy", r1);
 
-      // The parsed depth result is no longer needed after the merge.  Hand its
-      // teardown to a detached thread so deallocation can overlap subsequent
-      // sketch and graph work.
+      // Release the contiguous matrix before allocating rank and marker
+      // features. Only per-name destruction benefits from asynchronous cleanup.
       // The contigs / small_contigs dedup maps are also done being read here;
       // fold their (string-key) teardown into the same detached thread.
 #ifdef RABBITBIN_FUSE
+      if (depth_cols) {
+        decltype(depth_cols->means)().swap(depth_cols->means);
+        decltype(depth_cols->lens)().swap(depth_cols->lens);
+      }
       std::thread([dm = std::move(depth_result.by_name),
                    matrix = std::move(depth_result.matrix),
                    cm = std::move(contigs),
@@ -4863,8 +4861,9 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       contig_names.erase(std::remove(contig_names.begin(), contig_names.end(), ""), contig_names.end());
       small_contig_names.erase(std::remove(small_contig_names.begin(), small_contig_names.end(), ""), small_contig_names.end());
 
-      depth_matrix.resize(nobs, num_depth_samples, true);
-      small_depth_matrix.resize(nobs1, num_depth_samples, true);
+      // uBLAS preserve=true builds a full temporary even for equal shapes.
+      if (depth_matrix.size1() != nobs) depth_matrix.resize(nobs, num_depth_samples, true);
+      if (small_depth_matrix.size1() != nobs1) small_depth_matrix.resize(nobs1, num_depth_samples, true);
 
       verbose_message("Merged %d contigs and %d coverages from %s "
                       "[%.1fGb / %.1fGb]. Ignored %d too-small contigs.\n",
@@ -5006,22 +5005,23 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   // cache (g_large_means/g_depth_raw cached, depth_matrix already ranked) so it
   // is skipped entirely.
   if (!from_cache) {
-  if ((use_marker || !g_model_features.empty() || !marker_seed_file.empty() || g_split_abundance ||
-       (g_bin_recruit && low_sample_coverage())) &&
-      num_depth_samples >= 1) {
-    g_large_means.assign((size_t)nobs * num_depth_samples, 0.0f);
-    for (size_t r = 0; r < nobs; ++r)
-      for (size_t i = 0; i < (size_t)num_depth_samples; ++i)
-        g_large_means[r * num_depth_samples + i] = (float)depth_matrix(r, i);
-  }
+  const bool need_means = (use_marker || !g_model_features.empty() || !marker_seed_file.empty() ||
+                           g_split_abundance || (g_bin_recruit && low_sample_coverage())) &&
+                          num_depth_samples >= 1;
+  const bool need_raw = num_depth_samples > 0 && (g_depth_sim >= 1 || low_sample_coverage());
+  // Certification perturbs raw depth. Keep its immutable reference separate.
+  g_share_large_means = need_means && need_raw && !g_certify;
+  auto snapshot_depth = [&](std::vector<float> &dest) {
+    if (!nobs) return;
+    const auto *first = &depth_matrix(0, 0);
+    dest.assign(first, first + size_t(nobs) * num_depth_samples);
+  };
+  if (need_means && !g_share_large_means) snapshot_depth(g_large_means);
 
   // Coverage ratios and weighted Jaccard need RAW per-sample depths (magnitudes),
   // so snapshot them here BEFORE the in-place Spearman rank transform below.
-  if (num_depth_samples > 0 && (g_depth_sim >= 1 || low_sample_coverage())) {
-    g_depth_raw.assign((size_t)nobs * num_depth_samples, 0.0f);
-    for (size_t r = 0; r < nobs; ++r)
-      for (size_t i = 0; i < (size_t)num_depth_samples; ++i)
-        g_depth_raw[r * num_depth_samples + i] = (float)depth_matrix(r, i);
+  if (need_raw) {
+    snapshot_depth(g_depth_raw);
     // Per-sample normalisation: scale each sample column by 1/mean so unequal
     // library sizes / sequencing depths don't dominate the weighted Jaccard.
     if (g_depth_wjac_norm) {
@@ -5119,12 +5119,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                   getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
   if (g_coverage_samples >= 3) verbose_message("Calculated spearman for large contigs\n");
   if (!g_model_features.empty()) rb_export_model_features(g_model_features);
-#ifdef RABBITBIN_ENABLE_MARKER
-  if (marker) marker->prepare(rb_marker_inputs());
-#endif
 
   rb_phase("parse+sketch done");
-  if (!from_cache) rb_seq_integrity_check("post-parse");
 
   // MGE circular/DTR detection (feature #2) MUST run here while the contig
   // sequences are still resident — they are released later to cap peak RSS.
@@ -5297,8 +5293,15 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
       // PMH winner arrays fed only graph construction and can be released
       // before edge scoring, clustering, and refinement.
+      if (!g_win8.empty()) std::vector<rb_winners::WinnerBlock>().swap(g_win8);
       if (!g_win16.empty()) std::vector<uint16_t>().swap(g_win16);
       if (!g_win_flat.empty()) std::vector<uint32_t>().swap(g_win_flat);
+#ifdef RABBITBIN_ENABLE_MARKER
+      // Build the marker matrix while scoring and clustering the graph. Its
+      // source projections and destination must coexist during the join, so
+      // wait until the packed winners and bounded neighbour heaps are gone.
+      if (marker) marker->prepare(rb_marker_inputs());
+#endif
 
       // ── Save hook: persist the post-graph state, then continue normally so
       // the same invocation also emits its bins. ───────────────────────────
@@ -5807,6 +5810,39 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         }
         verbose_message("SNN reinforcement applied (pow=%.2f) over %zu edges\n",
                         snn_pow, ne_snn);
+      }
+
+      // Standard marker sweeps only traverse the primary graph's positive
+      // incidences. Keep raw double weights for those edges (cutoffs are
+      // applied before rounding), in their original relative order.
+      if (use_marker && !candidate_weights.empty() &&
+          std::any_of(g.edgeScore.begin(), g.edgeScore.end(), [](auto w) { return w > 0; })) {
+        std::vector<StoredDistance>().swap(g.sComp);
+        std::vector<double>().swap(g_depth_wjac_tot);
+        std::vector<float>().swap(g_depth_unit_blk);
+        size_t kept = 0;
+        for (size_t e = 0; e < g.getEdgeCount(); ++e) {
+          if (!(g.edgeScore[e] > 0)) continue;
+          if (kept != e) {
+            g.from[kept] = g.from[e];
+            g.to[kept] = g.to[e];
+            g.edgeScore[kept] = g.edgeScore[e];
+            candidate_weights[kept] = candidate_weights[e];
+          }
+          ++kept;
+        }
+        if (kept != g.getEdgeCount()) {
+          auto compact = [kept](auto &v) {
+            v.resize(kept);
+            v.shrink_to_fit();
+          };
+          compact(g.from);
+          compact(g.to);
+          compact(g.edgeScore);
+          compact(candidate_weights);
+        }
+        rb_release_scratch_pages();
+        rb_phase("retained graph");
       }
 
       // ── 4. Build incidence list ────────────────────────────────────────

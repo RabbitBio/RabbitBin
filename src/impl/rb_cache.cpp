@@ -147,7 +147,7 @@ bool rb_write_cache(const std::string &path, const Graph &g, bool has_depth) {
   // small_depth_matrix is raw. Recruitment creates its own short-contig ranks.
   rbc_wr_mat(f, depth_matrix);
   rbc_wr_mat(f, small_depth_matrix);
-  rbc_wr_vec(f, g_large_means);   // raw large means (split)
+  rbc_wr_vec(f, large_means());   // raw large means (split)
   rbc_wr_vec(f, g_depth_raw);     // raw depths for weighted-Jaccard metric
   rbc_wr_vec(f, g_depth_colnorm); // per-sample normalisation (may be empty)
 

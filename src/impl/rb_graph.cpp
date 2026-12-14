@@ -443,23 +443,23 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   // Per-contig neighbor heap (min-heap of size ≤ maxEdges; top = weakest kept).
   const bool win16 = (g_win_bits == 16);
   const bool comp_ee = g_pmh_mode && !g_exact_cos_cmp && g_pmh_m >= 16 &&
-                       (win16 ? !g_win16.empty() : !g_win_flat.empty()) &&
+                       (!g_win8.empty() || (win16 ? !g_win16.empty() : !g_win_flat.empty())) &&
                        (getenv("RABBIT_NO_COMP_EE") == nullptr);
 
   using rb_winners::WinnerBlock;
   // The byte path counts the full row in one pass. Keep the progressive
   // path for custom checkpoints, wider sketches and other word sizes.
-  std::vector<WinnerBlock> packed;
-  bool complete = false;
+  std::vector<WinnerBlock> packed = std::move(g_win8);
+  bool complete = !packed.empty() && g_win8_complete;
   const size_t blocks = (size_t(g_pmh_m) + 63) / 64;
   if (comp_ee && win16 && g_pmh_k == 4 && g_pmh_m <= 2048 && !getenv("RABBIT_COMP_EE_STEP")) {
     packed = rb_winners::pack_winner_bytes(g_win16, nobs, g_pmh_m, complete);
-    if (!packed.empty()) {
-      std::vector<uint16_t>().swap(g_win16);
-      numa_interleave_buffer(packed.data(), packed.size() * sizeof(WinnerBlock));
-      verbose_message("Lossless PMH byte codes: %zu bytes per row including padding (%s)\n",
-                      blocks * sizeof(WinnerBlock), complete ? "dense" : "masked");
-    }
+    if (!packed.empty()) std::vector<uint16_t>().swap(g_win16);
+  }
+  if (!packed.empty()) {
+    numa_interleave_buffer(packed.data(), packed.size() * sizeof(WinnerBlock));
+    verbose_message("Lossless PMH byte codes: %zu bytes per row including padding (%s)\n",
+                    blocks * sizeof(WinnerBlock), complete ? "dense" : "masked");
   }
   const auto count_bytes = rb_winners::counter(complete);
   // Padding matches only on the dense path, which skips the zero test.
@@ -514,12 +514,11 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       if (v.size() == v.capacity()) {
         // Grow only as far as the configured top-k. Default vector growth can
         // otherwise keep almost twice as many slots as the heap can ever use.
-        // Dense rows normally reach the default cap. Avoid copying them
-        // through the 32, 64 and 128 entry allocations, but let sparse
-        // rows and unusually large limits grow incrementally.
+        // Delay reserving the entire limit until at least a quarter of
+        // the row is occupied. Sparse rows often stop after a few inserts.
         size_t next = v.empty() ? std::min<size_t>(4, limit)
                                 : v.size() + std::min(v.size(), limit - v.size());
-        if (v.size() >= 16 && limit <= 256) next = limit;
+        if (limit <= 256 && v.size() * 4 >= limit) next = limit;
         v.reserve(next);
       }
       v.push_back(e);
@@ -581,6 +580,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     // A successful update already owns this line. Keep the vector metadata
     // here as well so adjacent rows no longer share a mutable cache line.
     Heap heap;
+    uint32_t used = 0;  // compact neighbour count, protected by spin
     std::atomic<float>    thresh_sv;
     std::atomic<uint64_t> thresh_key;
     std::atomic<uint8_t>  spin;
@@ -1063,9 +1063,13 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
                     LSH_B, LSH_R, LSH_MAXB);
   }
 
+  rb_winners::PackedTopK compact_top;
 #ifdef RB_RANK8_TARGET
   // Reuse bounded row scratch across all tiles assigned to a worker.
   const auto batch_count = rb_winners::dense_batch(blocks, complete && !packed.empty());
+  if (batch_count && use_rank8 && !use_lsh && g_mutual_knn)
+    compact_top.init(nobs, maxEdges, pmh_count_scores);
+
   struct RankScratch {
     std::vector<uint16_t> counts;
     std::array<Rank8Matches, 4> matches;
@@ -1101,6 +1105,41 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       rs.thresh_sv.store(top.sv(), std::memory_order_relaxed);
       rs.thresh_key.store(top.key, std::memory_order_relaxed);
     };
+    auto acquire_row = [&](RowSync &rs) {
+      // ── acquire spinlock (test-and-test-and-set) ──
+      if (rs.spin.exchange(1, std::memory_order_acquire)) {
+        if (graphProfileOn) ++my_prof.lockContentions;
+        do {
+        while (rs.spin.load(std::memory_order_relaxed))
+#if defined(__x86_64__) || defined(__i386__)
+          __builtin_ia32_pause();
+#else
+          ;
+#endif
+        } while (rs.spin.exchange(1, std::memory_order_acquire));
+      }
+      if (graphProfileOn) ++my_prof.lockAcquires;
+    };
+#ifdef RB_RANK8_TARGET
+    auto offer_compact = [&](uint32_t r, uint32_t key) {
+      auto &rs = rowsync[r];
+      if (graphProfileOn) ++my_prof.rowUpdateCalls;
+      if (key <= rs.thresh_key.load(std::memory_order_relaxed)) {
+        if (graphProfileOn) ++my_prof.keyRejects;
+        return;
+      }
+      acquire_row(rs);
+      if (graphProfileOn) {
+        if (rs.used < maxEdges) ++my_prof.heapPushes;
+        else if (key > rs.thresh_key.load(std::memory_order_relaxed))
+          ++my_prof.heapReplacements;
+      }
+      // A concurrent update may have changed the root. offer() rechecks it.
+      const uint32_t root = compact_top.offer(r, rs.used, key);
+      if (root) rs.thresh_key.store(root, std::memory_order_relaxed);
+      rs.spin.store(0, std::memory_order_release);
+    };
+#endif
     // t_seen: a threshold value for row r read earlier by the caller.  Row
     // thresholds only ever rise, so rejecting on a stale (lower) snapshot is
     // exact and saves re-touching the contended rowsync line in the common
@@ -1122,19 +1161,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
         if (graphProfileOn) ++my_prof.keyRejects;
         return;
       }
-      // ── acquire spinlock (test-and-test-and-set) ──
-      if (rs.spin.exchange(1, std::memory_order_acquire)) {
-        if (graphProfileOn) ++my_prof.lockContentions;
-        do {
-        while (rs.spin.load(std::memory_order_relaxed))
-#if defined(__x86_64__) || defined(__i386__)
-          __builtin_ia32_pause();
-#else
-          ;
-#endif
-        } while (rs.spin.exchange(1, std::memory_order_acquire));
-      }
-      if (graphProfileOn) ++my_prof.lockAcquires;
+      acquire_row(rs);
       Heap &h = rs.heap;
       const Edge32 cand{ck};
       if (h.size() < (size_t)maxEdges) {
@@ -1328,6 +1355,16 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
               if (graphProfileOn) {
                 my_prof.similarityPairs += npass;
                 my_prof.byteFull += npass;
+              }
+              if (compact_top) {
+                for (size_t q = 0; q < npass; ++q) {
+                  const uint32_t code = compact_top.prefix[counts[q] - padding];
+                  if (!code) continue;
+                  const uint32_t j = r8_pass[q];
+                  offer_compact(i, compact_top.key(code, j));
+                  offer_compact(j, compact_top.key(code, i));
+                }
+                continue;
               }
               const float ti = rowsync[i].thresh_sv.load(std::memory_order_relaxed);
               for (size_t q = 0; q < npass; ++q) {
@@ -1596,6 +1633,10 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     // pair pass. Membership remains a binary search over ascending ids.
 #pragma omp parallel for num_threads(numThreads) schedule(dynamic, 64)
     for (size_t i = 0; i < nobs; ++i) {
+      if (compact_top) {
+        compact_top.sort_row(i, rowsync[i].used);
+        continue;
+      }
       std::vector<Edge32> &row = rowsync[i].heap.v;
       row.erase(std::remove_if(row.begin(), row.end(),
                                [](const Edge32 &e) { return !(e.sv() > 0.0f); }),
@@ -1614,6 +1655,16 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       auto &lf = tl_from[tid]; auto &lt = tl_to[tid]; auto &ls = tl_sv[tid];
 #pragma omp for schedule(dynamic, 64)
       for (size_t i = 0; i < nobs; ++i) {
+        if (compact_top) {
+          const auto *row = compact_top.row(i);
+          for (uint32_t q = 0; q < rowsync[i].used; ++q) {
+            const uint32_t j = compact_top.neighbour(row[q]);
+            if (j > i && compact_top.reciprocal(i, row[q], rowsync[j].used)) {
+              lf.push_back(i); lt.push_back(j); ls.push_back(compact_top.similarity(row[q]));
+            }
+          }
+          continue;
+        }
         const std::vector<Edge32> &row = rowsync[i].heap.v;
         for (const Edge32 &nj : row) {
           const uint32_t j = nj.id();
@@ -1630,7 +1681,9 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     }
 
     // Release the heaps before allocating the final edge arrays.
+    compact_top.release();
     std::vector<RowSync>().swap(rowsync);
+    rb_release_scratch_pages();
     // (3) Concatenate per-thread edge lists (deterministic thread order).
     size_t total = 0;
     for (size_t t = 0; t < numThreads; ++t) total += tl_from[t].size();
@@ -1639,6 +1692,9 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       from.insert(from.end(), tl_from[t].begin(), tl_from[t].end());
       to.insert(to.end(),     tl_to[t].begin(),   tl_to[t].end());
       sComp.insert(sComp.end(), tl_sv[t].begin(),   tl_sv[t].end());
+      std::vector<GraphNodeId>().swap(tl_from[t]);
+      std::vector<GraphNodeId>().swap(tl_to[t]);
+      std::vector<StoredDistance>().swap(tl_sv[t]);
     }
   }
 

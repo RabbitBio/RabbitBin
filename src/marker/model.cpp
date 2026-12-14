@@ -7,10 +7,7 @@
 #include <algorithm>
 #include <bitset>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <omp.h>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -53,63 +50,42 @@ Labels compact(Labels labels, const Model &m, size_t minimum, bool appearance) {
 
 namespace {
 constexpr float neg = -numeric_limits<float>::infinity();
-struct Sparse {
-  Labels rows, columns;
+// Keep each contiguous row block in the worker's own storage. The
+// next iteration transposes the blocks in order, with no global CSR copy.
+struct alignas(64) SparsePart {
+  int first = 0;
+  Labels offsets, columns;
   vector<float> values;
-  void clear() {
-    rows.clear();
+  void reset(int begin, size_t count) {
+    first = begin;
+    offsets.resize(count + 1);
+    offsets[0] = 0;
     columns.clear();
     values.clear();
-    rows.push_back(0);
   }
-  void append(int id, float p) {
-    columns.push_back(id);
-    values.push_back(p);
-  }
-  void end_row() { rows.push_back(columns.size()); }
-  // Count first, then fill disjoint slices. The retained component order
-  // within each row and the order of rows within a component stay unchanged.
-  // A posterior that rounded to exactly zero contributes nothing to any
-  // moment. Keep all nonzero values, including subnormals.
-  void rebuild(const Labels &labels, const int32_t *ids, const float *scores,
-               int width, int threads) {
-    const int n = int(labels.size());
-    rows.resize(n + 1);
-    rows[0] = 0;
-    rb_tasks::each(n, threads, [&](int i) {
-      int count = 0;
-      if (labels[i] >= 0)
-        for (int j = 0; j < width; ++j) {
-          const size_t pos = size_t(i) * width + j;
-          count += ids[pos] >= 0 && scores[pos] != 0.f;
-        }
-      rows[i + 1] = count;
-    });
-    partial_sum(rows.begin(), rows.end(), rows.begin());
-    columns.resize(rows.back());
-    values.resize(rows.back());
-    rb_tasks::each(n, threads, [&](int i) {
-      int dst = rows[i];
-      if (dst == rows[i + 1]) return;
-      for (int j = 0; j < width; ++j) {
-        size_t pos = size_t(i) * width + j;
-        if (ids[pos] >= 0 && scores[pos] != 0.f) {
-          columns[dst] = ids[pos];
-          values[dst++] = scores[pos];
-        }
-      }
-    });
-  }
-  explicit Sparse(const Labels &ids) {
-    clear();
-    rows.reserve(ids.size() + 1);
-    for (auto id : ids) {
-      if (id >= 0)
-        append(id, 1.f);
-      end_row();
-    }
+  RbSoftSlice view() const {
+    return {first, int64_t(offsets.size() - 1), offsets.data(), columns.data(), values.data()};
   }
 };
+using Sparse = vector<SparsePart>;
+
+Sparse initial_rows(const Labels &labels, int threads) {
+  const size_t n = labels.size();
+  const size_t blocks = min(size_t(threads), (n + 1023) / 1024);
+  Sparse result(blocks);
+  rb_tasks::each(blocks, threads, [&](size_t b) {
+    auto &part = result[b];
+    size_t begin = n * b / blocks, end = n * (b + 1) / blocks;
+    part.reset(begin, end - begin);
+    part.columns.reserve(end - begin);
+    for (size_t i = begin; i < end; ++i) {
+      if (labels[i] >= 0) part.columns.push_back(labels[i]);
+      part.offsets[i + 1 - begin] = part.columns.size();
+    }
+    part.values.assign(part.columns.size(), 1.f);
+  });
+  return result;
+}
 
 struct Parameters {
   int k, d;
@@ -117,9 +93,12 @@ struct Parameters {
   Parameters(const Model &m, int ncluster, const Sparse &r, int threads)
       : k(ncluster), d(m.d), mass(k), mean(size_t(k) * d), variance(size_t(k) * d), occupancy(k) {
     vector<double> measured(k);
-    rb_soft_moments(m.n, d, k, m.x.data(), r.rows.data(), r.columns.data(), r.values.data(),
-                    m.weights.data(), m.measurements.data(), threads, mass.data(), mean.data(),
-                    variance.data(), measured.data(), occupancy.data());
+    vector<RbSoftSlice> slices;
+    slices.reserve(r.size());
+    for (const auto &part : r) slices.push_back(part.view());
+    rb_soft_slices(d, k, m.x.data(), slices.data(), slices.size(), m.weights.data(),
+                   m.measurements.data(), threads, mass.data(), mean.data(), variance.data(),
+                   measured.data(), occupancy.data());
     for (int b = 0; b < k; ++b) {
       float z = max(mass[b], 1e-5f);
       for (int j = 0; j < d; ++j) {
@@ -135,14 +114,19 @@ struct Parameters {
 
 // Compare several queries against a contiguous tile of transposed centroids.
 // Vector lanes are distinct centroids, so SIMD width cannot reorder a sum.
-constexpr int lanes = 32, queries = 4;
+constexpr int lanes = 32;
 #ifdef RB_MARKER_AVX512
-// Keep all four queries' sums in registers for the entire tile. The marker
+constexpr int queries = NearestScreen::batch;
+#else
+constexpr int queries = 4;
+#endif
+#ifdef RB_MARKER_AVX512
+// Keep the queries' sums in registers for the entire tile. The marker
 // target disables contraction, so each square rounds before the addition.
 __attribute__((target("avx512f")))
 void distances512(const float *centers, const float *x, int dims, const float *limit,
                   float *out, uint32_t *passed) {
-  static_assert(lanes == 32 && queries == 4);
+  static_assert(lanes == 32 && queries == 8);
   __m512 left[queries], right[queries];
   for (int r = 0; r < queries; ++r)
     left[r] = right[r] = _mm512_setzero_ps();
@@ -227,6 +211,9 @@ struct Nearest {
   int first, d, blocks;
   Labels active;
   vector<float> scale, centers;
+#ifdef RB_MARKER_AVX512
+  unique_ptr<NearestScreen> filter;
+#endif
   Nearest(const Parameters &p, int start, int dims, bool merging = false)
       : first(start), d(dims), scale(d) {
     for (int i = 0; i < p.k; ++i)
@@ -250,91 +237,101 @@ struct Nearest {
       for (size_t b = 0; b < active.size(); ++b)
         centers[(b / lanes * d + j) * lanes + b % lanes] = value(active[b]) / scale[j];
     }
+#ifdef RB_MARKER_AVX512
+    filter = make_unique<NearestScreen>(centers.data(), active.size(), d);
+#endif
   }
-  void search(const vector<float> &x, int stride, const Labels &rows, int top, int width,
-              int offset, int32_t *ids, int threads) const {
+  struct Buffer {
+    vector<float> query, scratch;
+    vector<uint32_t> masks;
+    explicit Buffer(const Nearest &index) : query(size_t(queries) * index.d) {
+#ifdef RB_MARKER_AVX512
+      scratch.resize(index.filter->scratch_size());
+      masks.resize(scratch.size() / lanes);
+#endif
+    }
+  };
+  void search(const float *x, int stride, const int32_t *rows, size_t nrows, int top,
+              int width, int offset, int32_t *ids, Buffer &buffer) const {
     const int k = min<int>(top, active.size());
+    auto &query = buffer.query;
     auto measure = distances;
 #ifdef RB_MARKER_AVX512
     if (__builtin_cpu_supports("avx512f")) measure = distances512;
     static_assert(queries == NearestScreen::batch && lanes == NearestScreen::width);
-    const NearestScreen screen(centers.data(), active.size(), d);
+    const auto &screen = *filter;
+    auto &scratch = buffer.scratch;
+    auto &masks = buffer.masks;
 #endif
-    rb_tasks::ranges((rows.size() + queries - 1) / queries, threads, [&](size_t start, size_t end) {
-      vector<float> query(queries * d);
-#ifdef RB_MARKER_AVX512
-      vector<float> scratch(screen.scratch_size());
-      vector<uint32_t> masks(scratch.size() / lanes);
-#endif
-      for (int t = int(start * queries); t < int(end * queries); t += queries) {
-        int count = min<int>(queries, rows.size() - t);
-        // Keep the insertion lists local while scanning all centres.
-        // Commit each result once, in query order, including unset slots.
-        float best[queries][8];
-        int32_t nearest[queries][8];
-        for (int r = 0; r < count; ++r) {
-          fill_n(best[r], k, numeric_limits<float>::infinity());
-          fill_n(nearest[r], k, -1);
-          const float *src = &x[size_t(rows[t + r]) * stride + first];
-          for (int j = 0; j < d; ++j)
-            query[r * d + j] = src[j] / scale[j];
-        }
-        auto insert = [&](int r, int c, float v) {
-          auto *indices = nearest[r];
-          int a = k - 1;
-          while (a && v < best[r][a - 1]) {
-            best[r][a] = best[r][a - 1];
-            indices[a] = indices[a - 1];
-            --a;
-          }
-          best[r][a] = v;
-          indices[a] = active[c];
-        };
-#ifdef RB_MARKER_AVX512
-        if (!scratch.empty() && count == queries && k <= 8 &&
-            screen.candidates(centers.data(), query.data(), scratch.data(), masks.data())) {
-          for (int r = 0; r < queries; ++r) {
-            for (int b = 0; b < blocks; ++b) {
-              uint32_t bits = masks[r * blocks + b];
-              while (bits) {
-                const int c = b * lanes + __builtin_ctz(bits);
-                bits &= bits - 1;
-                const float v = screen.distance(c, query.data() + r * d);
-                if (v < best[r][k - 1]) insert(r, c, v);
-              }
-            }
-          }
-        } else
-#endif
-        {
-          for (int b = 0; b < blocks; ++b) {
-            alignas(64) float dist[queries * lanes];
-            float limit[queries] = {};
-            for (int r = 0; r < count; ++r) limit[r] = best[r][k - 1];
-            uint32_t passed[queries];
-            measure(&centers[size_t(b) * lanes * d], query.data(), d, limit, dist, passed);
-            const int size = min<int>(lanes, active.size() - b * lanes);
-            const uint32_t valid = ~uint32_t(0) >> (lanes - size);
-            for (int r = 0; r < count; ++r) {
-              uint32_t bits = passed[r] & valid;
-              while (bits) {
-                const int u = __builtin_ctz(bits);
-                bits &= bits - 1;
-                float v = dist[r * lanes + u];
-                if (v >= best[r][k - 1])
-                  continue;
-                // A NaN breaks monotonicity. Resume the scalar scan for
-                // every subsequent lane, even those above the old cutoff.
-                if (std::isnan(v)) bits = valid & (~uint32_t(1) << u);
-                insert(r, b * lanes + u, v);
-              }
-            }
-          }
-        }
-        for (int r = 0; r < count; ++r)
-          copy_n(nearest[r], k, ids + size_t(t + r) * width + offset);
+    for (int t = 0; t < int(nrows); t += queries) {
+      int count = min<int>(queries, nrows - t);
+      // Keep the insertion lists local while scanning all centres.
+      // Commit each result once, in query order, including unset slots.
+      float best[queries][8];
+      int32_t nearest[queries][8];
+      for (int r = 0; r < count; ++r) {
+        fill_n(best[r], k, numeric_limits<float>::infinity());
+        fill_n(nearest[r], k, -1);
+        const size_t row = rows ? rows[t + r] : t + r;
+        const float *src = x + row * stride + first;
+        for (int j = 0; j < d; ++j)
+          query[r * d + j] = src[j] / scale[j];
       }
-    });
+      auto insert = [&](int r, int c, float v) {
+        auto *indices = nearest[r];
+        int a = k - 1;
+        while (a && v < best[r][a - 1]) {
+          best[r][a] = best[r][a - 1];
+          indices[a] = indices[a - 1];
+          --a;
+        }
+        best[r][a] = v;
+        indices[a] = active[c];
+      };
+#ifdef RB_MARKER_AVX512
+      if (!scratch.empty() && count == queries && k <= 8 &&
+          screen.candidates(centers.data(), query.data(), scratch.data(), masks.data(), k)) {
+        for (int r = 0; r < queries; ++r) {
+          for (int b = 0; b < blocks; ++b) {
+            uint32_t bits = masks[r * blocks + b];
+            while (bits) {
+              const int c = b * lanes + __builtin_ctz(bits);
+              bits &= bits - 1;
+              const float v = screen.distance(c, query.data() + r * d);
+              if (v < best[r][k - 1]) insert(r, c, v);
+            }
+          }
+        }
+      } else
+#endif
+      {
+        for (int b = 0; b < blocks; ++b) {
+          alignas(64) float dist[queries * lanes];
+          float limit[queries] = {};
+          for (int r = 0; r < count; ++r) limit[r] = best[r][k - 1];
+          uint32_t passed[queries];
+          measure(&centers[size_t(b) * lanes * d], query.data(), d, limit, dist, passed);
+          const int size = min<int>(lanes, active.size() - b * lanes);
+          const uint32_t valid = ~uint32_t(0) >> (lanes - size);
+          for (int r = 0; r < count; ++r) {
+            uint32_t bits = passed[r] & valid;
+            while (bits) {
+              const int u = __builtin_ctz(bits);
+              bits &= bits - 1;
+              float v = dist[r * lanes + u];
+              if (v >= best[r][k - 1])
+                continue;
+              // A NaN breaks monotonicity. Resume the scalar scan for
+              // every subsequent lane, even those above the old cutoff.
+              if (std::isnan(v)) bits = valid & (~uint32_t(1) << u);
+              insert(r, b * lanes + u, v);
+            }
+          }
+        }
+      }
+      for (int r = 0; r < count; ++r)
+        copy_n(nearest[r], k, ids + size_t(t + r) * width + offset);
+    }
   }
 };
 
@@ -433,91 +430,98 @@ Labels fit(const Model &m, Labels labels, size_t floor, int threads, Labels *rec
   const int iterations = recruit ? 6 : 1;
   const int n = m.n;
   Labels query;
-  query.reserve(n);
-  for (int i = 0; i < n; ++i)
-    if (recruit || labels[i] < 0)
-      query.push_back(i);
-  if (query.empty()) return labels;
-  Sparse r(labels);
-  // The iterative model visits every row in order. One-pass calibration
-  // only needs unassigned rows and never rebuilds the full sparse model.
-  // Each search writes its entire slice and scoring fills every slot.
-  // Avoid a serial fill of both large matrices before each iteration.
-  const int32_t *rows = recruit ? nullptr : query.data();
-  unique_ptr<int32_t[]> ids;
-  unique_ptr<float[]> scores;
-  size_t capacity = 0;
+  if (!recruit) {
+    for (int i = 0; i < n; ++i)
+      if (labels[i] < 0) query.push_back(i);
+    if (query.empty()) return labels;
+  }
+  Sparse r = initial_rows(labels, threads);
+  // Each worker carries a tile all the way from both nearest-neighbour
+  // searches to the posterior. No synchronization is needed between tiles.
+  // Only the last tile can have a partial SIMD group.
+  constexpr size_t tile = 1024;
+  static_assert(tile % queries == 0, "do not split SIMD query groups");
+  const size_t total = recruit ? size_t(n) : query.size();
+  const size_t tiles = (total + tile - 1) / tile;
+  const size_t blocks = min(tiles, size_t(threads) * 8);
+  vector<size_t> starts(blocks + 1);
+  for (size_t i = 0; i <= blocks; ++i)
+    starts[i] = min(total, (tiles * i / blocks) * tile);
   Labels next = labels;
-  const bool timing = getenv("RB_TIMING") != nullptr;
   for (int it = 0; it < iterations; ++it) {
-    const double start = omp_get_wtime();
     Parameters p(m, k, r, threads);
-    const double moments_done = omp_get_wtime();
     Nearest a(p, 0, 32), b(p, 32, m.d - 32);
     int half = min<int>(6, a.active.size()), width = 1 + 2 * half;
-    const size_t entries = query.size() * width;
-    if (entries > capacity) {
-      ids.reset(new int32_t[entries]);
-      scores.reset(new float[entries]);
-      capacity = entries;
-    }
-    a.search(m.x, m.d, query, 6, width, 1, ids.get(), threads);
-    b.search(m.x, m.d, query, 6, width, 1 + half, ids.get(), threads);
-    const double nearest_done = omp_get_wtime();
-    rb_tasks::each(query.size(), threads, [&](size_t z) {
-      const int i = query[z];
-      int32_t *row = &ids[z * width];
-      row[0] = labels[i];
-      sort(row, row + width);
-      for (int j = width - 1; j > 0; --j)
-        if (row[j] == row[j - 1])
-          row[j] = -1;
+    const bool keep = it + 1 < iterations;
+    if (keep) r.resize(blocks);
+    else Sparse().swap(r);
+    const double threshold = cutoff(m, labels, k, threads);
+    rb_tasks::each(blocks, threads, [&](size_t block) {
+      Nearest::Buffer left(a), right(b);
+      Labels ids(tile * width);
+      vector<float> scores(tile * width);
+      vector<double> terms(m.d);
+      if (keep) r[block].reset(starts[block], starts[block + 1] - starts[block]);
+      for (size_t first = starts[block]; first < starts[block + 1]; first += tile) {
+        const size_t count = min(tile, starts[block + 1] - first);
+        const auto *rows = recruit ? nullptr : query.data() + first;
+        const size_t offset = recruit ? first : 0;
+        const float *x = m.x.data() + offset * m.d;
+        const auto *lengths = m.lengths.data() + offset;
+        a.search(x, m.d, rows, count, 6, width, 1, ids.data(), left);
+        b.search(x, m.d, rows, count, 6, width, 1 + half, ids.data(), right);
+        for (size_t z = 0; z < count; ++z) {
+          int32_t *row = &ids[z * width];
+          row[0] = labels[rows ? rows[z] : first + z];
+          sort(row, row + width);
+          for (int j = width - 1; j > 0; --j)
+            if (row[j] == row[j - 1]) row[j] = -1;
+        }
+        rb_score_block(count, m.d, width, rows, x, lengths, ids.data(), p.mean.data(),
+                       p.variance.data(), m.noise.data(), 1, 1, terms.data(), scores.data());
+        for (size_t z = 0; z < count; ++z) {
+          const int i = rows ? rows[z] : first + z, old = labels[i];
+          const auto *c = &ids[z * width];
+          auto *s = &scores[z * width];
+          const int best = max_element(s, s + width) - s;
+          const float peak = s[best];
+          int id = -1;
+          if (!(old < 0 && peak < threshold)) {
+            float own = neg, sum = 0;
+            for (int j = 0; j < width; ++j) {
+              if (c[j] == old) own = s[j];
+              sum += exp(s[j] - peak);
+            }
+            const float normalizer = peak + log(sum);
+            sum = 0;
+            for (int j = 0; j < width; ++j) {
+              s[j] = exp(s[j] - normalizer);
+              sum += s[j];
+            }
+            for (int j = 0; j < width; ++j) s[j] /= sum;
+            id = c[best];
+            if (old >= 0) {
+              if (peak - own < 5) id = old;
+            } else if (s[best] < .9f) id = -1;
+          }
+          next[i] = id;
+          if (it == 0 && recruit && old < 0) (*recruit)[i] = id;
+          if (keep) {
+            auto &part = r[block];
+            // Preserve component order, including subnormal probabilities.
+            if (id >= 0)
+              for (int j = 0; j < width; ++j)
+                if (c[j] >= 0 && s[j] != 0.f) {
+                  part.columns.push_back(c[j]);
+                  part.values.push_back(s[j]);
+                }
+            part.offsets[i + 1 - part.first] = part.columns.size();
+          }
+        }
+      }
     });
-    rb_score_rows(query.size(), m.d, width, rows, m.x.data(), m.lengths.data(), ids.get(),
-                  p.mean.data(), p.variance.data(), m.noise.data(), 1, 1, threads, scores.get());
-    double threshold = cutoff(m, labels, k, threads);
-    const double scored = omp_get_wtime();
-    rb_tasks::each(query.size(), threads, [&](size_t z) {
-      int i = query[z], old = labels[i];
-      auto c = &ids[z * width];
-      auto s = &scores[z * width];
-      int best = max_element(s, s + width) - s;
-      float peak = s[best], own = neg, sum = 0;
-      // Rejected rows do not contribute to any subsequent moment.
-      if (old < 0 && peak < threshold) {
-        next[i] = -1;
-        return;
-      }
-      for (int j = 0; j < width; ++j) {
-        if (c[j] == old)
-          own = s[j];
-        sum += exp(s[j] - peak);
-      }
-      float normalizer = peak + log(sum);
-      sum = 0;
-      for (int j = 0; j < width; ++j) {
-        s[j] = exp(s[j] - normalizer);
-        sum += s[j];
-      }
-      for (int j = 0; j < width; ++j)
-        s[j] /= sum;
-      int id = c[best];
-      if (old >= 0) {
-        if (peak - own < 5)
-          id = old;
-      } else if (s[best] < .9f)
-        id = -1;
-      next[i] = id;
-      if (it == 0 && recruit && old < 0)
-        (*recruit)[i] = id;
-    });
-    const bool again = it + 1 < iterations && labels != next;
+    const bool again = keep && labels != next;
     labels.swap(next);
-    if (again) r.rebuild(labels, ids.get(), scores.get(), width, threads);
-    if (timing)
-      fprintf(stderr, "[RB_TIMING] marker fit k=%d iteration=%d moments=%.3fs nearest=%.3fs "
-                      "scoring=%.3fs update=%.3fs\n", k, it + 1, moments_done - start,
-              nearest_done - moments_done, scored - nearest_done, omp_get_wtime() - scored);
     if (!again) break;
   }
   return labels;
@@ -528,7 +532,7 @@ Labels merge(const Model &m, Labels split, int threads) {
   int k = *max_element(labels.begin(), labels.end()) + 1;
   if (!k)
     return labels;
-  Parameters p(m, k, Sparse(labels), threads);
+  Parameters p(m, k, initial_rows(labels, threads), threads);
   vector<bitset<120>> present(k);
   for (int i = 0; i < m.n; ++i)
     if (labels[i] >= 0)
@@ -543,7 +547,13 @@ Labels merge(const Model &m, Labels split, int threads) {
   Labels uf(k);
   iota(uf.begin(), uf.end(), 0);
   Labels near(size_t(k) * 8, -1);
-  Nearest(p, 0, d, true).search(p.mean, d, uf, 8, 8, 0, near.data(), threads);
+  const Nearest index(p, 0, d, true);
+  rb_tasks::ranges((k + queries - 1) / queries, threads, [&](size_t begin, size_t end) {
+    Nearest::Buffer buf(index);
+    size_t first = begin * queries;
+    index.search(p.mean.data() + first * d, d, nullptr, min<size_t>(k, end * queries) - first,
+                 8, 8, 0, near.data() + first * 8, buf);
+  });
   auto distance = [&](int i, int j) {
     float sum = 0;
     for (int q = 0; q < d; ++q) {

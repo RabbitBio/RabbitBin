@@ -233,6 +233,16 @@ struct Worker {
       }
       check(p7_pipeline_Reuse(pli.get()));
     }
+#if defined(eslENABLE_SSE)
+    // Reuse keeps the largest DP allocation ever seen by each worker.
+    // Return outlier matrices between jobs without resetting the RNG,
+    // hits or pipeline. One forward cell holds three single-precision values.
+    if (pli->fwd->ncells * 3 * sizeof(float) > (1u << 20)) {
+      auto fresh = owned(p7_omx_Create(128, 0, 128), p7_omx_Destroy);
+      p7_omx_Destroy(pli->fwd);
+      pli->fwd = fresh.release();
+    }
+#endif
   }
 };
 
@@ -272,6 +282,8 @@ public:
   void finish() {
     for (auto &job : pending) job.get();
     pending.clear();
+    // No score jobs remain while the result tables are being built.
+    workers.clear();
   }
 };
 

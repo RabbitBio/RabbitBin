@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <vector>
 #if defined(RB_GRAPH_DISPATCH) || defined(__AVX512BW__)
 #include <immintrin.h>
@@ -133,4 +135,78 @@ inline Counter counter(bool dense) {
   return dense ? count_bytes<true> : count_bytes<false>;
 }
 
+// A PMH score is a monotone function of the (integer) number of matches.
+// Use its distinct *stored float* rank, not a quantized score. Equal scores
+// retain the same smaller-neighbour-first ordering as the 64-bit key.
+// Only the fixed-size, mutual top-k path can use this representation.
+class PackedTopK {
+  unsigned bits = 0;
+  uint32_t mask = 0;
+  size_t stride = 0;
+  std::unique_ptr<uint32_t[]> data;
+  std::vector<float> scores;
+
+public:
+  std::vector<uint32_t> prefix;
+
+  bool init(size_t n, size_t k, const std::vector<float> &table) {
+    // Leave unusually large limits to the incremental heap allocator.
+    if (n < 2 || n > UINT32_MAX || !k || k > 256 || k > n || table.empty()) return false;
+    for (size_t top = n - 1; top; top >>= 1) ++bits;
+    if (bits == 32) return false;
+    mask = (uint32_t(1) << bits) - 1;
+    scores.push_back(0.f);
+    prefix.reserve(table.size());
+    for (float score : table) {
+      if (!(score >= scores.back())) return false;
+      if (score > scores.back()) scores.push_back(score);
+      if (scores.size() - 1 > (UINT32_MAX >> bits)) return false;
+      prefix.push_back(uint32_t(scores.size() - 1) << bits);
+    }
+    // No zero-fill. Only the first size entries of a row may be read.
+    stride = k;
+    if (stride > SIZE_MAX / sizeof(uint32_t) / n) return false;
+    data.reset(new uint32_t[n * stride]);
+    return true;
+  }
+  explicit operator bool() const { return bool(data); }
+  uint32_t key(uint32_t high, uint32_t other) const { return high | (mask - other); }
+  uint32_t *row(size_t i) { return data.get() + stride * i; }
+  uint32_t id(uint32_t entry) const { return mask - (entry & mask); }
+  // Caller owns the row. Return zero while the row has space.
+  uint32_t offer(size_t i, uint32_t &size, uint32_t entry) {
+    auto *v = row(i);
+    if (size < stride) {
+      v[size++] = entry;
+      if (size < stride) return 0;
+      std::make_heap(v, v + size, std::greater<uint32_t>());
+    } else if (entry > v[0]) {
+      size_t a = 0;
+      for (size_t l = 1; l < stride; l = a * 2 + 1) {
+        const size_t child = l + (l + 1 < stride && v[l + 1] < v[l]);
+        if (entry <= v[child]) break;
+        v[a] = v[child];
+        a = child;
+      }
+      v[a] = entry;
+    }
+    return v[0];
+  }
+  // Reorder fields only after all heap operations have finished. Now
+  // unsigned order equals neighbour order, enabling ordinary binary search.
+  void sort_row(size_t i, uint32_t size) {
+    auto *v = row(i);
+    for (size_t q = 0; q < size; ++q)
+      v[q] = (id(v[q]) << (32 - bits)) | (v[q] >> bits);
+    std::sort(v, v + size);
+  }
+  uint32_t neighbour(uint32_t v) const { return v >> (32 - bits); }
+  float similarity(uint32_t v) const { return scores[v & (UINT32_MAX >> bits)]; }
+  bool reciprocal(uint32_t i, uint32_t v, uint32_t count) const {
+    const uint32_t reverse = (i << (32 - bits)) | (v & (UINT32_MAX >> bits));
+    const auto *p = data.get() + stride * neighbour(v);
+    return std::binary_search(p, p + count, reverse);
+  }
+  void release() { data.reset(); }
+};
 } // namespace rb_winners

@@ -190,22 +190,22 @@ Composition composition(const string &assembly, rb_tasks::InputPool &pool) {
 Model prepare_model(Inputs in, Composition comp, const vector<string> &fragments,
                     const vector<float> &depth, rb_tasks::InputPool &pool) {
   Model m{};
-  size_t n = in.names.size(), samples = in.samples, d = 32 + samples;
-  if (!samples || in.nlong < 2 || comp.scores.empty() || fragments.empty())
+  size_t n = in.lengths.size(), samples = in.samples, d = 32 + samples;
+  if (!samples || in.names.nlong < 2 || comp.scores.empty() || fragments.empty())
     return m;
   if (n > INT32_MAX / 13 || depth.size() != fragments.size() * 4 * samples ||
-      in.depth.size() != n * samples || in.lengths.size() != n)
+      !in.large || n < in.names.nlong || (n > in.names.nlong && !in.small))
     throw runtime_error("invalid marker input dimensions");
   m.n = n;
   m.d = d;
   m.lengths = move(in.lengths);
-  m.names = move(in.names);
+  m.names = in.names;
   vector<float> scale(samples);
-  for (size_t i = 0; i < in.nlong; ++i)
+  for (size_t i = 0; i < in.names.nlong; ++i)
     for (size_t j = 0; j < samples; ++j)
-      scale[j] += in.depth[i * samples + j];
+      scale[j] += in.depth_row(i)[j];
   for (auto &v : scale)
-    v = max(.01f, v / in.nlong);
+    v = max(.01f, v / in.names.nlong);
   vector<Composition::Row> index(n);
   const auto &lookup = comp.index;
   pool.each(rb_tasks::InputPool::composition, n, [&](size_t i) {
@@ -216,7 +216,7 @@ Model prepare_model(Inputs in, Composition comp, const vector<string> &fragments
     // Reuse the FASTA dictionary. The first long input row for a name
     // wins, as with emplace into a second name-to-row map.
     vector<int> parent(comp.scores.size(), -1);
-    for (size_t i = 0; i < in.nlong; ++i) {
+    for (size_t i = 0; i < in.names.nlong; ++i) {
       int &id = parent[index[i].whole];
       if (id < 0) id = i;
     }
@@ -242,7 +242,7 @@ Model prepare_model(Inputs in, Composition comp, const vector<string> &fragments
   m.measurements.resize(n);
   m.hard_weights.resize(n);
   pool.each(rb_tasks::InputPool::composition, n, [&](size_t i) {
-    fill(&m.x[i * d], index[i].whole, &in.depth[i * samples]);
+    fill(&m.x[i * d], index[i].whole, in.depth_row(i));
     m.measurements[i] = 2500. / m.lengths[i];
     m.weights[i] = m.hard_weights[i] = min(m.lengths[i] / 2500., 20.);
   });
@@ -252,6 +252,10 @@ Model prepare_model(Inputs in, Composition comp, const vector<string> &fragments
       fill(&m.halves[(2 * i + h) * d], index[m.parents[i]].halves + h,
            &depth[(2 * matched[i] + h) * 2 * samples]);
   });
+  // No later operation looks up a projection or a fragment index.
+  vector<Projection>().swap(comp.scores);
+  vector<Composition::Row>().swap(index);
+  vector<int>().swap(matched);
   m.noise.resize(d);
   pool.each(rb_tasks::InputPool::composition, d, [&](size_t q) {
     vector<double> scaled(m.parents.size());
@@ -263,14 +267,14 @@ Model prepare_model(Inputs in, Composition comp, const vector<string> &fragments
     double bound = quantile(scaled, .95), sum = 0, mean = 0, var = 0;
     for (double v : scaled)
       sum += min(bound, v);
-    for (size_t i = 0; i < in.nlong; ++i)
+    for (size_t i = 0; i < in.names.nlong; ++i)
       mean += m.x[i * d + q];
-    mean /= in.nlong;
-    for (size_t i = 0; i < in.nlong; ++i) {
+    mean /= in.names.nlong;
+    for (size_t i = 0; i < in.names.nlong; ++i) {
       double delta = m.x[i * d + q] - mean;
       var += delta * delta;
     }
-    m.noise[q] = max(sum / scaled.size(), var / in.nlong * 1e-4);
+    m.noise[q] = max(sum / scaled.size(), var / in.names.nlong * 1e-4);
     if (!m.noise[q])
       m.noise[q] = 1e-8f;
   });

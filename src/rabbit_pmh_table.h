@@ -22,11 +22,19 @@ inline constexpr auto canonical_key = [] {
   return result;
 }();
 
+// Column equality is defined on the folded values, including the zero
+// sentinel. Preserve that definition even when several keys collide.
+inline uint16_t fold16(uint32_t w) {
+  if (!w) return 0;
+  const auto h = uint16_t(w ^ (w >> 16));
+  return h ? h : uint16_t(1);
+}
+
 class Table {
   struct Entry {
     double time;
     uint64_t winner;
-    uint8_t key;
+    uint8_t key, code;
   };
   static constexpr size_t prefix = 4;
   // The common case touches only the first few entries per register. Keep
@@ -48,12 +56,24 @@ public:
       sketch.reset();
       sketch.addHash(key, 1.);
       for (unsigned r = 0; r < m; ++r)
-        temp[r][n] = {sketch.getRegisters()[r], sketch.getWinners()[r], uint8_t(key)};
+        temp[r][n] = {sketch.getRegisters()[r], sketch.getWinners()[r], uint8_t(key), 0};
       ++n;
     }
     assert(n == canonical);
+    static_assert(canonical <= UINT8_MAX, "canonical keys must fit in a byte");
+    // Number the distinct nonzero folded values once per column. Clear
+    // just the entries touched by that column before building the next.
+    std::vector<uint8_t> codes(1u << 16);
+    auto id = [](uint64_t w) { return fold16(uint32_t(w ^ (w >> 32))); };
     for (unsigned r = 0; r < m; ++r) {
       auto &row = temp[r];
+      uint8_t next = 0;
+      for (auto &entry : row) {
+        const uint16_t h = id(entry.winner);
+        if (h && !codes[h]) codes[h] = ++next;
+        entry.code = codes[h];
+      }
+      for (const auto &entry : row) codes[id(entry.winner)] = 0;
       std::sort(row.begin(), row.end(), [](const Entry &a, const Entry &b) {
         return a.time < b.time || (a.time == b.time && a.key < b.key);
       });
@@ -63,6 +83,16 @@ public:
   }
 
   void evaluate(const Weights &weights, uint32_t *folded, uint64_t *full) const {
+    evaluate_impl<false>(weights, folded, full, nullptr);
+  }
+
+  void evaluate_bytes(const Weights &weights, uint8_t *codes) const {
+    evaluate_impl<true>(weights, nullptr, nullptr, codes);
+  }
+
+private:
+  template <bool compact>
+  void evaluate_impl(const Weights &weights, uint32_t *folded, uint64_t *full, uint8_t *codes) const {
     const double inf = std::numeric_limits<double>::infinity();
     double min_inverse = inf;
     Weights inv;
@@ -71,7 +101,8 @@ public:
       min_inverse = std::min(min_inverse, inv[k]);
     }
     if (min_inverse == inf) {
-      std::fill_n(folded, width, 0u);
+      if constexpr (compact) std::fill_n(codes, width, uint8_t(0));
+      else std::fill_n(folded, width, 0u);
       if (full)
         std::fill_n(full, width, 0u);
       return;
@@ -88,7 +119,8 @@ public:
         const double value = e.time * inv[e.key];
         if (value < best || (value == best && value < inf && e.key < best_key)) {
           best = value;
-          winner = e.winner;
+          if constexpr (compact) winner = e.code;
+          else winner = e.winner;
           best_key = e.key;
         }
         return true;
@@ -102,7 +134,8 @@ public:
             break;
       if (full)
         full[r] = winner;
-      folded[r] = uint32_t(winner ^ (winner >> 32));
+      if constexpr (compact) codes[r] = uint8_t(winner);
+      else folded[r] = uint32_t(winner ^ (winner >> 32));
     }
   }
 };

@@ -67,8 +67,8 @@ static void check_shared_workers() {
   }
 }
 
-static void check_moments() {
-  const int n = 353, d = 7, k = 13;
+static void check_moments(int d) {
+  const int n = 353, k = 13;
   std::vector<float> x(n*d), w(n), probs;
   std::vector<double> noise(n);
   Labels ptr{0}, cols;
@@ -78,20 +78,89 @@ static void check_moments() {
     noise[i] = 3. / (i + 1);
     for (int j = 0; j < i % 6; ++j) {
       cols.push_back((2*i+j) % (k-1));
-      probs.push_back(.07f * (j+1));
+      probs.push_back(i % 17 == 0 ? std::numeric_limits<float>::denorm_min() : .07f * (j+1));
     }
     ptr.push_back(cols.size());
   }
-  auto moments = [&](int threads) {
+  // Compare with the original scalar, row-ordered sum. In particular the
+  // final partial vector must neither read nor write the following bin.
+  auto moments = [&](int threads, bool split = false) {
     std::vector<float> mass(k), sums(k*d), squares(k*d), occ(k);
     std::vector<double> measured(k);
-    rb_soft_moments(n, d, k, x.data(), ptr.data(), cols.data(), probs.data(), w.data(),
-                    noise.data(), threads, mass.data(), sums.data(), squares.data(),
-                    measured.data(), occ.data());
+    if (!threads) {
+      for (int i = 0; i < n; ++i)
+        for (int j = ptr[i]; j < ptr[i+1]; ++j) {
+          const int b = cols[j];
+          const float weight = probs[j] * w[i];
+          mass[b] += weight;
+          occ[b] += probs[j];
+          volatile double weighted = double(weight) * noise[i];
+          measured[b] += weighted;
+          for (int q = 0; q < d; ++q) {
+            const float v = x[i*d+q];
+            volatile float first = weight * v, second = weight * (v * v);
+            sums[b*d+q] += first;
+            squares[b*d+q] += second;
+          }
+        }
+    } else if (split) {
+      std::vector<RbSoftSlice> parts;
+      std::vector<Labels> offsets;
+      for (int i = 0; i < n; i += 51) {
+        int count = std::min(51, n-i);
+        offsets.emplace_back(ptr.begin()+i, ptr.begin()+i+count+1);
+        for (auto &value : offsets.back()) value -= ptr[i];
+        parts.push_back({i, count, offsets.back().data(), cols.data()+ptr[i], probs.data()+ptr[i]});
+      }
+      rb_soft_slices(d, k, x.data(), parts.data(), parts.size(), w.data(), noise.data(), threads,
+                     mass.data(), sums.data(), squares.data(), measured.data(), occ.data());
+    } else {
+      rb_soft_moments(n, d, k, x.data(), ptr.data(), cols.data(), probs.data(), w.data(),
+                      noise.data(), threads, mass.data(), sums.data(), squares.data(),
+                      measured.data(), occ.data());
+    }
     return std::make_tuple(mass, sums, squares, measured, occ);
   };
-  if (moments(1) != moments(3) || moments(1) != moments(8))
-    throw std::runtime_error("moment accumulation changed with worker count");
+  const auto reference = moments(0);
+  for (int threads : {1, 3, 8})
+    if (moments(threads) != reference || moments(threads, true) != reference)
+      throw std::runtime_error("sparse moment sum or accumulation order changed");
+}
+
+static void check_hard_moments() {
+  constexpr int n = 373, d = 37, k = 17;
+  std::vector<float> x(n*d);
+  std::vector<double> w(n);
+  Labels labels(n);
+  for (int i = 0; i < n; ++i) {
+    labels[i] = i % 5 == 0 ? -1 : (11*i) % (k-1);
+    w[i] = double(i % 13) / 7;
+    for (int q = 0; q < d; ++q) x[i*d+q] = float((7*i+q) % 23 - 11) / 27;
+  }
+  auto moments = [&](int threads) {
+    std::vector<double> mass(k), sums(k*d), squares(k*d);
+    if (threads) {
+      rb_hard_moments(n, d, k, x.data(), labels.data(), w.data(), threads,
+                      mass.data(), sums.data(), squares.data());
+    } else {
+      for (int i = 0; i < n; ++i) {
+        const int b = labels[i];
+        if (b < 0) continue;
+        mass[b] += w[i];
+        for (int q = 0; q < d; ++q) {
+          const float v = x[i*d+q];
+          volatile double first = double(v) * w[i], second = double(v * v) * w[i];
+          sums[b*d+q] += first;
+          squares[b*d+q] += second;
+        }
+      }
+    }
+    return std::make_tuple(mass, sums, squares);
+  };
+  const auto reference = moments(0);
+  for (int threads : {1, 3, 8})
+    if (moments(threads) != reference)
+      throw std::runtime_error("hard moment sum or accumulation order changed");
 }
 
 static void check_composition() {
@@ -193,7 +262,6 @@ static Model example() {
   m.measurements.assign(m.n, .05);
   m.marker_offsets.assign(m.n + 1, 0);
   for (int i = 0; i < m.n; ++i) {
-    m.names.push_back("row" + std::to_string(i));
     m.parents.push_back(i);
     for (int j = 0; j < m.d; ++j)
       m.x[i * m.d + j] = (i % 2) * 3.f;
@@ -202,6 +270,29 @@ static Model example() {
         m.halves.push_back(m.x[i * m.d + j]);
   }
   return m;
+}
+
+// Force both the dense and the indexed query path to process a second
+// batch. Its short final group starts with a different parity for indexed
+// queries, and includes an assigned row that must never be overwritten.
+static void check_batch_boundary() {
+  Model m = example();
+  m.n = (1 << 18) + 23;
+  m.x.resize(size_t(m.n) * m.d);
+  m.lengths.resize(m.n, 50000);
+  m.weights.resize(m.n, 20.f);
+  m.hard_weights.resize(m.n, 20.);
+  m.measurements.resize(m.n, .05);
+  m.marker_offsets.resize(m.n + 1, 0);
+  Labels expected(m.n), seeds(m.n, -1), recruited;
+  for (int i = 0; i < m.n; ++i) {
+    expected[i] = i % 2;
+    std::fill_n(m.x.data() + size_t(i) * m.d, m.d, expected[i] * 3.f);
+    if (i < 9 || i == m.n - 1) seeds[i] = expected[i];
+  }
+  if (fit(m, seeds, 200000, 3, &recruited) != expected || recruited != expected ||
+      fit(m, seeds, 200000, 3, nullptr) != expected)
+    throw std::runtime_error("marker assignment changed across a batch boundary");
 }
 
 static void check_compact_scores(Model m) {
@@ -252,29 +343,31 @@ static void check_nearest_screen() {
       NearestScreen screen(packed.data(), n, d);
       std::vector<float> scores(screen.scratch_size());
       std::vector<uint32_t> masks(batch * blocks);
-      if (scores.empty() ||
-          !screen.candidates(packed.data(), x.data(), scores.data(), masks.data()))
-        throw std::runtime_error("unexpected nearest screen fallback");
-      for (int r = 0; r < batch; ++r) {
-        std::vector<std::pair<float, int>> ref, kept;
-        for (int c = 0; c < blocks * width; ++c) {
-          const bool hit = (masks[r * blocks + c / width] >> (c % width)) & 1;
-          if (c >= n) {
-            if (hit) throw std::runtime_error("nearest screen returned padding");
-            continue;
+      for (int k : {6, 8}) {
+        if (scores.empty() ||
+            !screen.candidates(packed.data(), x.data(), scores.data(), masks.data(), k))
+          throw std::runtime_error("unexpected nearest screen fallback");
+        for (int r = 0; r < batch; ++r) {
+          std::vector<std::pair<float, int>> ref, kept;
+          for (int c = 0; c < blocks * width; ++c) {
+            const bool hit = (masks[r * blocks + c / width] >> (c % width)) & 1;
+            if (c >= n) {
+              if (hit) throw std::runtime_error("nearest screen returned padding");
+              continue;
+            }
+            float sum = 0;
+            for (int j = 0; j < d; ++j) {
+              const float delta = value(c, j) - x[r * d + j];
+              sum += delta * delta;
+            }
+            ref.emplace_back(sum, c);
+            if (hit) kept.emplace_back(screen.distance(c, x.data() + r * d), c);
           }
-          float sum = 0;
-          for (int j = 0; j < d; ++j) {
-            const float delta = value(c, j) - x[r * d + j];
-            sum += delta * delta;
-          }
-          ref.emplace_back(sum, c);
-          if (hit) kept.emplace_back(screen.distance(c, x.data() + r * d), c);
+          std::sort(ref.begin(), ref.end());
+          std::sort(kept.begin(), kept.end());
+          if (int(kept.size()) < k || !std::equal(ref.begin(), ref.begin() + k, kept.begin()))
+            throw std::runtime_error("nearest screen lost a contender or changed a tie");
         }
-        std::sort(ref.begin(), ref.end());
-        std::sort(kept.begin(), kept.end());
-        if (kept.size() < 8 || !std::equal(ref.begin(), ref.begin() + 8, kept.begin()))
-          throw std::runtime_error("nearest screen lost a contender or changed a tie");
       }
       x[0] = std::numeric_limits<float>::quiet_NaN();
       if (screen.candidates(packed.data(), x.data(), scores.data(), masks.data()))
@@ -298,11 +391,13 @@ int main() {
   check_nearest_screen();
 #endif
   check_shared_workers();
-  check_moments();
+  for (int d : {1, 7, 16, 17, 32, 33, 48, 49, 55, 64, 65, 119}) check_moments(d);
+  check_hard_moments();
   check_composition();
   check_selection();
   Model m = example();
   check_compact_scores(m);
+  check_batch_boundary();
   Labels cores{0, 1, 0, 1, 0, 1, 0, 1, -1, -1};
   Labels expected{0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
   Labels rejected(m.n, -1);
@@ -321,6 +416,9 @@ int main() {
   Labels split{0, 1, 0, 1, 2, 1, 2, 1, -1, -1};
   if (merge(m, split, 2) != cores)
     throw std::runtime_error("compatible fragments were not merged");
+  std::vector<std::string> names;
+  for (int i = 0; i < m.n; ++i) names.push_back("row" + std::to_string(i));
+  m.names = {names.data(), names.data() + 4, 4};
   load_hits(m, "row0\t11\t10\nrow4\t10\nrow0\t10\nignored\t7\n");
   if (m.marker_groups != std::vector<uint8_t>{10, 11, 10} ||
       m.marker_offsets != std::vector<size_t>{0, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3})

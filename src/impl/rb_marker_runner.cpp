@@ -82,23 +82,19 @@ static std::string rb_marker_cache(const po::variables_map &options) {
 
 static rb_marker::Inputs rb_marker_inputs() {
   rb_marker::Inputs in;
-  in.nlong = nobs;
   in.samples = g_coverage_samples;
-  in.names.reserve(nobs + nobs1);
-  in.names.insert(in.names.end(), contig_names.begin(), contig_names.end());
-  in.names.insert(in.names.end(), small_contig_names.begin(), small_contig_names.end());
+  if (!in.samples || in.samples * 2 != num_depth_samples ||
+      large_means().size() != nobs * num_depth_samples ||
+      small_depth_matrix.size1() != nobs1 || small_depth_matrix.size2() != size_t(num_depth_samples) ||
+      contig_names.size() != nobs || small_contig_names.size() != nobs1 ||
+      seq_lens.size() != nobs || small_seq_lens.size() != nobs1)
+    throw std::runtime_error("raw marker inputs unavailable");
+  in.names = {contig_names.data(), small_contig_names.data(), nobs};
+  in.large = large_means().data();
+  in.small = nobs1 ? &small_depth_matrix(0, 0) : nullptr;
   in.lengths.reserve(nobs + nobs1);
   in.lengths.insert(in.lengths.end(), seq_lens.begin(), seq_lens.end());
   in.lengths.insert(in.lengths.end(), small_seq_lens.begin(), small_seq_lens.end());
-  if (in.samples == 0 || in.samples * 2 != num_depth_samples ||
-      g_large_means.size() != nobs * num_depth_samples || in.names.size() != nobs + nobs1)
-    throw std::runtime_error("raw marker inputs unavailable");
-  in.depth.resize((nobs + nobs1) * in.samples);
-#pragma omp parallel for schedule(static)
-  for (size_t i = 0; i < nobs + nobs1; ++i)
-    for (size_t j = 0; j < in.samples; ++j)
-      in.depth[i * in.samples + j] =
-          i < nobs ? g_large_means[i * num_depth_samples + j] : small_depth_matrix(i - nobs, j);
   return in;
 }
 #endif

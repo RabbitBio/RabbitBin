@@ -52,8 +52,8 @@ static void marker_guided_split(BinMap &cls) {
   // depth remains raw until the final recruitment pass.
   auto depth_at = [&](size_t c, size_t i) -> double {
     if (c < nobs) {
-      if (!g_large_means.empty() && c * (size_t)num_depth_samples + i < g_large_means.size())
-        return (double)g_large_means[c * num_depth_samples + i];
+      if (!large_means().empty() && c * (size_t)num_depth_samples + i < large_means().size())
+        return (double)large_means()[c * num_depth_samples + i];
       return (double)depth_matrix(c, i);
     }
     size_t s = c - nobs;
@@ -110,16 +110,6 @@ static void marker_guided_split(BinMap &cls) {
 // ═══════════════════════════════════════════════════════════════════════════
 // Marker-FREE bin splitting (Phase 2; --split-bins) — abundance multimodality
 // ═══════════════════════════════════════════════════════════════════════════
-// RB_KM_PROF accumulators: which part of split_bin the time actually goes to.
-static std::atomic<double> g_ms_feat{0}, g_ms_kmeans{0}, g_ms_sil{0};
-static inline void rb_prof_add(std::atomic<double> &a,
-                               std::chrono::steady_clock::time_point t0) {
-  const double v = std::chrono::duration<double, std::milli>(
-                       std::chrono::steady_clock::now() - t0).count();
-  double cur = a.load(std::memory_order_relaxed);
-  while (!a.compare_exchange_weak(cur, cur + v, std::memory_order_relaxed)) {}
-}
-
 // Mean silhouette of a labeling over feature rows X (Euclidean).  O(n^2 d); for
 // large bins we sample up to g_sil_sample_cap rows so this stays cheap.
 #include "rb_silhouette.h"
@@ -161,7 +151,7 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
   auto depth_at = [&](size_t c, size_t i) -> double {
     if (c < nobs) {
       const size_t off = c * (size_t)num_depth_samples + i;
-      if (off < g_large_means.size()) return (double)g_large_means[off];
+      if (off < large_means().size()) return (double)large_means()[off];
       return (double)depth_matrix(c, i);
     }
     const size_t s = c - nobs;
@@ -201,21 +191,17 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
         choice.items = items;
       }
       const size_t sd = (size_t)num_depth_samples;
-      auto tk0 = std::chrono::steady_clock::now();
       std::vector<float> X(n * sd);
       for (size_t r = 0; r < n; ++r)
         for (size_t i = 0; i < sd; ++i)
           X[r * sd + i] = (float)std::log(depth_at(items[r], i) + 1.0);
-      if (g_km_prof) rb_prof_add(g_ms_feat, tk0);
 
       const uint64_t rng_seed =
           (seed ? (uint64_t)seed : 1ULL) + bi * 2654435761ULL;
       std::mt19937 rng((unsigned)rng_seed);
       const int kmax = std::min((int)n - 1, splitMaxK);
       for (int k = 2; k <= kmax; ++k) {
-        tk0 = std::chrono::steady_clock::now();
         std::vector<int> lab = rb_kmeans(X.data(), n, sd, k, rng);
-        if (g_km_prof) rb_prof_add(g_ms_kmeans, tk0);
         std::vector<char> seen((size_t)k, 0);
         int represented = 0;
         for (int label : lab)
@@ -225,9 +211,7 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
           }
         if (represented < 2) continue;
 
-        tk0 = std::chrono::steady_clock::now();
         const double sil = fkmv_silhouette(X.data(), n, sd, lab, k, rng);
-        if (g_km_prof) rb_prof_add(g_ms_sil, tk0);
         if (sil > best_sil) {
           best_sil = sil;
           best_k = k;
@@ -269,14 +253,10 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
   };
   std::vector<BinResult> results(nbins);
   std::vector<SplitAudit> audits(audit_splits ? nbins : 0);
-  const bool profile_bins = getenv("RB_SPLIT_PROF") != nullptr;
-  std::vector<double> bin_ms(profile_bins ? nbins : 0, 0.0);
 
   rb_tasks::dynamic(nbins, workers, [&](size_t oi) {
     const size_t bi = order[oi];
     const ContigVector &contigs = *bins[bi];
-    const auto begin = profile_bins ? std::chrono::steady_clock::now()
-                                    : std::chrono::steady_clock::time_point{};
 
     if (bin_bp(contigs) >= minimum) {
       std::vector<ContigVector> children;
@@ -298,41 +278,7 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
         results[bi].emit.push_back(contigs);
       }
     }
-
-    if (profile_bins)
-      bin_ms[bi] = std::chrono::duration<double, std::milli>(
-                       std::chrono::steady_clock::now() - begin)
-                       .count();
   });
-
-  if (g_km_prof) {
-    fprintf(stderr,
-            "[RB_KM_PROF] split_bin CPU-ms: features=%.0f kmeans=%.0f "
-            "silhouette=%.0f\n",
-            g_ms_feat.load(), g_ms_kmeans.load(), g_ms_sil.load());
-    const uint64_t restarts = g_km_restarts.load();
-    const uint64_t iters = g_km_iters.load();
-    fprintf(stderr,
-            "[RB_KM_PROF] %lu kmeans restarts, %lu Lloyd iters (avg %.1f), "
-            "%lu hit the 200 cap (%.1f%%)\n",
-            (unsigned long)restarts, (unsigned long)iters,
-            restarts ? (double)iters / restarts : 0.0,
-            (unsigned long)g_km_capped.load(),
-            restarts ? 100.0 * g_km_capped.load() / restarts : 0.0);
-  }
-  if (profile_bins) {
-    std::vector<size_t> by_time(nbins);
-    for (size_t i = 0; i < nbins; ++i) by_time[i] = i;
-    std::sort(by_time.begin(), by_time.end(),
-              [&](size_t x, size_t y) { return bin_ms[x] > bin_ms[y]; });
-    double total_ms = 0.0;
-    for (double ms : bin_ms) total_ms += ms;
-    fprintf(stderr, "[RB_SPLIT_PROF] %zu bins, total work %.1f ms\n",
-            nbins, total_ms);
-    for (size_t i = 0; i < std::min<size_t>(8, nbins); ++i)
-      fprintf(stderr, "[RB_SPLIT_PROF]   #%zu contigs=%zu  %.1f ms\n",
-              by_time[i], bins[by_time[i]]->size(), bin_ms[by_time[i]]);
-  }
 
   if (audit_splits) {
     std::ofstream out(outFile + ".split_audit.tsv");
@@ -562,8 +508,8 @@ static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
       const size_t offset = c * depth_columns + k;
       if (offset < g_depth_raw.size())
         value = (double)g_depth_raw[offset];
-      else if (offset < g_large_means.size())
-        value = (double)g_large_means[offset];
+      else if (offset < large_means().size())
+        value = (double)large_means()[offset];
       else
         value = (double)depth_matrix(c, k);
     } else {

@@ -9,6 +9,16 @@ extern "C" void rb_soft_moments(int64_t n, int d, int k, const float *x, const i
                                 const float *weights, const double *measurement, int threads,
                                 float *mass, float *sums, float *squares, double *measured,
                                 float *occupancy);
+// Consecutive CSR blocks need not share a single backing allocation.
+// Each row offset indexes the arrays of this block.
+struct RbSoftSlice {
+  int64_t first, count;
+  const int32_t *offsets, *columns;
+  const float *values;
+};
+void rb_soft_slices(int d, int k, const float *x, const RbSoftSlice *slices, int blocks,
+                    const float *weights, const double *measurement, int threads,
+                    float *mass, float *sums, float *squares, double *measured, float *occupancy);
 extern "C" void rb_combine_candidates(int64_t n, int a, int b, int active_count,
                                       const int32_t *active, const int32_t *labels,
                                       const int32_t *first, const int32_t *second, int threads,
@@ -23,6 +33,12 @@ void rb_score_rows(int64_t n, int d, int k, const int32_t *rows, const float *x,
                    const uint64_t *lengths, const int32_t *candidates, const float *means,
                    const float *intrinsic, const float *noise, int balanced, int length_noise,
                    int threads, float *scores);
+// Serial kernel for a caller that already owns a disjoint row range.
+// The caller supplies scratch storage for d terms.
+void rb_score_block(int64_t n, int d, int k, const int32_t *rows, const float *x,
+                   const uint64_t *lengths, const int32_t *candidates, const float *means,
+                   const float *intrinsic, const float *noise, int balanced, int length_noise,
+                   double *terms, float *scores);
 extern "C" int rb_select(int n, int partitions, const int32_t *labels, const uint64_t *lengths,
                          const uint8_t *markers, int64_t min_bp, int32_t *assigned,
                          int32_t *provenance, int32_t *candidate_count);

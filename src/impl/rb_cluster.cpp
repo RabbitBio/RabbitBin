@@ -74,13 +74,6 @@ static inline double lpa_combine(int m, double acc) {
 // score-equivalent labels from generating spurious updates and lets the main
 // propagation loop stop on a full sweep with zero actual label changes.
 static constexpr double LPA_SCORE_EPS = 1e-12;
-// RB_LPA_PROF: how often does the chi-squared CDF comparison actually lose
-// information?  Counts decisions whose winning score has already rounded to 1.0,
-// and among those, decisions where two or more candidate labels are tied there --
-// those retain the current label when available, otherwise incidence-order
-// first-max breaks the tie.
-static const bool g_lpa_prof = getenv("RB_LPA_PROF") != nullptr;
-static std::array<std::atomic<uint64_t>, 3> g_lpa_dec;  // total, saturated, tied
 static const char *lpa_score_name() {
   switch (g_lpa_score) {
     case LpaScore::Tail:   return "tail(-chi2 sf)";
@@ -534,8 +527,7 @@ static void rb_ordered_lpa(const Graph &g, std::vector<size_t> &membership,
                            const std::vector<size_t> &node_order, bool use_csr,
                            const LpaCsr &lpa_csr, const std::vector<StoredDistance> &logsscr) {
   const size_t no_of_nodes = membership.size();
-  const bool lpa_trace = getenv("RB_LPA_TRACE") != nullptr;
-  if (use_csr && g_lpa_score == LpaScore::Fisher && !lpa_trace && !g_lpa_prof &&
+  if (use_csr && g_lpa_score == LpaScore::Fisher &&
       no_of_nodes >= 25000 && numThreads > 1) {
     // Candidate sweeps already run on the shared team. Standalone binning
     // can use the same independent level sets without a nested team.
@@ -570,11 +562,8 @@ static void rb_ordered_lpa(const Graph &g, std::vector<size_t> &membership,
   std::vector<Visit> visits;
   visits.reserve(no_of_nodes);
 
-  size_t round = 0;
   while (true) {
-    ++round;
     size_t changed = 0;
-    size_t frozen = 0;
 
     /* In the prescribed order, loop over the vertices and reassign labels */
     for (size_t i = 0; i < node_order.size();
@@ -616,25 +605,18 @@ static void rb_ordered_lpa(const Graph &g, std::vector<size_t> &membership,
         double current_val = -std::numeric_limits<double>::infinity();
         double best_val = -std::numeric_limits<double>::infinity();
         size_t best_k = touched[0];
-        int n_at_one = 0;
         for (size_t k : touched) {
           double val = lpa_combine((int)ncount[k], nscore[k]);
           if (k == current_k) {
             current_is_candidate = true;
             current_val = val;
           }
-          if (g_lpa_prof && val >= 1.0) ++n_at_one;
           if (val > best_val) { best_val = val; best_k = k; }
           nscore[k] = 0.0; ncount[k] = 0;   // reset for the next node
         }
         if (current_is_candidate &&
             current_val >= best_val - LPA_SCORE_EPS)
           best_k = current_k;
-        if (g_lpa_prof) {
-          g_lpa_dec[0].fetch_add(1, std::memory_order_relaxed);
-          if (n_at_one >= 1) g_lpa_dec[1].fetch_add(1, std::memory_order_relaxed);
-          if (n_at_one >= 2) g_lpa_dec[2].fetch_add(1, std::memory_order_relaxed);
-        }
 
         size_t kPrev = membership[v1];
         if (kPrev != best_k && head[v1] != locked) {
@@ -665,7 +647,6 @@ static void rb_ordered_lpa(const Graph &g, std::vector<size_t> &membership,
           while (pos != unseen && visits[pos].label != best_k) pos = visits[pos].previous;
           if (pos != unseen) {
             last = locked;
-            ++frozen;
           } else {
             visits.push_back({best_k, last});
             last = visits.size() - 1;
@@ -673,9 +654,6 @@ static void rb_ordered_lpa(const Graph &g, std::vector<size_t> &membership,
         }
       }
     }
-    if (lpa_trace)
-      fprintf(stderr, "[LPA] round=%zu changed=%zu frozen=%zu\n",
-              round, changed, frozen);
     if (changed == 0) break;
   }
 }
@@ -767,21 +745,8 @@ int cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
 
   const bool use_csr = no_of_nodes <= (size_t)std::numeric_limits<uint32_t>::max() &&
                        getenv("RABBIT_LPA_LEGACY") == nullptr;
-  std::chrono::steady_clock::time_point csr_t0;
-  if (getenv("RB_LPA_CSR_PROF")) csr_t0 = std::chrono::steady_clock::now();
   LpaCsr lpa_csr;
   if (use_csr) lpa_csr = build_lpa_csr(g, logsscr);
-  if (getenv("RB_LPA_CSR_PROF")) {
-    const double ms = std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - csr_t0).count();
-    fprintf(stderr, "[RB_LPA_CSR] %s arcs=%zu bytes=%zu build=%.1f ms\n",
-            use_csr ? "on" : "off", lpa_csr.arcs.size(),
-            lpa_csr.arcs.size() * sizeof(LpaArc) +
-                lpa_csr.offsets.size() * sizeof(size_t),
-            ms);
-  }
-
-  const bool lpa_trace = getenv("RB_LPA_TRACE") != nullptr;
 
   // ── Optional parallel (Jacobi) label propagation ─────────────────────────
   // RABBIT_PAR_LPA=1 switches from the default order-dependent (Gauss-Seidel)
@@ -805,9 +770,7 @@ int cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
     std::unordered_map<size_t, std::unordered_set<size_t>> visited;
     std::unordered_set<size_t> blacklist;
 
-    size_t round = 0;
     while (true) {
-      ++round;
 
 #pragma omp parallel
       {
@@ -867,7 +830,6 @@ int cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
       // applies the same repeated-label cycle guard as the sequential path.
       std::fill(active.begin(), active.end(), 0);
       size_t changed = 0;
-      size_t frozen = 0;
       for (size_t i = 0; i < node_order.size(); i++) {
         size_t v1 = node_order[i];
         if (!prop_set[v1]) continue;
@@ -887,15 +849,9 @@ int cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
           }
           auto &seen = visited[v1];
           if (seen.empty()) seen.insert(kPrev);
-          if (!seen.insert(best_k).second) {
-            blacklist.insert(v1);
-            ++frozen;
-          }
+          if (!seen.insert(best_k).second) blacklist.insert(v1);
         }
       }
-      if (lpa_trace)
-        fprintf(stderr, "[LPA] round=%zu changed=%zu frozen=%zu\n",
-                round, changed, frozen);
       if (changed == 0) break;
       active.swap(next_active);
       std::fill(next_active.begin(), next_active.end(), 0);
@@ -914,17 +870,6 @@ int cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
       for (size_t e = 0; e < no_of_edges; ++e)
         logsscr[e] = (StoredDistance)LOG(1. - g.edgeScore[e]);
     fisher_super_merge(g, membership, logsscr, mlpa_tau, mlpa_min_count);
-  }
-
-  if (g_lpa_prof) {
-    const uint64_t tot = g_lpa_dec[0].load(), sat = g_lpa_dec[1].load(),
-                   tie = g_lpa_dec[2].load();
-    if (tot)
-      fprintf(stderr,
-              "[RB_LPA_PROF] %llu label decisions: winner already 1.0 in %llu "
-              "(%.1f%%), >=2 labels tied at 1.0 in %llu (%.1f%%)\n",
-              (unsigned long long)tot, (unsigned long long)sat,
-              100.0 * sat / tot, (unsigned long long)tie, 100.0 * tie / tot);
   }
 
   return 0;

@@ -373,8 +373,8 @@ void rb_purify_bins(BinMap &cls) {
   }
   auto depth_at = [&](size_t c, size_t i) -> double {
     if (c < nobs) {
-      if (!g_large_means.empty() && c * (size_t)num_depth_samples + i < g_large_means.size())
-        return (double)g_large_means[c * num_depth_samples + i];
+      if (!large_means().empty() && c * (size_t)num_depth_samples + i < large_means().size())
+        return (double)large_means()[c * num_depth_samples + i];
       return (double)depth_matrix(c, i);
     }
     size_t s = c - nobs;

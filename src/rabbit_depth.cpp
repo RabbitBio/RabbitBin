@@ -988,6 +988,50 @@ static std::vector<B2Shard> schedule_bam_ranges(
   return ranges;
 }
 
+// In the fused marker path each interior row is owned by a single shard.
+// Convert its final integer sums straight into the output column. Keep
+// 64-bit partial sums only for rows that can straddle shard boundaries.
+struct DepthSums {
+  CountType all = 0, unique = 0;
+  RbFragmentCounts halves{};
+  void add(const DepthSums &other) {
+    all += other.all;
+    unique += other.unique;
+    for (size_t h = 0; h < halves.size(); ++h) halves[h] += other.halves[h];
+  }
+};
+using DepthBoundaries = std::vector<std::pair<int32_t, DepthSums>>;
+
+struct DepthColumnWriter {
+  DepthMatrixOut *matrix;
+  float *fragments;
+  const int32_t *compact, *fragment;
+  const uint32_t *length;
+  int sample, samples, edge;
+
+  static float mean(CountType sum, int32_t bases) {
+    const float m = bases > 2 ? float(double(sum) / bases) : 0.0f;
+    return m > 1000000.0f ? 0.0f : m;
+  }
+  void write(int32_t tid, const DepthSums &sums) const {
+    const int32_t row = compact[tid];
+    if (row < 0) return;
+    const int32_t len = length[tid];
+    const int32_t adj = len > 2 * edge + 1 ? len - 2 * edge : len;
+    float *out = matrix->row(row) + sample;
+    out[0] = mean(sums.all, adj);
+    out[samples] = mean(sums.unique, adj);
+    const int32_t fi = fragment[tid];
+    if (fi < 0) return;
+    for (int h = 0; h < 2; ++h) {
+      const int32_t n = (h ? len - len / 2 : len / 2) - 2 * edge;
+      float *dst = fragments + (size_t(fi) * 2 + h) * matrix->num_samples + sample;
+      dst[0] = mean(sums.halves[h], n);
+      dst[samples] = mean(sums.halves[h + 2], n);
+    }
+  }
+};
+
 // Process one byte-range shard: decode+parse serially within the shard, but many
 // shards run in parallel. Per-contig partial sums are appended in tid order
 // (reads are coordinate-sorted) to `out`; the caller merges. Filtering/caldepth
@@ -1001,9 +1045,9 @@ static bool process_depth_byterange(
     std::vector<std::pair<int32_t, CountType>> *outU = nullptr, int dualQ = 0,
     const int32_t *tid2compact = nullptr,
     CountType *interiorDepth = nullptr, CountType *interiorDepthU = nullptr,
-    const int32_t *tid2fragment = nullptr,
-    RbFragmentCounts *interiorFragments = nullptr,
-    std::vector<std::pair<int32_t, RbFragmentCounts>> *fragmentBoundary = nullptr) {
+    const DepthColumnWriter *writer = nullptr,
+    DepthBoundaries *boundaries = nullptr) {
+  const int32_t *tid2fragment = writer ? writer->fragment : nullptr;
   htsFile *fp = open_depth_bam(bamPath);
   if (!fp)
     return false;
@@ -1061,7 +1105,11 @@ static bool process_depth_byterange(
     // last accepted contig of a byte range cannot occur in another range.
     // Write that exclusively owned sum directly. Only the two boundary
     // contigs need deferred merging after all workers have finished.
-    if (interiorDepth && firstFlushed && !last) {
+    if (writer) {
+      DepthSums sums{curSum, curSumU, curFragments};
+      if (firstFlushed && !last) writer->write(curTid, sums);
+      else boundaries->emplace_back(curTid, sums);
+    } else if (interiorDepth && firstFlushed && !last) {
       const int32_t ci = tid2compact ? tid2compact[curTid] : curTid;
       if (ci >= 0) {
         interiorDepth[ci] = curSum;
@@ -1070,13 +1118,6 @@ static bool process_depth_byterange(
     } else {
       out.emplace_back(curTid, curSum);
       if (outU) outU->emplace_back(curTid, curSumU);
-    }
-    if (tid2fragment && tid2fragment[curTid] >= 0) {
-      const int32_t fi = tid2fragment[curTid];
-      if (interiorDepth && firstFlushed && !last)
-        interiorFragments[fi] = curFragments;
-      else
-        fragmentBoundary->emplace_back(fi, curFragments);
     }
     firstFlushed = true;
   };
@@ -1359,7 +1400,8 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
   const int32_t *t2c = compactMode ? tid2compact.data() : nullptr;
 
   std::vector<int32_t> tid2fragment, fragmentTids;
-  std::vector<std::vector<RbFragmentCounts>> bamFragments;
+  std::vector<float> fragmentMeans;
+  std::vector<DepthColumnWriter> writers;
   if (fragmentsOn) {
     tid2fragment.assign(header->n_targets, -1);
     for (int32_t t = 0; t < header->n_targets; ++t) {
@@ -1369,8 +1411,15 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
         fragmentTids.push_back(t);
       }
     }
-    bamFragments.resize(num_bams);
-    for (auto &v : bamFragments) v.resize(fragmentTids.size(), RbFragmentCounts{{0, 0, 0, 0}});
+    outCols->num_samples = size_t(num_bams) * 2;
+    outCols->means.assign(size_t(depthN) * outCols->num_samples, 0.f);
+    fragmentMeans.resize(fragmentTids.size() * 2 * outCols->num_samples);
+    writers.reserve(num_bams);
+    for (int bi = 0; bi < num_bams; ++bi) {
+      const int edge = includeEdgeBases ? 0 : std::min(maxEdgeBases, sampledAvgRead[bi] / 3);
+      writers.push_back({outCols, fragmentMeans.data(), t2c, tid2fragment.data(),
+                         header->target_len, bi, num_bams, edge});
+    }
     fprintf(stderr, "[fragment] %zu parents, two halves >=%zu bp, same BAM pass\n",
             fragmentTids.size(), outCols->fragment_min_length);
   }
@@ -1380,8 +1429,10 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
 #pragma omp parallel for schedule(static) \
     num_threads(std::min(g_full_threads, num_bams)) reduction(min : minAvgRead)
   for (int bi = 0; bi < num_bams; bi++) {
-    bamContigDepths[bi].reset(new CountType[depthN]());
-    if (dualOn) bamContigDepthsU[bi].reset(new CountType[depthN]());
+    if (!fragmentsOn) {
+      bamContigDepths[bi].reset(new CountType[depthN]());
+      if (dualOn) bamContigDepthsU[bi].reset(new CountType[depthN]());
+    }
     if (intraDepthVariance)
       bamContigVariances[bi].assign(header->n_targets, VarianceType());
     averageReadSize[bi] = sampledAvgRead[bi];
@@ -1482,8 +1533,7 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
         b2shards.size());
     std::vector<std::vector<std::pair<int32_t, CountType>>> b2localU(
         dualOn ? b2shards.size() : 0);
-    std::vector<std::vector<std::pair<int32_t, RbFragmentCounts>>> fragmentLocal(
-        fragmentsOn ? b2shards.size() : 0);
+    std::vector<DepthBoundaries> boundaries(fragmentsOn ? b2shards.size() : 0);
     // Each worker owns one status byte. Reduce to per-BAM failure flags after
     // the parallel region instead of racing concurrent writes to bamFailed.
     std::vector<char> shardOk(b2shards.size(), 0);
@@ -1496,9 +1546,8 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
           dualOn ? &b2localU[s] : nullptr, dualMapQual, t2c,
           bamContigDepths[sh.bamIdx].get(),
           dualOn ? bamContigDepthsU[sh.bamIdx].get() : nullptr,
-          fragmentsOn ? tid2fragment.data() : nullptr,
-          fragmentsOn ? bamFragments[sh.bamIdx].data() : nullptr,
-          fragmentsOn ? &fragmentLocal[s] : nullptr);
+          fragmentsOn ? &writers[sh.bamIdx] : nullptr,
+          fragmentsOn ? &boundaries[s] : nullptr);
       shardOk[s] = ok ? 1 : 0;
     };
     if (fragmentsOn && outCols->pool) {
@@ -1557,6 +1606,15 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
     for (int bi = 0; bi < num_bams; bi++) {
       if (bamFailed[bi])
         continue;
+      if (fragmentsOn) {
+        std::map<int32_t, DepthSums> merged;
+        for (size_t s = 0; s < b2shards.size(); ++s)
+          if (b2shards[s].bamIdx == bi)
+            for (const auto &partial : boundaries[s])
+              merged[partial.first].add(partial.second);
+        for (const auto &row : merged) writers[bi].write(row.first, row.second);
+        continue;
+      }
       CountType *cd = bamContigDepths[bi].get();
       CountType *cdU = dualOn ? bamContigDepthsU[bi].get() : nullptr;
       for (int s = 0; s < (int)b2shards.size(); s++) {
@@ -1580,10 +1638,6 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
             }
           }
         }
-        if (fragmentsOn)
-          for (const auto &kv : fragmentLocal[s])
-            for (size_t h = 0; h < 4; ++h)
-              bamFragments[bi][kv.first][h] += kv.second[h];
       }
     }
     // Whole-file fallback (route A) for any BAM whose re-sync failed.
@@ -1604,26 +1658,22 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
         // Other shards of this BAM may already have written interior sums.
         // Discard them before the complete fallback scan to avoid counting
         // any read twice. Failed shards' deferred boundaries were not merged.
-        std::fill_n(bamContigDepths[bi].get(), depthN, CountType(0));
-        if (dualOn)
-          std::fill_n(bamContigDepthsU[bi].get(), depthN, CountType(0));
         if (fragmentsOn) {
-          std::fill(bamFragments[bi].begin(), bamFragments[bi].end(), RbFragmentCounts{{0, 0, 0, 0}});
+          // Other columns may be processing their own fallback in parallel.
+          for (int32_t t = 0; t < header->n_targets; ++t) writers[bi].write(t, {});
           std::vector<std::pair<int32_t, CountType>> boundary, boundaryU;
-          std::vector<std::pair<int32_t, RbFragmentCounts>> boundaryF;
+          DepthBoundaries pending;
           const bool ok = process_depth_byterange(
               bamFilePaths[bi], header, bamHdrVoff[bi], UINT64_MAX, false,
               percentIdentity, maxEdgeBases, includeEdgeBases, averageReadSize[bi],
               minMapQual, boundary, &boundaryU, dualMapQual, t2c,
-              bamContigDepths[bi].get(), bamContigDepthsU[bi].get(),
-              tid2fragment.data(), bamFragments[bi].data(), &boundaryF);
+              nullptr, nullptr, &writers[bi], &pending);
           if (!ok) { fragmentFallbackOk = false; continue; }
-          for (const auto &kv : boundary) bamContigDepths[bi][t2c ? t2c[kv.first] : kv.first] += kv.second;
-          for (const auto &kv : boundaryU) bamContigDepthsU[bi][t2c ? t2c[kv.first] : kv.first] += kv.second;
-          for (const auto &kv : boundaryF)
-            for (size_t h = 0; h < 4; ++h) bamFragments[bi][kv.first][h] += kv.second[h];
+          for (const auto &row : pending) writers[bi].write(row.first, row.second);
           continue;
         }
+        std::fill_n(bamContigDepths[bi].get(), depthN, CountType(0));
+        if (dualOn) std::fill_n(bamContigDepthsU[bi].get(), depthN, CountType(0));
         process_depth_shard(
             DepthShard{bi, 0, header->n_targets, bamHdrVoff[bi], true, budget},
             bamFilePaths[bi], header, bamContigDepths[bi].get(), percentIdentity,
@@ -1684,6 +1734,7 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
       const int32_t di = compactMode ? tid2compact[t] : t; // depth-array index
       outCols->names[r] = header->target_name[t];
       outCols->lens[r] = (int32_t)header->target_len[t];
+      if (fragmentsOn) continue;  // finalized, including boundary rows
       // Dual mode: 2*num_bams columns = [all-read block | unique-read block].
       float *mv = outCols->row(r);
       const int32_t cl = (int32_t)header->target_len[t];
@@ -1709,23 +1760,6 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
     }
     depthProfileMark("matrix_materialize");
     if (fragmentsOn) {
-      std::vector<float> fragmentMeans(fragmentTids.size() * 2 * outCols->num_samples);
-#pragma omp parallel for schedule(static) num_threads(g_full_threads)
-      for (size_t r = 0; r < fragmentTids.size(); ++r) {
-        const int32_t cl = header->target_len[fragmentTids[r]];
-        for (int half = 0; half < 2; ++half) {
-          const int32_t len = half ? cl - cl / 2 : cl / 2;
-          float *row = fragmentMeans.data() + (r * 2 + half) * outCols->num_samples;
-          for (int bi = 0; bi < num_bams; ++bi) {
-            const int32_t adj = len - 2 * bamEdge[bi];
-            if (adj <= 2) continue;
-            row[bi] = (float)((double)bamFragments[bi][r][half] / adj);
-            row[num_bams + bi] = (float)((double)bamFragments[bi][r][half + 2] / adj);
-            if (row[bi] > 1000000.0f) row[bi] = 0.0f;
-            if (row[num_bams + bi] > 1000000.0f) row[num_bams + bi] = 0.0f;
-          }
-        }
-      }
       if (outCols->fragment_means) {
         *outCols->fragment_means = std::move(fragmentMeans);
         outCols->fragment_names->reserve(fragmentTids.size());

@@ -11,11 +11,25 @@ namespace rb_marker {
 using Labels = std::vector<int32_t>;
 struct Composition;
 struct Model;
+// Frozen after the FASTA/depth join. The pipeline joins its tasks before
+// the caller releases these names and row-major matrices. Only the first
+// half of each dual-coverage row is consumed by the marker model.
+struct Names {
+  const std::string *large = nullptr, *small = nullptr;
+  size_t nlong = 0;
+  const std::string &operator[](size_t i) const {
+    return i < nlong ? large[i] : small[i - nlong];
+  }
+};
 struct Inputs {
-  std::vector<std::string> names;
+  Names names;
   std::vector<uint64_t> lengths;
-  std::vector<float> depth;
-  size_t nlong = 0, samples = 0;
+  const float *large = nullptr, *small = nullptr;
+  size_t samples = 0;
+  const float *depth_row(size_t i) const {
+    return i < names.nlong ? large + i * 2 * samples
+                           : small + (i - names.nlong) * 2 * samples;
+  }
 };
 
 class Pipeline {

@@ -20,8 +20,15 @@ class NearestScreen {
   static constexpr float cap = 1.e30f;
   static constexpr int max_dims = 128;
 
+  // Compare-exchange with a shuffled copy. A set bit selects the larger
+  // partner in each pair, following the bitonic sorting network.
+  __attribute__((target("avx512f")))
+  static __m512 order(__m512 m, __m512 partner, __mmask16 upper) {
+    return _mm512_mask_max_ps(_mm512_min_ps(m, partner), upper, m, partner);
+  }
+
 public:
-  static constexpr int batch = 4, width = 32;
+  static constexpr int batch = 8, width = 32;
 
   NearestScreen(const float *centers, int count, int d) {
     if (count < 256 || d < 8 || d > max_dims || !__builtin_cpu_supports("avx512f")) return;
@@ -61,7 +68,8 @@ public:
   // Write one 32-bit mask per tile per query. Nonfinite inputs and dense
   // ties go through the original ordered scan.
   __attribute__((target("avx512f")))
-  bool candidates(const float *centers, const float *x, float *scores, uint32_t *masks) const {
+  bool candidates(const float *centers, const float *x, float *scores, uint32_t *masks, int k = 8) const {
+    if (k < 1 || k > 8 || !stride) return false;
     float slack[batch];
     // Reuse each broadcast operand across all centre tiles.
     float scaled[batch][max_dims];
@@ -84,7 +92,8 @@ public:
     }
     const int pitch = stride;
     const __m512 inf = _mm512_set1_ps(std::numeric_limits<float>::infinity());
-    __m512 minima[batch] = {inf, inf, inf, inf};
+    __m512 minima[batch];
+    for (auto &v : minima) v = inf;
     for (int c = 0; c < pitch; c += width) {
       __m512 lo[batch], hi[batch];
       for (int r = 0; r < batch; ++r) {
@@ -109,11 +118,24 @@ public:
     }
     int kept = 0;
     for (int r = 0; r < batch; ++r) {
-      // Eight disjoint groups supply eight distinct witnesses. Their worst
-      // minimum bounds the eighth closest centre, even with exact ties.
-      const __m512 m = minima[r];
-      const __m512 pairs = _mm512_min_ps(m, _mm512_shuffle_f32x4(m, m, 0x4e));
-      const __m512 limit = _mm512_set1_ps(_mm512_reduce_max_ps(pairs) + slack[r]);
+      // Each lane minimum is attained by a distinct centre. Use the
+      // sixth or eighth of sixteen as the bound. Sort the two halves
+      // in opposite directions, then take the smaller of each pair
+      // across the halves (first bitonic merge step).
+      __m512 m = minima[r];
+      m = order(m, _mm512_permute_ps(m, 0xb1), 0x6666);
+      m = order(m, _mm512_permute_ps(m, 0x4e), 0x3c3c);
+      m = order(m, _mm512_permute_ps(m, 0xb1), 0x5a5a);
+      m = order(m, _mm512_shuffle_f32x4(m, m, 0xb1), 0x0ff0);
+      m = order(m, _mm512_permute_ps(m, 0x4e), 0x33cc);
+      m = order(m, _mm512_permute_ps(m, 0xb1), 0x55aa);
+      m = _mm512_min_ps(m, _mm512_shuffle_f32x4(m, m, 0x4e));
+      if (k <= 6) {
+        // Retain ranks five and six from the bitonic sequence of eight.
+        m = _mm512_max_ps(m, _mm512_shuffle_f32x4(m, m, 0xb1));
+        m = _mm512_min_ps(m, _mm512_permute_ps(m, 0x4e));
+      }
+      const __m512 limit = _mm512_set1_ps(_mm512_reduce_max_ps(m) + slack[r]);
       for (int c = 0; c < pitch; c += width) {
         const float *p = scores + r * pitch + c;
         const uint32_t lo = _mm512_cmp_ps_mask(_mm512_loadu_ps(p), limit, _CMP_LE_OQ);

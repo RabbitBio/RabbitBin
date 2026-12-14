@@ -19,6 +19,20 @@ extern "C" __attribute__((target("avx2"))) __m256d _ZGVdN4v_log(__m256d);
 #endif
 #endif
 
+static void rb_prefix_counts(int k, int chunks, std::vector<int64_t> &offsets,
+                             std::vector<int64_t> &cursor) {
+  for (int b = 0; b < k; ++b) {
+    int64_t pos = offsets[b];
+    for (int c = 0; c < chunks; ++c) {
+      auto &count = cursor[size_t(c) * k + b];
+      int64_t next = pos + count;
+      count = pos;
+      pos = next;
+    }
+    offsets[b + 1] = pos;
+  }
+}
+
 // Hard-label sufficient statistics in the same row order as CSR transpose
 // multiplication. Fuse weighting and squaring instead of allocating two N x D
 // float64 arrays on every leave-parent-out calibration. Each bin has one owner;
@@ -26,16 +40,23 @@ extern "C" __attribute__((target("avx2"))) __m256d _ZGVdN4v_log(__m256d);
 extern "C" void rb_hard_moments(int64_t n, int d, int k, const float *x, const int32_t *labels,
                                 const double *weights, int threads, double *mass, double *sums,
                                 double *squares) {
-  std::vector<int64_t> offsets(k + 1, 0);
-  for (int64_t i = 0; i < n; ++i)
-    if (labels[i] >= 0)
-      ++offsets[labels[i] + 1];
-  for (int b = 0; b < k; ++b)
-    offsets[b + 1] += offsets[b];
-  std::vector<int64_t> rows(offsets[k]), cursor(offsets.begin(), offsets.end() - 1);
-  for (int64_t i = 0; i < n; ++i)
-    if (labels[i] >= 0)
-      rows[cursor[labels[i]]++] = i;
+  if (!k) return;
+  // Prefix counts per range make the scatter parallel without changing
+  // the summation order inside any component.
+  const int chunks = std::max<int64_t>(1, std::min<int64_t>(threads, n / k));
+  std::vector<int64_t> offsets(k + 1), cursor(size_t(k) * chunks);
+  rb_tasks::each(chunks, threads, [&](int c) {
+    auto *counts = cursor.data() + size_t(c) * k;
+    for (int64_t i = n * c / chunks; i < n * (c + 1) / chunks; ++i)
+      if (labels[i] >= 0) ++counts[labels[i]];
+  });
+  rb_prefix_counts(k, chunks, offsets, cursor);
+  std::unique_ptr<int64_t[]> rows(new int64_t[offsets[k]]);
+  rb_tasks::each(chunks, threads, [&](int c) {
+    auto *where = cursor.data() + size_t(c) * k;
+    for (int64_t i = n * c / chunks; i < n * (c + 1) / chunks; ++i)
+      if (labels[i] >= 0) rows[where[labels[i]]++] = i;
+  });
   rb_tasks::dynamic(k, threads, [&](int b) {
     double *s = sums + int64_t(b) * d;
     double *ss = squares + int64_t(b) * d;
@@ -63,41 +84,114 @@ extern "C" void rb_soft_moments(int64_t n, int d, int k, const float *x, const i
                                 const float *weights, const double *measurement, int threads,
                                 float *mass, float *sums, float *squares, double *measured,
                                 float *occupancy) {
-  std::vector<int64_t> offsets(k + 1, 0);
-  const int64_t nnz = indptr[n];
   if (!k) return;
-  // Number contiguous input ranges independently of the OpenMP team actually
-  // granted. Bound the scratch table to O(k + nnz), including sparse inputs.
-  const int chunks = std::max<int64_t>(1, std::min<int64_t>(threads, nnz / k));
-  std::vector<int64_t> cursor(size_t(k) * chunks);
-  rb_tasks::each(chunks, chunks, [&](int c) {
-    auto *counts = cursor.data() + size_t(c) * k;
-    for (int64_t p = indptr[n * c / chunks]; p < indptr[n * (c + 1) / chunks]; ++p)
-      ++counts[indices[p]];
-  });
-  for (int b = 0; b < k; ++b) {
-    int64_t pos = offsets[b];
-    for (int c = 0; c < chunks; ++c) {
-      auto &count = cursor[size_t(c) * k + b];
-      int64_t next = pos + count;
-      count = pos;
-      pos = next;
-    }
-    offsets[b + 1] = pos;
+  const int blocks = std::max<int64_t>(1, std::min<int64_t>(threads, int64_t(indptr[n]) / k));
+  std::vector<RbSoftSlice> slices(blocks);
+  for (int c = 0; c < blocks; ++c) {
+    const int64_t first = n * c / blocks;
+    slices[c] = {first, n * (c + 1) / blocks - first, indptr + first, indices, probabilities};
   }
+  rb_soft_slices(d, k, x, slices.data(), blocks, weights, measurement, threads,
+                 mass, sums, squares, measured, occupancy);
+}
+
+namespace {
+struct Link { int32_t row; float prob, weighted; };
+
+#ifdef RB_VECTOR_LOG
+// Each SIMD lane accumulates a single feature in ascending input order.
+// Keep up to four vectors per moment in registers across all linked rows.
+template <int packs>
+__attribute__((target("avx512f")))
+void soft_column(const Link *links, int64_t begin, int64_t end, const float *x, int d,
+                 const double *measurement, float &mass, float &occupancy, double &measured,
+                 float *s, float *ss) {
+  const __mmask16 tail = (1u << (d - (packs - 1) * 16)) - 1;
+  __m512 sum[packs], square[packs];
+  for (int q = 0; q < packs; ++q) {
+    const __mmask16 mask = q + 1 == packs ? tail : 0xffff;
+    sum[q] = _mm512_maskz_loadu_ps(mask, s + q * 16);
+    square[q] = _mm512_maskz_loadu_ps(mask, ss + q * 16);
+  }
+  float m = 0.f, oc = 0.f;
+  double me = 0.;
+  for (int64_t p = begin; p < end; ++p) {
+    if (p + 12 < end) {
+      const int64_t next = links[p + 12].row;
+      __builtin_prefetch(measurement + next, 0, 1);
+      for (int q = 0; q < packs; ++q)
+        __builtin_prefetch(x + next * d + q * 16, 0, 1);
+    }
+    const int64_t i = links[p].row;
+    const float w = links[p].weighted;
+    m += w;
+    oc += links[p].prob;
+    me += double(w) * measurement[i];
+    const __m512 weight = _mm512_set1_ps(w);
+    for (int q = 0; q < packs; ++q) {
+      const __mmask16 mask = q + 1 == packs ? tail : 0xffff;
+      const __m512 v = _mm512_maskz_loadu_ps(mask, x + i * d + q * 16);
+      const __m512 sq = _mm512_mul_ps(v, v);
+      sum[q] = _mm512_add_ps(sum[q], _mm512_mul_ps(weight, v));
+      square[q] = _mm512_add_ps(square[q], _mm512_mul_ps(weight, sq));
+    }
+  }
+  mass = m;
+  occupancy = oc;
+  measured = me;
+  for (int q = 0; q < packs; ++q) {
+    const __mmask16 mask = q + 1 == packs ? tail : 0xffff;
+    _mm512_mask_storeu_ps(s + q * 16, mask, sum[q]);
+    _mm512_mask_storeu_ps(ss + q * 16, mask, square[q]);
+  }
+}
+#endif
+} // namespace
+
+void rb_soft_slices(int d, int k, const float *x, const RbSoftSlice *slices, int blocks,
+                    const float *weights, const double *measurement, int threads,
+                    float *mass, float *sums, float *squares, double *measured, float *occupancy) {
+  if (!k) return;
+  int64_t nnz = 0;
+  for (int b = 0; b < blocks; ++b)
+    nnz += slices[b].offsets[slices[b].count] - slices[b].offsets[0];
+  const int chunks = std::max<int64_t>(1, std::min<int64_t>(std::min(threads, blocks), nnz / k));
+  std::vector<int64_t> offsets(k + 1), cursor(size_t(k) * chunks);
+  rb_tasks::each(chunks, threads, [&](int c) {
+    auto *counts = cursor.data() + size_t(c) * k;
+    for (int b = blocks * c / chunks; b < blocks * (c + 1) / chunks; ++b) {
+      const auto &part = slices[b];
+      for (int64_t p = part.offsets[0]; p < part.offsets[part.count]; ++p)
+        ++counts[part.columns[p]];
+    }
+  });
+  rb_prefix_counts(k, chunks, offsets, cursor);
   // Write each link once. All three fields are consumed together in the
   // subsequent traversal, and no thread writes another range's slice.
-  struct Link { int32_t row; float prob, weighted; };
   std::unique_ptr<Link[]> links(new Link[nnz]);
   rb_tasks::each(chunks, chunks, [&](int c) {
     auto *dest = cursor.data() + size_t(c) * k;
-    for (int64_t i = n * c / chunks; i < n * (c + 1) / chunks; ++i)
-      for (int64_t p = indptr[i]; p < indptr[i + 1]; ++p)
-        links[dest[indices[p]]++] = {int32_t(i), probabilities[p], probabilities[p] * weights[i]};
+    for (int b = blocks * c / chunks; b < blocks * (c + 1) / chunks; ++b) {
+      const auto &part = slices[b];
+      for (int64_t z = 0; z < part.count; ++z) {
+        const int64_t i = part.first + z;
+        for (int64_t p = part.offsets[z]; p < part.offsets[z + 1]; ++p)
+          links[dest[part.columns[p]]++] = {int32_t(i), part.values[p], part.values[p] * weights[i]};
+      }
+    }
   });
   rb_tasks::dynamic(k, threads, [&](int b) {
     float *s = sums + int64_t(b) * d;
     float *ss = squares + int64_t(b) * d;
+#ifdef RB_VECTOR_LOG
+    if (d > 0 && d <= 64 && __builtin_cpu_supports("avx512f")) {
+      const auto accumulate = d <= 16 ? soft_column<1> : d <= 32 ? soft_column<2> :
+                              d <= 48 ? soft_column<3> : soft_column<4>;
+      accumulate(links.get(), offsets[b], offsets[b + 1], x, d, measurement,
+                 mass[b], occupancy[b], measured[b], s, ss);
+      return;
+    }
+#endif
     float m = 0.f, oc = 0.f;
     double me = 0.;
     for (int64_t p = offsets[b]; p < offsets[b + 1]; ++p) {
@@ -201,43 +295,52 @@ void rb_score_rows(int64_t n, int d, int k, const int32_t *rows, const float *x,
                    const uint64_t *lengths, const int32_t *candidates, const float *means,
                    const float *intrinsic, const float *noise, int balanced, int length_noise,
                    int threads, float *scores) {
+  rb_tasks::ranges(n, threads, [&](size_t first, size_t last) {
+    std::vector<double> terms(d);
+    rb_score_block(last - first, d, k, rows ? rows + first : nullptr, rows ? x : x + first * d,
+                   rows ? lengths : lengths + first, candidates + first * k, means, intrinsic,
+                   noise, balanced, length_noise, terms.data(), scores + first * k);
+  });
+}
+
+void rb_score_block(int64_t n, int d, int k, const int32_t *rows, const float *x,
+                   const uint64_t *lengths, const int32_t *candidates, const float *means,
+                   const float *intrinsic, const float *noise, int balanced, int length_noise,
+                   double *terms, float *scores) {
 #ifdef RB_VECTOR_LOG
   const bool vector_log = __builtin_cpu_supports("avx2");
 #endif
-  rb_tasks::ranges(n, threads, [&](size_t first, size_t last) {
-    std::vector<double> terms(d);
-    for (int64_t r = first; r < int64_t(last); ++r) {
-      const int64_t i = rows ? rows[r] : r;
-      const double measurement = length_noise ? 2500. / lengths[i] : 1.;
-      for (int j = 0; j < k; ++j) {
-        const int label = candidates[r * k + j];
-        if (label < 0) {
-          scores[r * k + j] = -std::numeric_limits<float>::infinity();
-          continue;
-        }
-        double comp = 0., coverage = 0.;
-        int q = 0;
-#ifdef RB_VECTOR_LOG
-        if (vector_log)
-          q = rb_log_terms(d, x + i * d, means + int64_t(label) * d, intrinsic + int64_t(label) * d,
-                           noise, measurement, terms.data());
-#endif
-        for (; q < d; ++q) {
-          const float delta = x[i * d + q] - means[int64_t(label) * d + q];
-          const float squared = delta * delta;
-          const double variance = intrinsic[int64_t(label) * d + q] + measurement * noise[q];
-          terms[q] = -.5 * (std::log(variance) + squared / variance);
-        }
-        // Preserve the scalar summation order, including the composition/coverage
-        // boundary. Only independent logarithms use the platform vector library.
-        for (int t = 0; t < std::min(d, 32); ++t)
-          comp += terms[t];
-        for (int t = 32; t < d; ++t)
-          coverage += terms[t];
-        scores[r * k + j] = balanced ? 16. * (comp / 32. + coverage / (d - 32)) : comp + coverage;
+  for (int64_t r = 0; r < n; ++r) {
+    const int64_t i = rows ? rows[r] : r;
+    const double measurement = length_noise ? 2500. / lengths[i] : 1.;
+    for (int j = 0; j < k; ++j) {
+      const int label = candidates[r * k + j];
+      if (label < 0) {
+        scores[r * k + j] = -std::numeric_limits<float>::infinity();
+        continue;
       }
+      double comp = 0., coverage = 0.;
+      int q = 0;
+#ifdef RB_VECTOR_LOG
+      if (vector_log)
+        q = rb_log_terms(d, x + i * d, means + int64_t(label) * d, intrinsic + int64_t(label) * d,
+                         noise, measurement, terms);
+#endif
+      for (; q < d; ++q) {
+        const float delta = x[i * d + q] - means[int64_t(label) * d + q];
+        const float squared = delta * delta;
+        const double variance = intrinsic[int64_t(label) * d + q] + measurement * noise[q];
+        terms[q] = -.5 * (std::log(variance) + squared / variance);
+      }
+      // Preserve the scalar summation order, including the composition/coverage
+      // boundary. Only independent logarithms use the platform vector library.
+      for (int t = 0; t < std::min(d, 32); ++t)
+        comp += terms[t];
+      for (int t = 32; t < d; ++t)
+        coverage += terms[t];
+      scores[r * k + j] = balanced ? 16. * (comp / 32. + coverage / (d - 32)) : comp + coverage;
     }
-  });
+  }
 }
 
 namespace {

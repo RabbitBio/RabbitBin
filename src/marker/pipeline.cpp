@@ -61,7 +61,7 @@ void Pipeline::submit(const string &name, Labels ids) {
         if (hits.table.empty()) return Labels{};
         const double start = omp_get_wtime();
         load_hits(s->model, hits.table);
-        vector<string>().swap(s->model.names);
+        s->model.names = {};
         s->load_seconds = omp_get_wtime() - start;
         return merge(s->model, move(split), s->threads);
       });

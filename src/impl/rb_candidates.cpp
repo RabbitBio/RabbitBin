@@ -31,11 +31,10 @@ using RbCandidateJobs = std::array<std::future<BinMap>, 3>;
 
 static bool rb_can_parallelize_candidates() {
   // Each extra cutoff is at least as strict as the native one. Preserve
-  // the independent rebuild for custom graph modes and diagnostic runs.
+  // the independent rebuild for custom graph modes and split audits.
   return numThreads > 1 && min_edge_weight <= .8 && g_edge_power == 1. &&
          !getenv("RABBIT_CLUSTER") && !getenv("RABBIT_LPA_LEGACY") &&
-         !getenv("RABBIT_PAR_LPA") && !getenv("RB_SPLIT_AUDIT") &&
-         !getenv("RB_LPA_TRACE") && !getenv("RB_LPA_CSR_PROF") && !g_lpa_prof;
+         !getenv("RABBIT_PAR_LPA") && !getenv("RB_SPLIT_AUDIT");
 }
 
 // Build only the compact arcs for this resolution, from the native graph's
@@ -219,7 +218,7 @@ static void rb_export_candidates(Graph &g, const BinMap &raw, bool has_depth,
 // A small handoff of measurements, without graph/rank arrays or saved labels.
 // Atomic rename lets the caller start representation work during native tails.
 static void rb_export_model_features(const std::string &path) {
-  if (!num_depth_samples || g_large_means.size() != nobs * num_depth_samples)
+  if (!num_depth_samples || large_means().size() != nobs * num_depth_samples)
     throw std::runtime_error("raw depth measurements unavailable for model export");
   const std::string temporary = path + ".tmp";
   FILE *f = fopen(temporary.c_str(), "wb");
@@ -233,7 +232,7 @@ static void rb_export_model_features(const std::string &path) {
   rbc_wr_strvec(f, small_contig_names);
   rbc_wr_vec(f, seq_lens);
   rbc_wr_vec(f, small_seq_lens);
-  rbc_wr_vec(f, g_large_means);
+  rbc_wr_vec(f, large_means());
   rbc_wr_mat(f, small_depth_matrix);
   const bool failed = ferror(f);
   if (fclose(f) || failed || rename(temporary.c_str(), path.c_str()))
