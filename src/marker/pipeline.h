@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <future>
 #include <memory>
@@ -8,7 +9,9 @@
 
 namespace rb_marker {
 using Labels = std::vector<int32_t>;
-struct Composition;
+using Counts = std::array<float, 136>;
+using CountRow = std::unique_ptr<Counts>;
+using CountRows = std::vector<CountRow>;
 struct Model;
 // Frozen after the FASTA/depth join. The pipeline joins its tasks before
 // the caller releases these names and row-major matrices. Only the first
@@ -39,8 +42,8 @@ public:
   rb_tasks::InputPool &pool();
   void prepare(Inputs input);
   Labels refine(Labels split);
-  std::vector<std::string> fragment_names;
-  std::vector<float> fragment_depth;
+  // The input reader owns each row until the corresponding sketch task completes.
+  CountRows large, small;
 
 private:
   struct State;

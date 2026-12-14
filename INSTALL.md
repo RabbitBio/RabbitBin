@@ -147,9 +147,8 @@ scripts needing those tools are outside the default image workflow.
   A precompiled release must keep its sibling `lib/` directory.
 - **No bin FASTA files:** add `--bin-fasta`; the default output is TSV tables.
 - **Small assemblies** can produce empty output tables. V6-QU uses a 20,000 bp
-  merge floor even when the 200,000 bp output threshold is lowered. If a
-  core can be formed, calibration also requires measured half-contig depths
-  from eligible long contigs.
+  merge floor even when the 200,000 bp output threshold is lowered.
+  Recruitment requires at least one merged core that meets the output minimum.
 - **BAM/depth contigs do not match:** check that the exact same assembly was
   used for mapping and that IDs match its first whitespace-delimited headers.
 - **Full tests are skipped:** the documented normal build uses `NO_TESTING=ON`;

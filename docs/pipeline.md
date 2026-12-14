@@ -103,7 +103,14 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    Clusters of at least 20,000 bp enter the merge. Smaller clusters release
    their members for recruitment. This internal floor is independent of the
    default 200,000 bp output minimum.
-2. **Neighbour union (U).** Each cluster looks up eight nearest centres
+2. **Shared statistics.** The FASTA reader supplies the same canonical 4-mer
+   counts to sketching and refinement. Refinement projects the square roots
+   of 136 frequencies onto 32 principal components fitted on large contigs.
+   It appends log-transformed, sample-normalized all-read depth. Each cluster
+   accumulates one weighted mean and variance per coordinate, using weights
+   `min(length / 2500, 20)`. The pooled within-cluster scatter divided by
+   the sum of `weight * 2500 / length` gives an empirical scale per coordinate.
+3. **Neighbour union (U).** Each cluster looks up eight nearest centres
    in the combined composition and depth space. Skip self matches. An
    unordered pair is considered once if either centre lists the other.
    This avoids losing a one-way relation because of the numerical order
@@ -111,17 +118,21 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    a mean squared centre difference of at most one after division by
    the sum of their per-coordinate uncertainty estimates. Process pairs
    in ascending distance order, checking both conditions again against the
-   current merged clusters.
-3. **One recruitment pass.** Merged clusters reaching `--min-bin-size`
+   current merged clusters. Each merge updates the weighted mean and
+   variance directly, including the between-cluster variation.
+4. **One recruitment pass.** Merged clusters reaching `--min-bin-size`
    become fixed cores. For each unassigned long or short contig, take the
    union of up to six nearest cores by composition and six by depth.
-   Score them using length-dependent Gaussian noise. A proposed match
-   must have normalized probability at least 0.90 over these neighbours.
-   Its log score must also reach the first percentile of held-out scores
-   when calibration rows are available. These scores use measured halves
-   of long contigs (at least 5,000 bp), excluding their parent from the
-   corresponding core statistics.
-4. **Per-core quality check (Q).** Calculate the following score for each
+   The Gaussian score uses the core variance plus the empirical scale
+   multiplied by `2500 / length`. To calibrate the score on the core's own
+   members, assume one additional independent, zero-mean perturbation of
+   that length-dependent variance. Add this variance to both the expected
+   squared residual and the scoring variance. This gives an expected score
+   for each full core member without sampling or refitting the model.
+   A proposal must reach the first percentile of these scores across all
+   core members and have normalized probability at least 0.90 among its
+   candidate cores.
+5. **Per-core quality check (Q).** Calculate the following score for each
    of the two overlapping marker panels, using its own size `m`, number
    of present groups `u`, duplicated groups `d` and excess copies `e`.
 

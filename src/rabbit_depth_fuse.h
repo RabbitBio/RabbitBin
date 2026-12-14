@@ -91,17 +91,10 @@ std::string depth_format_table(const std::vector<DepthColumn> &cols,
 // This avoids one allocation and one vector object per contig.
 namespace rb_tasks { class InputPool; }
 struct DepthMatrixOut {
-  // Experimental read-only side channel. Empty prefix leaves production
-  // depth unchanged; fragment minimum length is configured independently.
+  // Optional diagnostic export, disabled during normal binning.
   std::string fragment_output_prefix;
-  // The caller owns these sinks until the depth future has completed.
-  std::vector<std::string> *fragment_names = nullptr;
-  std::vector<float> *fragment_means = nullptr;
   rb_tasks::InputPool *pool = nullptr;
   size_t fragment_min_length = 0;
-  // A marker run can release workers while the BAM scan is still in flight.
-  std::string thread_budget_file;
-  int thread_limit = 0;
   std::vector<std::string> names;
   std::vector<int32_t> lens;
   size_t num_samples = 0;

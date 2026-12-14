@@ -6,32 +6,19 @@
 
 namespace rb_marker {
 using Projection = std::array<float, 32>;
-struct Composition {
-  struct Row {
-    size_t whole, halves;
-  };
-  phmap::flat_hash_map<std::string, Row> index;
-  std::vector<Projection> scores;
-};
 struct Model {
   int n, d;
   std::vector<uint64_t> lengths;
-  std::vector<float> x, noise, halves, weights;
-  std::vector<double> measurements, hard_weights;
-  std::vector<int> parents;
+  std::vector<float> x, noise;
   // Each hit is a presence, stored once per (row, group). Most rows are empty.
   std::vector<size_t> marker_offsets;
   std::vector<uint8_t> marker_groups;
   Names names;
-  bool usable() const { return !parents.empty(); }
 };
-Composition composition(const std::string &assembly, rb_tasks::InputPool &pool);
-Model prepare_model(Inputs in, Composition comp, const std::vector<std::string> &fragments,
-                    const std::vector<float> &depth, rb_tasks::InputPool &pool);
+Model prepare_model(Inputs in, CountRows counts, rb_tasks::InputPool &pool);
 void load_hits(Model &m, const std::string &table);
 double quantile(std::vector<double> &values, double fraction);
-Labels compact(Labels labels, const Model &m, size_t floor);
-Labels recruit(const Model &m, Labels labels, size_t floor, int threads);
+Labels compact(Labels labels, const Model &m, size_t floor, Labels *retained = nullptr);
 inline constexpr size_t merge_min_bp = 20000;
-Labels merge(const Model &m, Labels split, int threads);
+Labels refine_partition(Model &m, Labels split, size_t floor, int threads);
 } // namespace rb_marker

@@ -106,6 +106,9 @@ if(RABBITBIN_ENABLE_MAP AND HTSlib_FOUND)
 endif()
 
 add_executable(rabbitbin ${RABBITBIN_SRC})
+if(NOT NO_TESTING)
+  target_compile_definitions(rabbitbin PRIVATE RB_TEST_HOOKS)
+endif()
 # Keep a portable binary. Compile the existing vector kernels separately
 # only when the compiler can isolate them and check support at runtime.
 include(CheckCXXSourceCompiles)
@@ -288,7 +291,7 @@ install(TARGETS ${targets}
         DESTINATION bin/
        )
 
-# V6-QU needs the native marker model and half-contig BAM measurements.
+# Build the native marker model.
 if(DEFINED RABBITBIN_ENABLE_MARKER AND NOT RABBITBIN_ENABLE_MARKER)
   message(FATAL_ERROR "V6-QU requires native marker support. Remove -DRABBITBIN_ENABLE_MARKER=OFF.")
 endif()

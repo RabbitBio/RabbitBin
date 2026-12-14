@@ -9,13 +9,9 @@
 #include "scripts/marker/marker_scan.h"
 #include <atomic>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <tuple>
-#include <unistd.h>
 
 using namespace rb_marker;
 
@@ -70,13 +66,12 @@ static void check_shared_workers() {
 
 static void check_moments(int d) {
   const int n = 353, k = 13;
-  std::vector<float> x(n*d), w(n);
-  std::vector<double> noise(n);
+  std::vector<float> x(n*d);
+  std::vector<uint64_t> lengths(n);
   Labels labels(n);
   for (int i = 0; i < n; ++i) {
     for (int q = 0; q < d; ++q) x[i*d+q] = float((i+q) % 19) / 29;
-    w[i] = (i % 11) * .11f;
-    noise[i] = 3. / (i + 1);
+    lengths[i] = 1001 + 791 * i;
     labels[i] = i % 6 ? (2*i) % (k-1) : -1;
   }
   // Compare with the original scalar, row-ordered sum. In particular the
@@ -88,10 +83,10 @@ static void check_moments(int d) {
       for (int i = 0; i < n; ++i) {
         const int b = labels[i];
         if (b < 0) continue;
-        const float weight = w[i];
+        const float weight = std::min(lengths[i] / 2500., 20.);
         mass[b] += weight;
         occ[b] += 1.f;
-        volatile double weighted = double(weight) * noise[i];
+        volatile double weighted = double(weight) * (2500. / lengths[i]);
         measured[b] += weighted;
         for (int q = 0; q < d; ++q) {
           const float v = x[i*d+q];
@@ -102,7 +97,7 @@ static void check_moments(int d) {
       }
     } else {
       CoreRows index(n, k, labels.data(), threads);
-      core_moments(index, d, x.data(), w.data(), noise.data(), threads,
+      core_moments(index, d, x.data(), lengths.data(), threads,
                    mass.data(), sums.data(), squares.data(), measured.data(), occ.data());
     }
     return std::make_tuple(mass, sums, squares, measured, occ);
@@ -113,76 +108,57 @@ static void check_moments(int d) {
       throw std::runtime_error("core moment sum or accumulation order changed");
 }
 
-static void check_hard_moments() {
-  constexpr int n = 373, d = 37, k = 17;
-  std::vector<float> x(n*d);
-  std::vector<double> w(n);
-  Labels labels(n);
-  for (int i = 0; i < n; ++i) {
-    labels[i] = i % 5 == 0 ? -1 : (11*i) % (k-1);
-    w[i] = double(i % 13) / 7;
-    for (int q = 0; q < d; ++q) x[i*d+q] = float((7*i+q) % 23 - 11) / 27;
-  }
-  auto moments = [&](int threads) {
-    std::vector<double> mass(k), sums(k*d), squares(k*d);
-    if (threads) {
-      CoreRows index(n, k, labels.data(), threads);
-      calibration_moments(index, d, x.data(), w.data(), threads,
-                      mass.data(), sums.data(), squares.data());
-    } else {
-      for (int i = 0; i < n; ++i) {
-        const int b = labels[i];
-        if (b < 0) continue;
-        mass[b] += w[i];
-        for (int q = 0; q < d; ++q) {
-          const float v = x[i*d+q];
-          volatile double first = double(v) * w[i], second = double(v * v) * w[i];
-          sums[b*d+q] += first;
-          squares[b*d+q] += second;
-        }
-      }
+static void check_shared_score() {
+  for (int d : {33, 42, 53, 132}) {
+    std::vector<float> x(d), mean(d), variance(d), noise(d);
+    for (int j = 0; j < d; ++j) {
+      x[j] = (j % 11) / 9.f;
+      mean[j] = (j % 5) / 7.f;
+      variance[j] = (j % 13) / 20.f;
+      noise[j] = (j + 1) / 53.f;
     }
-    return std::make_tuple(mass, sums, squares);
-  };
-  const auto reference = moments(0);
-  for (int threads : {1, 3, 8})
-    if (moments(threads) != reference)
-      throw std::runtime_error("hard moment sum or accumulation order changed");
+    std::vector<double> terms(d);
+    for (auto mode : {Observation::Query, Observation::Core}) {
+      double sums[2] = {};
+      for (int j = 0; j < d; ++j) {
+        float diff = x[j] - mean[j];
+        const bool core = mode == Observation::Core;
+        double err = 2500. / 3721 * noise[j];
+        double v = variance[j] + (core ? 2 : 1) * err;
+        double sq = core ? double(diff) * diff + err : double(diff * diff);
+        sums[j >= 32] -= .5 * (std::log(v) + sq / v);
+      }
+      double expected = 16. * (sums[0] / 32 + sums[1] / (d - 32));
+      double got = row_score(d, x.data(), mean.data(), variance.data(), noise.data(), 3721, mode, terms.data());
+      if (!std::isfinite(got) || std::abs(expected - got) > 1e-8)
+        throw std::runtime_error("shared score differs from the scalar reference");
+    }
+  }
 }
 
+// Whole rows cross the old byte-packing boundary and repeat beyond 4096.
 static void check_composition() {
-  // A run of 258 bases has 255 four-base words. Repeat the same counts in
-  // a full row, a half and a short row on either side of the byte limit.
-  char path[] = "rb-composition-XXXXXX";
-  int fd = mkstemp(path);
-  if (fd < 0) throw std::runtime_error("cannot create composition fixture");
-  close(fd);
-  struct Cleanup {
-    const char *path;
-    ~Cleanup() { std::remove(path); }
-  } cleanup{path};
-  const std::string a = std::string(258, 'A') + std::string(2242, 'N');
-  const std::string c = std::string(259, 'C') + std::string(2241, 'N');
-  {
-    std::ofstream fasta(path);
-    fasta << ">whole\n" << a << c << "\n>a\n" << a << "\n>c\n" << c
-          << "\n>overflow\n" << c.substr(0, 1000) << '\n';
-    // Exercise another block and the final partial block.
-    for (int i = 0; i < 4100; ++i)
-      fasta << ">short" << i << '\n' << a.substr(0, 1000) << '\n';
-    if (!fasta) throw std::runtime_error("failed to write composition fixture");
-  }
   rb_tasks::InputPool pool(3);
-  auto comp = composition(path, pool);
-  auto &scores = comp.scores;
-  auto left = comp.index.at("whole").halves;
-  auto &pa = scores.at(comp.index.at("a").whole);
-  auto &pc = scores.at(comp.index.at("c").whole);
-  if (pa == pc || scores.at(left) != pa || scores.at(left + 1) != pc ||
-      scores.at(comp.index.at("short0").whole) != pa ||
-      scores.at(comp.index.at("short4099").whole) != pa ||
-      scores.at(comp.index.at("overflow").whole) != pc)
-    throw std::runtime_error("composition counts lost precision or row order");
+  Inputs in{};
+  in.samples = 1;
+  in.names.nlong = 3;
+  in.lengths.assign(4103, 1000);
+  std::fill_n(in.lengths.begin(), 3, 2500);
+  std::vector<float> depth(2 * in.lengths.size(), 1.f);
+  in.large = depth.data();
+  in.small = depth.data()+6;
+  CountRows counts;
+  for (size_t i = 0; i < in.lengths.size(); ++i) {
+    auto row = std::make_unique<Counts>();
+    if (i != 1) (*row)[0] = 255;
+    if (i == 1 || i == 2 || i == 3) (*row)[1] = 256;
+    counts.push_back(std::move(row));
+  }
+  auto m = prepare_model(std::move(in), std::move(counts), pool);
+  auto row = [&](int i) { return m.x.data() + size_t(i)*m.d; };
+  if (m.n != 4103 || m.d != 33 || std::equal(row(0), row(1), row(1)) ||
+      !std::equal(row(0), row(1), row(4102)) || !std::equal(row(2), row(3), row(3)))
+    throw std::runtime_error("projection rows do not agree");
 }
 
 static Model example() {
@@ -192,17 +168,10 @@ static Model example() {
   m.x.resize(m.n * m.d);
   m.noise.assign(m.d, .01f);
   m.lengths.assign(m.n, 50000);
-  m.weights.assign(m.n, 20.f);
-  m.hard_weights.assign(m.n, 20.);
-  m.measurements.assign(m.n, .05);
   m.marker_offsets.assign(m.n + 1, 0);
   for (int i = 0; i < m.n; ++i) {
-    m.parents.push_back(i);
     for (int j = 0; j < m.d; ++j)
       m.x[i * m.d + j] = (i % 2) * 3.f;
-    for (int h = 0; h < 2; ++h)
-      for (int j = 0; j < m.d; ++j)
-        m.halves.push_back(m.x[i * m.d + j]);
   }
   return m;
 }
@@ -211,18 +180,19 @@ static Model example() {
 // fill the smaller ID's list, but conflict with both endpoints.
 static void check_neighbour_union() {
   Model m = example();
-  Labels split{0, 1, 2, 3, 4, 5, 6, 7, 8, -1};
+  // One extra member supplies within-cluster scatter and keeps centre 8 at 0.05.
+  Labels split{0, 1, 2, 3, 4, 5, 6, 7, 8, 8};
   for (int i = 0; i < m.n; ++i) {
-    float pos = i == 0 ? 0.f : i == 8 ? .05f : -.01f;
+    float pos = i == 0 ? 0.f : i == 8 ? -.05f : i == 9 ? .15f : -.01f;
     std::fill_n(m.x.data() + i * m.d, m.d, pos);
-    if (i != 8) m.marker_groups.push_back(0);
+    if (i < 8) m.marker_groups.push_back(0);
     if (i != 0) m.marker_groups.push_back(1);
     m.marker_offsets[i + 1] = m.marker_groups.size();
   }
   auto expected = split;
-  expected[8] = 0;
+  expected[8] = expected[9] = 0;
   for (int threads : {1, 3})
-    if (merge(m, split, threads) != expected)
+    if (refine_partition(m, split, merge_min_bp, threads) != expected)
       throw std::runtime_error("one-way neighbour omitted or marker conflict ignored");
 }
 
@@ -234,16 +204,16 @@ static void check_quality_guard() {
   m.marker_offsets = {0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 3};
   auto expected = cores;
   expected[9] = 1;
-  if (recruit(m, cores, 200000, 3) != expected)
+  if (refine_partition(m, cores, 200000, 3) != expected)
     throw std::runtime_error("quality guard must be independent for each core");
   // Both proposals now target core 0. Reject the entire batch, including
   // the complementary row, and leave the original members untouched.
   std::fill_n(m.x.data() + 9 * m.d, m.d, 0.f);
-  if (recruit(m, cores, 200000, 1) != cores)
+  if (refine_partition(m, cores, 200000, 1) != cores)
     throw std::runtime_error("quality guard must reject the whole batch");
   m.marker_groups[1] = 2;
   expected[8] = expected[9] = 0;
-  if (recruit(m, cores, 200000, 3) != expected)
+  if (refine_partition(m, cores, 200000, 3) != expected)
     throw std::runtime_error("complementary markers should preserve additions");
 }
 
@@ -254,9 +224,6 @@ static void check_batch_boundary() {
   m.n = (1 << 18) + 23;
   m.x.resize(size_t(m.n) * m.d);
   m.lengths.resize(m.n, 50000);
-  m.weights.resize(m.n, 20.f);
-  m.hard_weights.resize(m.n, 20.);
-  m.measurements.resize(m.n, .05);
   m.marker_offsets.resize(m.n + 1, 0);
   Labels expected(m.n), seeds(m.n, -1);
   for (int i = 0; i < m.n; ++i) {
@@ -264,7 +231,7 @@ static void check_batch_boundary() {
     std::fill_n(m.x.data() + size_t(i) * m.d, m.d, expected[i] * 3.f);
     if (i < 9 || i == m.n - 1) seeds[i] = expected[i];
   }
-  if (recruit(m, seeds, 200000, 3) != expected)
+  if (refine_partition(m, seeds, 200000, 3) != expected)
     throw std::runtime_error("marker assignment changed across a batch boundary");
 }
 
@@ -368,7 +335,7 @@ int main() {
 #endif
   check_shared_workers();
   for (int d : {1, 7, 16, 17, 32, 33, 48, 49, 55, 64, 65, 119}) check_moments(d);
-  check_hard_moments();
+  check_shared_score();
   check_composition();
   check_neighbour_union();
   check_quality_guard();
@@ -381,13 +348,14 @@ int main() {
   if (compact(cores, m, 200000) != cores || compact(cores, m, 200001) != rejected)
     throw std::runtime_error("inclusive size threshold failed");
   for (int threads : {1, 3}) {
-    if (recruit(m, cores, 200000, threads) != expected)
+    if (refine_partition(m, cores, 200000, threads) != expected)
       throw std::runtime_error("recruitment mismatch");
-    if (recruit(m, rejected, 200000, threads) != rejected)
+    if (refine_partition(m, rejected, 200000, threads) != rejected)
       throw std::runtime_error("empty model gained assignments");
   }
-  Labels split{0, 1, 0, 1, 2, 1, 2, 1, -1, -1};
-  if (merge(m, split, 2) != cores)
+  // Give every row a seed to isolate the merge decision from recruitment.
+  Labels split{0, 1, 0, 1, 2, 1, 2, 1, 2, 1};
+  if (refine_partition(m, split, merge_min_bp, 2) != expected)
     throw std::runtime_error("compatible fragments were not merged");
   std::vector<std::string> names;
   for (int i = 0; i < m.n; ++i) names.push_back("row" + std::to_string(i));
@@ -396,10 +364,10 @@ int main() {
   if (m.marker_groups != std::vector<uint8_t>{10, 11, 10} ||
       m.marker_offsets != std::vector<size_t>{0, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3})
     throw std::runtime_error("sparse marker group deduplication failed");
-  if (merge(m, split, 2) != split)
+  if (refine_partition(m, split, merge_min_bp, 2) != split)
     throw std::runtime_error("shared marker did not veto merge");
   std::vector<double> values{4, 1, 2, 3};
   if (std::abs(quantile(values, .95) - 3.85) > 1e-10)
-    throw std::runtime_error("fragment calibration quantile changed");
+    throw std::runtime_error("score quantile changed");
   std::cout << "Native marker model checks passed\n";
 }

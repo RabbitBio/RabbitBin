@@ -13,6 +13,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 extern "C" {
 #include <hmmer.h>
@@ -271,7 +273,7 @@ public:
       pending.pop_front();
     }
     pending.emplace_back();
-    pending.back() = pool.submit(rb_tasks::InputPool::scoring, 1, [this, job = move(job)](size_t) {
+    pending.back() = pool.submit(rb_tasks::InputPool::scoring, 1, [this, job = std::move(job)](size_t) {
       ScoreMode mode;
       auto &worker = workers[omp_get_thread_num()];
       if (!worker) worker = make_unique<Worker>(db);
@@ -296,7 +298,7 @@ string compute(const string &assembly, const string &reference, rb_tasks::InputP
   Queue pool(db, team);
   auto submit = [&](int p) {
     if (!pending[p].empty()) {
-      pool.submit({p, move(pending[p])});
+      pool.submit({p, std::move(pending[p])});
       pending[p].clear();
       residues[p] = 0;
     }
@@ -305,7 +307,7 @@ string compute(const string &assembly, const string &reference, rb_tasks::InputP
     for (auto &r : records) {
       for (auto &hit : r.hits) {
         int p = hit.profile;
-        auto inserted = targets[p].try_emplace(move(hit.protein));
+        auto inserted = targets[p].try_emplace(std::move(hit.protein));
         auto &entry = *inserted.first;
         auto &target = entry.second;
         target.genes.emplace_back(names.size(), hit.frame, hit.begin, hit.end);
@@ -319,10 +321,10 @@ string compute(const string &assembly, const string &reference, rb_tasks::InputP
         }
       }
       if (!r.hits.empty())
-        names.push_back(move(r.name));
+        names.push_back(std::move(r.name));
     }
   };
-  scan(assembly.c_str(), 1000, team.size(), db.lengths, db.matrices, move(db.seeds), accept, &team);
+  scan(assembly.c_str(), 1000, team.size(), db.lengths, db.matrices, std::move(db.seeds), accept, &team);
   vector<int> order(n);
   iota(order.begin(), order.end(), 0);
   sort(order.begin(), order.end(),
@@ -383,7 +385,6 @@ void save(const fs::path &path, const string &contents) {
 
 Hits extract(const string &assembly, const string &reference, const string &cache,
              rb_tasks::InputPool &pool) {
-  const double start = omp_get_wtime();
   if (hash_file(reference + "/marker.py") != RB_MAPPING_SHA ||
       hash_file(reference + "/markers.gz") != RB_PROFILE_SHA)
     throw runtime_error("incorrect marker reference files in " + reference);
@@ -401,7 +402,7 @@ Hits extract(const string &assembly, const string &reference, const string &cach
       string table((istreambuf_iterator<char>(in)), {});
       if (!in.bad() && header == hash_text(key + digest.get() + table)) {
         result.cached = true;
-        result.table = move(table);
+        result.table = std::move(table);
       }
     }
     if (!result.cached)
@@ -412,7 +413,6 @@ Hits extract(const string &assembly, const string &reference, const string &cach
     if (!result.cached)
       save(path, hash_text(key + hash + result.table) + "\n" + result.table);
   }
-  result.seconds = omp_get_wtime() - start;
   return result;
 }
 } // namespace rb_marker

@@ -3,9 +3,9 @@
 RabbitBin groups assembled metagenomic contigs into genome bins using sequence
 composition, coverage and single-copy marker genes. `rabbitbin bin` runs
 **V6-QU** on a FASTA and coordinate-sorted BAMs. It constructs one graph,
-clusters it once, merges compatible clusters and recruits unassigned contigs
-in a single pass. The installed program works offline without Python or
-external `samtools`.
+clusters it once and uses whole-contig statistics to merge compatible
+clusters and recruit unassigned contigs in one pass. The installed program
+works offline without Python or external `samtools`.
 
 [Install](#installation) · [Prepare inputs](#input-requirements) ·
 [Run](#quick-start) · [Outputs](#outputs) · [Troubleshooting](INSTALL.md#troubleshooting)
@@ -97,8 +97,8 @@ uses the first whitespace-delimited word of each FASTA header as the ID:
 - A `.bai` index is not required. RabbitBin reads BAMs directly; no external
   `samtools` is needed when the sorted BAMs already exist.
 - Map and sort reads before running `rabbitbin bin`. The native reader
-  computes both depth channels and the measured half-contig depths needed
-  to calibrate recruitment. A whole-contig depth table lacks these measurements.
+  computes both depth channels. Merging and recruitment use whole contigs.
+  The optional `--export-fragment-depth` diagnostic has no effect on binning.
   The standalone `rabbitbin depth` command remains available for TSV export.
 
 For several samples, `bams.txt` is a plain-text file with one path per line:

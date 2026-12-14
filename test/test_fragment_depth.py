@@ -110,6 +110,9 @@ def main():
             subprocess.run(
                 cmd, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120
             )
+        # Normal binning must never collect diagnostic half-contig measurements.
+        measured = "[fragment]" in Path(str(prefix) + ".log").read_text()
+        assert measured == export, f"unexpected fragment measurement mode: {label}"
         whole = (
             Path(str(prefix) + ".whole.tsv").read_bytes(),
             Path(str(prefix) + ".members.tsv").read_bytes(),

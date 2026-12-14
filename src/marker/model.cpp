@@ -1,4 +1,4 @@
-// Single-partition marker merging and held-out recruitment calibration.
+// Single-partition marker merging and whole-contig recruitment.
 #include "model.h"
 #include "nearest_screen.h"
 #include "../impl/rb_tasks.h"
@@ -11,12 +11,11 @@
 #include <memory>
 #include <numeric>
 #include <stdexcept>
-#include <unordered_set>
 
 namespace rb_marker {
 using namespace std;
 
-Labels compact(Labels labels, const Model &m, size_t minimum) {
+Labels compact(Labels labels, const Model &m, size_t minimum, Labels *retained) {
   // Preserve numeric order when removing empty or undersized clusters.
   int extent = 0;
   for (int id : labels)
@@ -29,33 +28,71 @@ Labels compact(Labels labels, const Model &m, size_t minimum) {
   Labels ids(extent, -1);
   int count = 0;
   for (int j = 0; j < extent; ++j)
-    if (sizes[j] >= minimum && sizes[j])
+    if (sizes[j] >= minimum && sizes[j]) {
+      if (retained) retained->push_back(j);
       ids[j] = count++;
+    }
   for (int &id : labels)
     if (id >= 0) id = ids[id];
   return labels;
 }
 
 namespace {
-constexpr float neg = -numeric_limits<float>::infinity();
 struct Parameters {
   int k, d;
   vector<float> mass, mean, variance, occupancy;
+  double exposure = 0;
+
   Parameters(const Model &m, const CoreRows &index, int threads)
       : k(index.size()), d(m.d), mass(k), mean(size_t(k) * d), variance(size_t(k) * d), occupancy(k) {
     vector<double> measured(k);
-    core_moments(index, d, m.x.data(), m.weights.data(), m.measurements.data(), threads,
+    core_moments(index, d, m.x.data(), m.lengths.data(), threads,
                  mass.data(), mean.data(), variance.data(), measured.data(), occupancy.data());
     for (int b = 0; b < k; ++b) {
-      float z = max(mass[b], 1e-5f);
-      for (int j = 0; j < d; ++j) {
-        size_t index = size_t(b) * d + j;
-        float mu = mean[index] /= z;
-        float observed = max(variance[index] / z - mu * mu, 0.f);
-        double v = max(observed - measured[b] / z * m.noise[j], double(m.noise[j] * .02f));
-        variance[index] = (v * mass[b] + 2 * m.noise[j]) / (mass[b] + 2);
+      exposure += measured[b];
+      for (int q = 0; q < d; ++q) {
+        const size_t j = size_t(b) * d + q;
+        const float mu = mean[j] /= mass[b];
+        variance[j] = max(variance[j] / mass[b] - mu * mu, 0.f);
       }
     }
+  }
+
+  // A merge uses the within/between decomposition of the second moment.
+  // The distance test keeps its own conservative uncertainty envelope.
+  void join(int a, int b) {
+    const float x = mass[a], y = mass[b], total = x + y;
+    for (int q = 0; q < d; ++q) {
+      const size_t i = size_t(a) * d + q, j = size_t(b) * d + q;
+      const float diff = mean[i] - mean[j];
+      variance[i] = (x * variance[i] + y * variance[j] + (x * y / total) * diff * diff) / total;
+      mean[i] = (x * mean[i] + y * mean[j]) / total;
+    }
+    mass[a] = total;
+  }
+
+  // Recruitment only needs the retained means and variances, in label order.
+  void retain(const Labels &roots) {
+    k = roots.size();
+    for (int i = 0; i < k; ++i) {
+      const int src = roots[i];
+      if (src == i) continue;
+      copy_n(mean.data() + size_t(src) * d, d, mean.data() + size_t(i) * d);
+      copy_n(variance.data() + size_t(src) * d, d, variance.data() + size_t(i) * d);
+    }
+  }
+
+  // Pool the observed within-cluster scatter per unit of inverse length.
+  // This is an empirical scale, not a separate estimate of technical error.
+  vector<float> pooled_scale() const {
+    vector<double> scatter(d);
+    for (int b = 0; b < k; ++b)
+      for (int q = 0; q < d; ++q)
+        scatter[q] += double(variance[size_t(b) * d + q]) * mass[b];
+    vector<float> scale(d, 1e-8f);
+    for (int q = 0; q < d; ++q)
+      if (scatter[q] > 0 && exposure > 0) scale[q] = scatter[q] / exposure;
+    return scale;
   }
 };
 
@@ -156,36 +193,33 @@ void distances(const float *centers, const float *x, int dims, const float *limi
 
 struct Nearest {
   int first, d, blocks;
-  Labels active;
+  size_t active;
   vector<float> scale, centers;
 #ifdef RB_MARKER_AVX512
   unique_ptr<NearestScreen> filter;
 #endif
   Nearest(const Parameters &p, int start, int dims, bool merging = false)
-      : first(start), d(dims), scale(d) {
-    for (int i = 0; i < p.k; ++i)
-      if (merging || p.occupancy[i] > .01f)
-        active.push_back(i);
-    if (active.empty())
+      : first(start), d(dims), active(p.k), scale(d) {
+    if (!active)
       throw runtime_error("marker model has no active components");
-    blocks = (active.size() + lanes - 1) / lanes;
+    blocks = (active + lanes - 1) / lanes;
     centers.resize(size_t(blocks) * lanes * d);
     for (int j = 0; j < d; ++j) {
       float mean = 0, var = 0;
       auto value = [&](int i) { return p.mean[size_t(i) * p.d + first + j]; };
-      for (int i : active)
+      for (size_t i = 0; i < active; ++i)
         mean += value(i);
-      mean /= active.size();
-      for (int i : active) {
+      mean /= active;
+      for (size_t i = 0; i < active; ++i) {
         float diff = value(i) - mean;
         var += diff * diff;
       }
-      scale[j] = max(sqrt(var / active.size()), merging ? 1e-5f : 1e-4f);
-      for (size_t b = 0; b < active.size(); ++b)
-        centers[(b / lanes * d + j) * lanes + b % lanes] = value(active[b]) / scale[j];
+      scale[j] = max(sqrt(var / active), merging ? 1e-5f : 1e-4f);
+      for (size_t b = 0; b < active; ++b)
+        centers[(size_t(b) / lanes * d + j) * lanes + b % lanes] = value(b) / scale[j];
     }
 #ifdef RB_MARKER_AVX512
-    filter = make_unique<NearestScreen>(centers.data(), active.size(), d);
+    filter = make_unique<NearestScreen>(centers.data(), active, d);
 #endif
   }
   struct Buffer {
@@ -200,7 +234,7 @@ struct Nearest {
   };
   void search(const float *x, int stride, const int32_t *rows, size_t nrows, int top,
               int width, int offset, int32_t *ids, Buffer &buffer) const {
-    const int k = min<int>(top, active.size());
+    const int k = min<int>(top, active);
     auto &query = buffer.query;
     auto measure = distances;
 #ifdef RB_MARKER_AVX512
@@ -233,7 +267,7 @@ struct Nearest {
           --a;
         }
         best[r][a] = v;
-        indices[a] = active[c];
+        indices[a] = c;
       };
 #ifdef RB_MARKER_AVX512
       if (!scratch.empty() && count == queries && k <= 8 &&
@@ -258,7 +292,7 @@ struct Nearest {
           for (int r = 0; r < count; ++r) limit[r] = best[r][k - 1];
           uint32_t passed[queries];
           measure(&centers[size_t(b) * lanes * d], query.data(), d, limit, dist, passed);
-          const int size = min<int>(lanes, active.size() - b * lanes);
+          const int size = min<int>(lanes, active - b * lanes);
           const uint32_t valid = ~uint32_t(0) >> (lanes - size);
           for (int r = 0; r < count; ++r) {
             uint32_t bits = passed[r] & valid;
@@ -282,88 +316,22 @@ struct Nearest {
   }
 };
 
-// PCG64 initialized with the reference seed 42. Use multiply-high bounded
-// draws and partial Fisher-Yates for the fixed-size parent sample.
-struct Sampler {
-  using Wide = __uint128_t;
-  Wide state = (Wide(0xcea44f6798798f2aULL) << 64) | 0xacbc7c9d68860ac8ULL;
-  bool pending = false;
-  uint32_t high = 0;
-  uint32_t next() {
-    pending = !pending;
-    if (!pending)
-      return high;
-    state = state * ((Wide(0x2360ed051fc65da4ULL) << 64) | 0x4385df649fccf645ULL) +
-            ((Wide(0xfa505436c9a8416eULL) << 64) | 0x66caf2e28d25abffULL);
-    uint64_t x = uint64_t(state >> 64) ^ uint64_t(state);
-    int r = state >> 122;
-    uint64_t v = (x >> r) | (x << ((-r) & 63));
-    high = v >> 32;
-    return uint32_t(v);
-  }
-  int draw(uint32_t bound) {
-    uint64_t p;
-    do {
-      p = uint64_t(next()) * bound;
-    } while (uint32_t(p) < -bound % bound);
-    return p >> 32;
-  }
-  void sample(Labels &rows) {
-    const int n = rows.size(), take = 20000;
-    if (n <= take)
-      return;
-    if (take > n / 50) {
-      for (int i = n - 1; i >= n - take; --i)
-        swap(rows[i], rows[draw(i + 1)]);
-      rows.erase(rows.begin(), rows.end() - take);
-    } else {
-      unordered_set<int> chosen;
-      for (int j = n - take; j < n; ++j)
-        if (!chosen.insert(draw(j + 1)).second)
-          chosen.insert(j);
-      Labels subset;
-      for (auto j : chosen)
-        subset.push_back(rows[j]);
-      rows.swap(subset);
+// Predict the expected score of each core member after one additional
+// independent perturbation with the same inverse-length variance. The
+// expected squared residual increases by eta, and the variance by eta.
+double cutoff(const Model &m, const Labels &labels, const Labels &cores,
+              const Parameters &p, int threads) {
+  vector<double> scores(cores.size());
+  rb_tasks::ranges(scores.size(), threads, [&](size_t start, size_t end) {
+    vector<double> terms(m.d);
+    for (size_t r = start; r < end; ++r) {
+      const size_t i = cores[r], at = size_t(labels[i]) * m.d;
+      scores[r] = row_score(m.d, m.x.data() + i * m.d, p.mean.data() + at,
+                            p.variance.data() + at, m.noise.data(), m.lengths[i],
+                            Observation::Core, terms.data());
     }
-  }
-};
-
-double cutoff(const Model &m, const Labels &labels, const CoreRows &index, int threads) {
-  const int d = m.d, k = index.size();
-  vector<double> mass(k), sums(size_t(k) * d), squares(size_t(k) * d);
-  calibration_moments(index, d, m.x.data(), m.hard_weights.data(), threads,
-                      mass.data(), sums.data(), squares.data());
-  Labels rows;
-  for (int r = 0; r < int(m.parents.size()); ++r) {
-    int i = m.parents[r], id = labels[i];
-    if (id >= 0 && mass[id] - m.hard_weights[i] > 2)
-      rows.push_back(r);
-  }
-  if (rows.empty())
-    return neg;
-  Sampler().sample(rows);
-  vector<double> values(rows.size() * 2);
-  rb_tasks::each(rows.size(), threads, [&](size_t r) {
-    int i = m.parents[rows[r]], id = labels[i];
-    double w = m.hard_weights[i], z = mass[id] - w;
-    uint64_t len = m.lengths[i];
-    double sum[2][2] = {};
-    for (int q = 0; q < d; ++q) {
-      size_t idx = size_t(id) * d + q;
-      float v = m.x[size_t(i) * d + q];
-      double mu = (sums[idx] - v * w) / z;
-      double sigma = max((squares[idx] - v * v * w) / z - mu * mu, double(m.noise[q] * .05f));
-      for (int h = 0; h < 2; ++h) {
-        double var = sigma + double(m.noise[q] * 2500) / (h ? len - len / 2 : len / 2);
-        double diff = m.halves[(2 * size_t(rows[r]) + h) * d + q] - mu;
-        sum[h][q >= 32] += -.5 * (log(var) + diff * diff / var);
-      }
-    }
-    for (int h = 0; h < 2; ++h)
-      values[r * 2 + h] = 16 * (sum[h][0] / 32 + sum[h][1] / (d - 32));
   });
-  return quantile(values, .01);
+  return quantile(scores, .01);
 }
 } // namespace
 
@@ -409,22 +377,16 @@ static void check_additions(const Model &m, int k, const Labels &core, const Lab
     if (next[i] >= 0 && decline[next[i]]) next[i] = -1;
 }
 
-Labels recruit(const Model &m, Labels labels, size_t floor, int threads) {
-  if (labels.empty()) return labels;
-  labels = compact(move(labels), m, floor);
-  const int k = *max_element(labels.begin(), labels.end()) + 1;
+static Labels recruit(const Model &m, Labels labels, const Parameters &p, int threads) {
+  const int k = p.k;
   if (!k) return labels;
-  Labels query;
+  Labels query, cores;
   for (int i = 0; i < m.n; ++i)
-    if (labels[i] < 0) query.push_back(i);
+    (labels[i] < 0 ? query : cores).push_back(i);
   if (query.empty()) return labels;
-
-  // Calibrate once on the merged cores. Only unassigned rows are scored.
-  const CoreRows cores(m.n, k, labels.data(), threads);
-  Parameters p(m, cores, threads);
   Nearest a(p, 0, 32), b(p, 32, m.d - 32);
-  const int half = min<int>(6, a.active.size()), width = 2 * half;
-  const double threshold = cutoff(m, labels, cores, threads);
+  const int half = min<int>(6, a.active), width = 2 * half;
+  const double threshold = cutoff(m, labels, cores, p, threads);
   // Each worker carries a tile all the way from both nearest-neighbour
   // searches to the posterior. No synchronization is needed between tiles.
   // Only the last tile can have a partial SIMD group.
@@ -463,17 +425,10 @@ Labels recruit(const Model &m, Labels labels, size_t floor, int threads) {
         const int best = max_element(scores_row, scores_row + width) - scores_row;
         const float peak = scores_row[best];
         if (peak < threshold || !isfinite(peak)) continue;
-        // Keep the calibrated model's float rounding at the 0.9 boundary.
+        // The best softmax numerator is one after shifting by the peak.
         float sum = 0;
-        for (int j = 0; j < width; ++j)
-          sum += exp(scores_row[j] - peak);
-        const float normalizer = peak + log(sum);
-        sum = 0;
-        for (int j = 0; j < width; ++j) {
-          scores_row[j] = exp(scores_row[j] - normalizer);
-          sum += scores_row[j];
-        }
-        if (scores_row[best] / sum >= .9f) next[rows[z]] = c[best];
+        for (int j = 0; j < width; ++j) sum += exp(scores_row[j] - peak);
+        if (1.f / sum >= .9f) next[rows[z]] = c[best];
       }
     }
   });
@@ -481,24 +436,19 @@ Labels recruit(const Model &m, Labels labels, size_t floor, int threads) {
   return next;
 }
 
-Labels merge(const Model &m, Labels split, int threads) {
-  if (split.empty()) return split;
-  Labels labels = compact(move(split), m, merge_min_bp);
-  int k = *max_element(labels.begin(), labels.end()) + 1;
-  if (!k)
-    return labels;
-  const CoreRows cores(m.n, k, labels.data(), threads);
-  Parameters p(m, cores, threads);
+static void merge_cores(const Model &m, Labels &labels, Parameters &p, int threads) {
+  const int k = p.k;
   vector<bitset<120>> present(k);
   for (int i = 0; i < m.n; ++i)
     if (labels[i] >= 0)
       for (size_t j = m.marker_offsets[i]; j < m.marker_offsets[i + 1]; ++j)
         present[labels[i]].set(m.marker_groups[j]);
-  int d = m.d;
+  const int d = m.d;
+  vector<float> spread(p.variance.size());
   for (int i = 0; i < k; ++i)
     for (int j = 0; j < d; ++j) {
-      float &v = p.variance[size_t(i) * d + j];
-      v = (v + m.noise[j]) / max(1.f, sqrt(p.occupancy[i]));
+      const size_t at = size_t(i) * d + j;
+      spread[at] = (p.variance[at] + m.noise[j]) / max(1.f, sqrt(p.occupancy[i]));
     }
   Labels uf(k);
   iota(uf.begin(), uf.end(), 0);
@@ -515,7 +465,7 @@ Labels merge(const Model &m, Labels split, int threads) {
     for (int q = 0; q < d; ++q) {
       size_t a = size_t(i) * d + q, b = size_t(j) * d + q;
       float diff = p.mean[a] - p.mean[b];
-      sum += diff * diff / (p.variance[a] + p.variance[b]);
+      sum += diff * diff / (spread[a] + spread[b]);
     }
     return sum / d;
   };
@@ -547,19 +497,30 @@ Labels merge(const Model &m, Labels split, int threads) {
     int i = root(a), j = root(b);
     if (i == j || (present[i] & present[j]).any() || distance(i, j) > 1)
       continue;
-    float total = p.mass[i] + p.mass[j];
+    p.join(i, j);
     for (int q = 0; q < d; ++q) {
-      size_t u = size_t(i) * d + q, v = size_t(j) * d + q;
-      p.mean[u] = (p.mass[i] * p.mean[u] + p.mass[j] * p.mean[v]) / total;
-      p.variance[u] = max(p.variance[u], p.variance[v]);
+      const size_t u = size_t(i) * d + q, v = size_t(j) * d + q;
+      spread[u] = max(spread[u], spread[v]);
     }
-    p.mass[i] = total;
     present[i] |= present[j];
     uf[j] = i;
   }
   for (int &id : labels)
     if (id >= 0)
       id = root(id);
-  return labels;
+}
+
+Labels refine_partition(Model &m, Labels split, size_t floor, int threads) {
+  if (split.empty()) return split;
+  Labels labels = compact(std::move(split), m, merge_min_bp);
+  const int k = *max_element(labels.begin(), labels.end()) + 1;
+  if (!k) return labels;
+  Parameters p(m, CoreRows(m.n, k, labels.data(), threads), threads);
+  m.noise = p.pooled_scale();
+  merge_cores(m, labels, p, threads);
+  Labels roots;
+  labels = compact(std::move(labels), m, floor, &roots);
+  p.retain(roots);
+  return recruit(m, std::move(labels), p, threads);
 }
 } // namespace rb_marker

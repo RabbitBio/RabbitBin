@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
-#include <omp.h>
 #include <vector>
 #if defined(__x86_64__) && defined(__GLIBC__) && (defined(__GNUC__) || defined(__clang__)) &&      \
     !defined(RB_MARKER_NO_SIMD)
@@ -48,124 +47,30 @@ CoreRows::CoreRows(int n, int k, const int32_t *labels, int threads) : offsets(k
   });
 }
 
-// Leave-parent-out calibration uses double sums and float squares.
-void calibration_moments(const CoreRows &index, int d, const float *x, const double *weights,
-                         int threads, double *mass, double *sums, double *squares) {
-  const auto &offsets = index.offsets;
-  const auto &rows = index.rows;
+// Row order within a cluster is deterministic across thread counts.
+void core_moments(const CoreRows &index, int d, const float *x, const uint64_t *lengths,
+                  int threads, float *mass, float *sums, float *squares,
+                  double *measured, float *occupancy) {
   rb_tasks::dynamic(index.size(), threads, [&](int b) {
-    double *s = sums + int64_t(b) * d;
-    double *ss = squares + int64_t(b) * d;
-    double m = 0.;
-    for (int64_t p = offsets[b]; p < offsets[b + 1]; ++p) {
-      const int64_t i = rows[p];
-      const double w = weights[i];
-      m += w;
-      for (int q = 0; q < d; ++q) {
-        const float v = x[i * d + q], squared = v * v;
-        s[q] += double(v) * w;
-        ss[q] += double(squared) * w;
-      }
-    }
-    mass[b] = m;
-  });
-}
-
-namespace {
-#ifdef RB_VECTOR_LOG
-// Each SIMD lane accumulates a single feature in ascending input order.
-// Keep up to four vectors per moment in registers across all linked rows.
-template <int packs>
-__attribute__((target("avx512f")))
-void core_column(const int32_t *rows, const float *weights, int64_t begin, int64_t end, const float *x, int d,
-                 const double *measurement, float &mass, float &occupancy, double &measured,
-                 float *s, float *ss) {
-  const __mmask16 tail = (1u << (d - (packs - 1) * 16)) - 1;
-  __m512 sum[packs], square[packs];
-  for (int q = 0; q < packs; ++q) {
-    const __mmask16 mask = q + 1 == packs ? tail : 0xffff;
-    sum[q] = _mm512_maskz_loadu_ps(mask, s + q * 16);
-    square[q] = _mm512_maskz_loadu_ps(mask, ss + q * 16);
-  }
-  float m = 0.f, oc = 0.f;
-  double me = 0.;
-  for (int64_t p = begin; p < end; ++p) {
-    if (p + 12 < end) {
-      const int64_t next = rows[p + 12];
-      __builtin_prefetch(measurement + next, 0, 1);
-      for (int q = 0; q < packs; ++q)
-        __builtin_prefetch(x + next * d + q * 16, 0, 1);
-    }
-    const int64_t i = rows[p];
-    const float w = weights[i];
-    m += w;
-    oc += 1.f;
-    me += double(w) * measurement[i];
-    const __m512 weight = _mm512_set1_ps(w);
-    for (int q = 0; q < packs; ++q) {
-      const __mmask16 mask = q + 1 == packs ? tail : 0xffff;
-      const __m512 v = _mm512_maskz_loadu_ps(mask, x + i * d + q * 16);
-      const __m512 sq = _mm512_mul_ps(v, v);
-      sum[q] = _mm512_add_ps(sum[q], _mm512_mul_ps(weight, v));
-      square[q] = _mm512_add_ps(square[q], _mm512_mul_ps(weight, sq));
-    }
-  }
-  mass = m;
-  occupancy = oc;
-  measured = me;
-  for (int q = 0; q < packs; ++q) {
-    const __mmask16 mask = q + 1 == packs ? tail : 0xffff;
-    _mm512_mask_storeu_ps(s + q * 16, mask, sum[q]);
-    _mm512_mask_storeu_ps(ss + q * 16, mask, square[q]);
-  }
-}
-#endif
-} // namespace
-
-void core_moments(const CoreRows &index, int d, const float *x, const float *weights,
-                  const double *measurement, int threads, float *mass, float *sums,
-                  float *squares, double *measured, float *occupancy) {
-  const auto &offsets = index.offsets;
-  const auto *rows = index.rows.data();
-  rb_tasks::dynamic(index.size(), threads, [&](int b) {
-    float *s = sums + int64_t(b) * d;
-    float *ss = squares + int64_t(b) * d;
-#ifdef RB_VECTOR_LOG
-    if (d > 0 && d <= 64 && __builtin_cpu_supports("avx512f")) {
-      const auto accumulate = d <= 16 ? core_column<1> : d <= 32 ? core_column<2> :
-                              d <= 48 ? core_column<3> : core_column<4>;
-      accumulate(rows, weights, offsets[b], offsets[b + 1], x, d, measurement,
-                 mass[b], occupancy[b], measured[b], s, ss);
-      return;
-    }
-#endif
-    float m = 0.f, oc = 0.f;
+    const size_t start = size_t(b) * d;
+    float *s = sums + start, *ss = squares + start;
     double me = 0.;
-    for (int64_t p = offsets[b]; p < offsets[b + 1]; ++p) {
-#if defined(__GNUC__) || defined(__clang__)
-      // Indices are sequential, but feature rows can be far apart on either
-      // socket. Fetch the next rows while accumulating the current one.
-      if (p + 12 < offsets[b + 1]) {
-        const int64_t next = rows[p + 12];
-        __builtin_prefetch(measurement + next, 0, 1);
-        for (int q = 0; q < d; q += 16)
-          __builtin_prefetch(x + next * d + q, 0, 1);
-      }
-#endif
-      const int64_t i = rows[p];
-      const float w = weights[i];
+    float m = 0.f, n = 0.f;
+    for (int64_t p = index.offsets[b]; p < index.offsets[b + 1]; ++p) {
+      const int64_t i = index.rows[p];
+      const float w = length_weight(lengths[i]);
       m += w;
-      oc += 1.f;
-      me += double(w) * measurement[i];
+      n += 1.f;
+      me += double(w) * (2500. / lengths[i]);
 #pragma omp simd
       for (int q = 0; q < d; ++q) {
-        const float v = x[i * d + q], sq = v * v;
+        const float v = x[i * d + q], square = v * v;
         s[q] += w * v;
-        ss[q] += w * sq;
+        ss[q] += w * square;
       }
     }
     mass[b] = m;
-    occupancy[b] = oc;
+    occupancy[b] = n;
     measured[b] = me;
   });
 }
@@ -193,41 +98,37 @@ __attribute__((target("avx2"))) static int rb_log_terms(int d, const float *x, c
 }
 #endif
 
-void rb_score_block(int64_t n, int d, int k, const int32_t *rows, const float *x,
-                   const uint64_t *lengths, const int32_t *candidates, const float *means,
-                   const float *intrinsic, const float *noise, double *terms, float *scores) {
+double row_score(int d, const float *x, const float *mean, const float *variance,
+                 const float *noise, uint64_t length, Observation mode, double *terms) {
+  const double measurement = 2500. / length;
+  int q = 0;
 #ifdef RB_VECTOR_LOG
-  const bool vector_log = __builtin_cpu_supports("avx2");
+  if (mode == Observation::Query && __builtin_cpu_supports("avx2"))
+    q = rb_log_terms(d, x, mean, variance, noise, measurement, terms);
 #endif
+  for (; q < d; ++q) {
+    const float delta = x[q] - mean[q];
+    const double eta = measurement * noise[q];
+    const double extra = mode == Observation::Core ? eta : 0.;
+    const double sq = mode == Observation::Core ? double(delta) * delta : double(delta * delta);
+    terms[q] = gaussian_term(sq + extra, variance[q] + eta + extra);
+  }
+  double comp = 0., coverage = 0.;
+  for (int j = 0; j < 32; ++j) comp += terms[j];
+  for (int j = 32; j < d; ++j) coverage += terms[j];
+  return balanced_score(comp, coverage, d);
+}
+
+void rb_score_block(int64_t n, int d, int k, const int32_t *rows, const float *x,
+                    const uint64_t *lengths, const int32_t *candidates, const float *means,
+                    const float *intrinsic, const float *noise, double *terms, float *scores) {
   for (int64_t r = 0; r < n; ++r) {
     const int64_t i = rows[r];
-    const double measurement = 2500. / lengths[i];
     for (int j = 0; j < k; ++j) {
-      const int label = candidates[r * k + j];
-      if (label < 0) {
-        scores[r * k + j] = -std::numeric_limits<float>::infinity();
-        continue;
-      }
-      double comp = 0., coverage = 0.;
-      int q = 0;
-#ifdef RB_VECTOR_LOG
-      if (vector_log)
-        q = rb_log_terms(d, x + i * d, means + int64_t(label) * d, intrinsic + int64_t(label) * d,
-                         noise, measurement, terms);
-#endif
-      for (; q < d; ++q) {
-        const float delta = x[i * d + q] - means[int64_t(label) * d + q];
-        const float squared = delta * delta;
-        const double variance = intrinsic[int64_t(label) * d + q] + measurement * noise[q];
-        terms[q] = -.5 * (std::log(variance) + squared / variance);
-      }
-      // Preserve the scalar summation order, including the composition/coverage
-      // boundary. Only independent logarithms use the platform vector library.
-      for (int t = 0; t < std::min(d, 32); ++t)
-        comp += terms[t];
-      for (int t = 32; t < d; ++t)
-        coverage += terms[t];
-      scores[r * k + j] = 16. * (comp / 32. + coverage / (d - 32));
+      const int64_t b = candidates[r * k + j];
+      scores[r * k + j] = b < 0 ? -std::numeric_limits<float>::infinity()
+          : row_score(d, x + i * d, means + b * d, intrinsic + b * d, noise,
+                      lengths[i], Observation::Query, terms);
     }
   }
 }

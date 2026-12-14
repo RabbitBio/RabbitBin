@@ -45,10 +45,10 @@ earlier versions. They do not measure V6-QU.
   time order, using the maximum input weight for a conservative stopping
   bound. Equal times retain the original ascending word order. Larger
   sketch widths use the direct generator.
-* Reads outside the trimmed midpoint contribute their aligned bases to
-  one half directly. This reuses the count before NM correction. Reads near
-  the midpoint still traverse their CIGAR to measure both overlaps.
-* The marker scanner, composition projection, BAM reader and PMH computation
-  can overlap. V6-QU waits for marker features after depth splitting and
-  then performs one merge and recruitment pass. Use the full process
-  elapsed time when measuring a run.
+* The FASTA reader collects canonical 4-mer counts once per retained contig.
+  PMH and the composition projection share the large-contig counts. Only
+  `--export-fragment-depth` requests half-contig measurements from the BAM reader.
+* Marker scanning can overlap BAM reading and sketch construction. The
+  whole-contig projection can overlap graph scoring and clustering. V6-QU
+  waits for both after depth splitting. Measure elapsed time for the full
+  process to account for this overlap.

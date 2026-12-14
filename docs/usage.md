@@ -19,10 +19,9 @@ configured with `-DRABBITBIN_ENABLE_MAP=ON`.
 ## Coverage for V6-QU
 
 Each sample contributes an all-read channel and a MAPQ-filtered channel.
-The same BAM scan measures both halves of eligible long contigs. These
-measurements let RabbitBin calibrate recruitment against held-out fragments
-of the assembly. Binning requires sorted BAMs, including when marker hits
-are cached. A depth TSV can still be exported for use by other tools.
+Merging and recruitment use whole-contig measurements. Binning requires
+sorted BAMs, including when marker hits are cached. A depth TSV can still
+be exported for use by other tools.
 
 ## Generate a depth table
 
@@ -61,7 +60,7 @@ rabbitbin amber \
 | `--audit-graph-gold` | — | Audit production candidate and abundance-retained edges against CAMI gold without changing binning |
 | `--seed` | 42 | Random seed for binning. Use 0 for a time-based seed |
 | `--dual-depth` | 5 | MAPQ threshold for the second depth channel, from 1 to 255 |
-| `--export-fragment-depth` | — | File prefix for exporting half-contig depths |
+| `--export-fragment-depth` | — | Optional diagnostic prefix for half-contig depths. This export does not affect binning. |
 | `--split-max-k` | 6 | Maximum number of subclusters per depth split |
 | `--split-kmeans-restarts` | 10 | K-means initializations per k |
 | `--bin-fasta` | off | Write one FASTA file per bin |

@@ -165,11 +165,10 @@ void output_bins(BinMap &cls) {
         binnedSize1 += s1;
 
         if (noBinOut) continue;
-#pragma omp task firstprivate(outFile_cls, it, bin_id)
+#pragma omp task firstprivate(outFile_cls, it)
         {
           auto &cluster = it->second;
           std::sort(cluster.begin(), cluster.end());
-          size_t bases = 0;
           std::ofstream os(outFile_cls.c_str());
           if (!os) {
             cerr << "[Error!] Could not write to " << outFile_cls << "\n";
@@ -186,7 +185,6 @@ void output_bins(BinMap &cls) {
             } else {
               std::string_view seq = (*it2 < nobs) ? seqs[idx] : small_seqs[idx];
               printFasta(os, label, seq);
-              bases += (*it2 < nobs) ? seq_lens[idx] : small_seq_lens[idx];
             }
           }
           os.close();
@@ -194,11 +192,6 @@ void output_bins(BinMap &cls) {
             cerr << "[Error!] Failed to write to " << outFile_cls << "\n";
             exit(1);
           }
-          if (debug)
-#pragma omp critical(COUT)
-            cout << "Bin " << bin_id << " (" << bases << " bases in "
-                 << cluster.size() << " contigs) was saved to: "
-                 << outFile_cls << "\n";
         }
       }
 
