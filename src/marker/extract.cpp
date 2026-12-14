@@ -1,6 +1,5 @@
 // HMM sequence scores and marker groups. The input is the current assembly.
-// Use the same curated cutoffs, five-residue seeds and tie breaks as the
-// diagnostic implementation in scripts/marker/seed_markers.py.
+// Screen five-residue seeds and apply the curated cutoffs in the bundled profiles.
 #include "extract.h"
 #include "marker_scan.h"
 #include <boost/filesystem.hpp>

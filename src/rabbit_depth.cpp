@@ -1760,12 +1760,7 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
     }
     depthProfileMark("matrix_materialize");
     if (fragmentsOn) {
-      if (outCols->fragment_means) {
-        *outCols->fragment_means = std::move(fragmentMeans);
-        outCols->fragment_names->reserve(fragmentTids.size());
-        for (int t : fragmentTids)
-          outCols->fragment_names->emplace_back(header->target_name[t]);
-      } else {
+      if (!outCols->fragment_output_prefix.empty()) {
         const std::string prefix = outCols->fragment_output_prefix;
         std::ofstream nodes(prefix + ".depth.nodes.tsv");
         std::ofstream samples(prefix + ".depth.samples.tsv");
@@ -1784,6 +1779,12 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
                      fragmentMeans.size() * sizeof(float));
         nodes.flush(); samples.flush(); binary.flush();
         if (!nodes || !samples || !binary) throw std::runtime_error("fragment depth write failed");
+      }
+      if (outCols->fragment_means) {
+        *outCols->fragment_means = std::move(fragmentMeans);
+        outCols->fragment_names->reserve(fragmentTids.size());
+        for (int t : fragmentTids)
+          outCols->fragment_names->emplace_back(header->target_name[t]);
       }
       depthProfileMark("fragment_depth_output");
     }

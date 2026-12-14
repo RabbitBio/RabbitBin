@@ -1,6 +1,5 @@
 """Smoke-test an installed prefix without depending on the checkout cwd."""
 import argparse
-import csv
 import gzip
 import os
 from pathlib import Path
@@ -71,28 +70,24 @@ def main():
         compressed = work / "assembly space.fa.gz"
         with assembly.open("rb") as source, gzip.open(str(compressed), "wb") as dest:
             shutil.copyfileobj(source, dest)
-        common = ["--threads", "2", "--min-bin-size", "0", "--seed", "42"]
+        common = ["--threads", "2", "--unbinned", "--seed", "42"]
         run([binary, "bin", "--assembly", assembly, "--bam", bam,
              "--output", "bam-out"] + common)
         run([binary, "bin", "--assembly", compressed,
-             "--depth", data / "contigs_depth.txt", "--output", "gz-out"] + common)
+             "--bam", bam, "--output", "gz-out"] + common)
         env["RB_LABEL"] = "installed test"
         run([bindir / "run_rabbitbin.sh"] + common + [assembly, bam])
         outputs = [work / "bam-out.members.tsv", work / "gz-out.members.tsv"]
         outputs += list(work.glob("*.rabbitbin-*/out.members.tsv"))
-        if len(outputs) != 3 or any(len(p.read_text().splitlines()) != 2 for p in outputs):
-            raise AssertionError("missing or empty smoke-test binning output")
-        # TotalDepth is not comparable across these input routes: fused BAM
-        # adds coverage features, while the stored TSV has one coverage column.
-        # Check the actual membership and nonzero coverage, not byte identity.
-        sequence = assembly.read_text().splitlines()[0][1:].split()[0]
+        if len(outputs) != 3:
+            raise AssertionError("missing smoke-test binning output")
+        # The bundled 5.4 kb sequence is below the 20 kb merge floor.
         for path in outputs:
-            with path.open() as stream:
-                rows = list(csv.DictReader(stream, delimiter="\t"))
-            if {(r["BinNum"], r["SequenceName"]) for r in rows} != {("1", sequence)}:
-                raise AssertionError("incorrect smoke-test members: " + str(path))
-            if any(not float(r["TotalDepth"]) > 0 for r in rows):
-                raise AssertionError("missing coverage: " + str(path))
+            if path.read_text().splitlines() != ["BinNum\tSequenceName\tTotalDepth"]:
+                raise AssertionError("unexpected smoke-test membership: " + str(path))
+            unbinned = path.with_name(path.name.replace(".members.tsv", ".unbinned.fa"))
+            if not unbinned.read_text().startswith(">"):
+                raise AssertionError("missing unbinned sequence")
         print(version)
         print("installed BAM, gzip and wrapper smoke tests passed")
 

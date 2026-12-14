@@ -1,5 +1,0 @@
-faiss-cpu==1.15.1
-numpy==2.5.3
-pyhmmer==0.12.3
-scipy==1.18.1
-threadpoolctl==3.7.0

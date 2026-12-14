@@ -1,14 +1,12 @@
 // RabbitBin module: rb_output.cpp
 
 struct RbBinRows {
-  std::string members, snv;
-  double weighted = 0, pi = 0, snvkb = 0;
-  size_t bp = 0, count = 0;
+  std::string members;
+  double weighted = 0;
 };
 
-static void rb_format_bin_rows(const ContigVector &cluster, size_t id, bool do_snv,
-                               RbBinRows &row) {
-  std::ostringstream ss, snv_ss;
+static void rb_format_bin_rows(const ContigVector &cluster, size_t id, RbBinRows &row) {
+  std::ostringstream ss;
   for (auto c : cluster) {
     const bool large = c < nobs;
     const size_t idx = large ? c : c - nobs;
@@ -27,43 +25,11 @@ static void rb_format_bin_rows(const ContigVector &cluster, size_t id, bool do_s
       ss.unsetf(std::ios::fixed);
     }
     ss << "\n";
-
-    if (!do_snv || !large) continue;
-    const size_t S = num_depth_samples;
-    double pisum = 0.0;
-    uint32_t maxsnv = 0;
-    int ncov = 0;
-    for (size_t sample = 0; sample < S; ++sample) {
-      const size_t o = idx * S + sample;
-      if (o < g_snv_cov.size() && g_snv_cov[o] > 0) {
-        pisum += g_snv_pi[o];
-        ncov++;
-      }
-      if (o < g_snv_nsnv.size() && g_snv_nsnv[o] > maxsnv)
-        maxsnv = g_snv_nsnv[o];
-    }
-    const double meanpi = ncov ? pisum / ncov : 0.0;
-    const double snvkb = len ? (double)maxsnv / (double)len * 1000.0 : 0.0;
-    snv_ss << id << "\t" << sequence_name << "\t" << len << "\t"
-           << std::fixed << std::setprecision(5) << meanpi << "\t"
-           << maxsnv << "\t" << std::setprecision(3) << snvkb;
-    snv_ss << std::setprecision(5);
-    for (size_t sample = 0; sample < S; ++sample) {
-      const size_t o = idx * S + sample;
-      snv_ss << "\t" << ((o < g_snv_pi.size()) ? g_snv_pi[o] : 0.0f);
-    }
-    snv_ss << "\n";
-    snv_ss.unsetf(std::ios::fixed);
-    row.pi += meanpi * len;
-    row.snvkb += snvkb * len;
-    row.bp += len;
-    row.count++;
   }
   row.members = ss.str();
-  if (do_snv) row.snv = snv_ss.str();
 }
 
-void output_bins(BinMap &cls, bool ordered) {
+void output_bins(BinMap &cls) {
 #pragma omp parallel
   {
 #pragma omp single
@@ -91,38 +57,6 @@ void output_bins(BinMap &cls, bool ordered) {
       // BinNum.  Filled as bins are emitted below (feature #8).
       std::unordered_map<size_t, size_t> label2binid;
 
-      // ── Strain / SNV output (feature #5) ──────────────────────────────────
-      // Per-contig SNV vectors -> <prefix>.snv.tsv; per-bin strain heterogeneity
-      // -> <prefix>.strain.tsv.  Written inline so BinNum matches members.tsv
-      // exactly (same size/QC filters).  A bin whose length-weighted mean
-      // nucleotide diversity (pi) exceeds STRAIN_PI_THR is flagged multi-strain:
-      // composition+depth placed those contigs together but the reads carry
-      // intra-bin polymorphism that only strain-aware resolution can split.
-      const bool do_snv = g_strain_scan && !g_snv_pi.empty();
-      static const double STRAIN_PI_THR = 0.005;
-      // Stability certification (feature #6): per-large-contig assignment
-      // stability is in g_cert_*; written after the bin loop once every bin's
-      // output BinNum (label2binid) is known.
-      const bool do_cert = g_certify && !g_cert_prob.empty();
-      std::ofstream os_snv, os_strain;
-      if (do_snv) {
-        std::string snv_path = std::string(outFile) + ".snv.tsv";
-        std::string str_path = std::string(outFile) + ".strain.tsv";
-        os_snv.open(snv_path.c_str());
-        os_strain.open(str_path.c_str());
-        verbose_message("Writing per-contig SNV vectors to: %s\n", snv_path.c_str());
-        verbose_message("Writing per-bin strain heterogeneity to: %s\n", str_path.c_str());
-        os_snv << "BinNum\tContigName\tLength\tMeanPi\tMaxSNV\tSNVperKb";
-        for (int i = 0; i < (int)num_depth_samples; ++i)
-          os_snv << "\tPi_s" << (i + 1);
-        os_snv << "\n";
-        os_strain << "BinNum\tNumContigs\tTotalBp\tMeanPi\tMeanSNVperKb"
-                     "\tMultiStrain\tEstStrains";
-        for (int i = 0; i < (int)num_depth_samples; ++i)
-          os_strain << "\tMinorAbund_s" << (i + 1);
-        os_strain << "\n";
-      }
-
       // Optional CAMI bioboxes output (<prefix>.binning).
       std::ofstream os_bbx;
       if (g_write_bioboxes) {
@@ -135,7 +69,7 @@ void output_bins(BinMap &cls, bool ordered) {
 
       Distance binnedSize = 0, binnedSize1 = 0;
       std::vector<size_t> clsMap;
-      if (saveCls || g_emit_confidence || do_cert || outUnbinned)
+      if (saveCls || g_emit_confidence || outUnbinned)
         clsMap.resize(nobs + nobs1);
 
       // Determine the output IDs before distributing work. In particular,
@@ -148,10 +82,8 @@ void output_bins(BinMap &cls, bool ordered) {
       };
       std::vector<OutputBin> bins;
       bins.reserve(cls.size());
-      size_t next_label = 0;
-      for (auto entry = cls.begin(); entry != cls.end(); ++entry) {
-        // The marker selector publishes dense IDs in selection order.
-        const auto it = ordered ? cls.find(int(next_label++)) : entry;
+      for (size_t id = 0; id < cls.size(); ++id) {
+        const auto it = cls.find(int(id));
         size_t s = 0, s1 = 0;
         for (auto c : it->second) {
           if (c < nobs) s += seq_lens[c];
@@ -161,13 +93,12 @@ void output_bins(BinMap &cls, bool ordered) {
         double comp = 0, cont = 0;
         if (do_qc) rb_bin_qc(it->second, comp, cont);
         const bool is_hq = do_qc && comp > g_hq_comp && cont < g_hq_cont;
-        if (g_keep_hq_only && !is_hq) continue;
         bins.push_back({it, s, s1, comp, cont, is_hq});
       }
 
       // Format independent bins in parallel, preserving the original order of
       // additions within a bin. Bound the number of buffered bins and flush
-      // them in output order, including when SNV rows are requested.
+      // them in output order.
       const size_t window = 4 * omp_get_num_threads();
       std::vector<RbBinRows> rows;
       for (size_t b = 0; b < bins.size(); ++b) {
@@ -181,7 +112,7 @@ void output_bins(BinMap &cls, bool ordered) {
               auto &row = rows[k];
               const size_t id = b + k + 1;
               const auto &cluster = bins[b + k].it->second;
-              rb_format_bin_rows(cluster, id, do_snv, row);
+              rb_format_bin_rows(cluster, id, row);
             }
           }
         }
@@ -200,39 +131,13 @@ void output_bins(BinMap &cls, bool ordered) {
           const auto &cluster = it->second;
           const int taxid = do_tax ? rb_bin_taxon(cluster) : -1;
           os_members << row.members;
-          // Strain / SNV (feature #5): the bin passed the size/QC filters, so
-          // emit its per-contig SNV rows + one strain-summary row under this
-          // (now final) BinNum.
-          if (do_snv) {
-            os_snv << row.snv;
-            double meanpi = row.bp ? row.pi / (double)row.bp : 0.0;
-            double meankb = row.bp ? row.snvkb / (double)row.bp : 0.0;
-            // Linkage-based strain count + dominant minor-strain abundance.
-            std::vector<double> minorAbund;
-            int estStrains = estimate_bin_strains(it->second, minorAbund);
-            bool multi = (estStrains > 1) || (meanpi >= STRAIN_PI_THR);
-            os_strain << bin_id << "\t" << row.count << "\t" << row.bp << "\t"
-                      << std::fixed << std::setprecision(5) << meanpi << "\t"
-                      << std::setprecision(3) << meankb << "\t"
-                      << (multi ? "Y" : "N") << "\t"
-                      << estStrains;
-            os_strain << std::setprecision(4);
-            for (int i = 0; i < (int)num_depth_samples; ++i)
-              os_strain << "\t"
-                        << ((estStrains > 1 && i < (int)minorAbund.size())
-                                ? minorAbund[i] : 0.0);
-            os_strain << "\n";
-            os_strain.unsetf(std::ios::fixed);
-          }
           if (!clsMap.empty()) {
             for (auto c : cluster) {
               assert(c < clsMap.size());
               clsMap[c] = kk + 1;
             }
           }
-          // Map raw cluster label -> sequential output BinNum for the soft
-          // assignment file (feature #8) and stability certification (feature #6).
-          if (g_emit_confidence || do_cert) label2binid[kk] = bin_id;
+          if (g_emit_confidence) label2binid[kk] = bin_id;
           if (g_write_bioboxes) {
             for (auto c : cluster) {
               auto idx = (c < nobs) ? c : c - nobs;
@@ -275,25 +180,7 @@ void output_bins(BinMap &cls, bool ordered) {
           for (auto it2 = cluster.begin(); it2 != cluster.end(); ++it2) {
             auto idx = (*it2 < nobs) ? *it2 : *it2 - nobs;
             const string &n = (*it2 < nobs) ? contig_names[idx] : small_contig_names[idx];
-            std::stringstream labelss;
-            labelss << n;
-            if (depth_file.length()) {
-              labelss << " total_depth=";
-              double total = 0.0;
-              for (auto i = 0; i < (int)num_depth_samples; i++)
-                total += (*it2 < nobs) ? depth_matrix(idx, i) : small_depth_matrix(idx, i);
-              labelss << std::fixed << std::setprecision(2) << total;
-              if (!noSampleDepths) {
-                labelss << " sample_depths" << std::fixed << std::setprecision(1);
-                for (auto i = 0; i < (int)num_depth_samples; i++) {
-                  labelss << (i == 0 ? "=" : ",");
-                  auto d = (*it2 < nobs) ? depth_matrix(idx, i) : small_depth_matrix(idx, i);
-                  if (d >= 0.1) labelss << d;
-                  else          labelss << "0";
-                }
-              }
-            }
-            std::string label = labelss.str();
+            const auto &label = n;
             if (onlyLabel) {
               os << label << line_delim;
             } else {
@@ -381,13 +268,6 @@ void output_bins(BinMap &cls, bool ordered) {
             cerr << "[Warn] could not write confidence file " << path << "\n";
           }
         }
-      }
-
-      // ── Stability-aware MAG certification output (feature #6) ─────────────
-      // Implemented in impl/rb_certify.cpp; BinNum numbering is final here.
-      if (do_cert) {
-#pragma omp task firstprivate(label2binid)
-        rb_write_certification(label2binid, clsMap);
       }
 
       if (outUnbinned) {

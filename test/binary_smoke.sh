@@ -19,12 +19,12 @@ gzip -c 'assembly space.fa' > 'assembly space.fa.gz'
 "$package/bin/rabbitbin" bin --assembly 'assembly space.fa' --bam 'sample one.bam' \
   --output bam --min-bin-size 0 --threads 2 --seed 42
 "$package/bin/rabbitbin" bin --assembly 'assembly space.fa.gz' \
-  --depth "$package/test/contigs_depth.txt" --output gz --min-bin-size 0 --threads 2 --seed 42
+  --bam 'sample one.bam' --output gz --min-bin-size 0 --threads 2 --seed 42
 RB_LABEL='binary test' "$package/bin/run_rabbitbin.sh" \
   --min-bin-size 0 --threads 2 --seed 42 'assembly space.fa' 'sample one.bam'
 for members in bam.members.tsv gz.members.tsv ./*.rabbitbin-*/out.members.tsv; do
-  test "$(wc -l < "$members")" -eq 2
-  awk -F '\t' 'NR==2 {if ($1 != 1 || $NF <= 0) exit 1}' "$members"
+  test "$(wc -l < "$members")" -eq 1
+  grep -F $'BinNum\tSequenceName\tTotalDepth' "$members"
 done
 bash "$package/test/marker_smoke.sh" "$package/bin/rabbitbin"
 printf 'Binary smoke tests passed: %s\n' "$work"

@@ -4,9 +4,6 @@ set(CTEST_OUTPUT_ON_FAILURE 1)
 add_executable(test_silhouette test_silhouette.cpp)
 add_test(NAME test_silhouette COMMAND test_silhouette)
 
-add_executable(test_recruitment test_recruitment.cpp)
-add_test(NAME test_recruitment COMMAND test_recruitment)
-
 add_executable(test_abundance_filter test_abundance_filter.cpp)
 add_test(NAME test_abundance_filter COMMAND test_abundance_filter)
 
@@ -29,11 +26,6 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME test_cpu_affinity COMMAND ${Python3_EXECUTABLE}
              ${CMAKE_CURRENT_SOURCE_DIR}/test_cpu_affinity.py $<TARGET_FILE:rabbitbin>)
   endif()
-  add_test(NAME test_candidates
-           COMMAND ${Python3_EXECUTABLE}
-                   ${CMAKE_CURRENT_SOURCE_DIR}/test_candidates.py
-                   ${CMAKE_BINARY_DIR}/src/rabbitbin
-                   ${CMAKE_BINARY_DIR}/test-candidates)
   add_test(NAME test_coverage_edges
            COMMAND ${Python3_EXECUTABLE}
                    ${CMAKE_CURRENT_SOURCE_DIR}/test_coverage_edges.py
@@ -91,17 +83,8 @@ add_test(NAME test_depths_malformed_softclip_only
 
 file(MAKE_DIRECTORY  ${CMAKE_BINARY_DIR}/test-each)
 add_test(NAME test_rabbitbin
-         COMMAND ${CMAKE_BINARY_DIR}/src/rabbitbin --min-bin-size 0 --assembly ${CMAKE_CURRENT_SOURCE_DIR}/contigs.fa --depth contigs_depth.txt --output rabbitbin/contigs_bins -v
+         COMMAND ${CMAKE_BINARY_DIR}/src/rabbitbin --min-bin-size 0 --assembly ${CMAKE_CURRENT_SOURCE_DIR}/contigs.fa --bam ${CMAKE_CURRENT_SOURCE_DIR}/contigs-1000.fastq.bam --threads 2 --output rabbitbin/contigs_bins -v
          WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/test-each
-        )
-set_tests_properties(test_depths PROPERTIES FIXTURES_SETUP contig_depth)
-set_tests_properties(test_rabbitbin PROPERTIES FIXTURES_REQUIRED contig_depth)
-
-add_test(NAME test_min_bin_size_strict
-         COMMAND ${CMAKE_COMMAND}
-                 -DRABBITBIN=${CMAKE_BINARY_DIR}/src/rabbitbin
-                 -DWORK_DIR=${CMAKE_BINARY_DIR}/test-min-bin-size
-                 -P ${CMAKE_CURRENT_SOURCE_DIR}/test_min_bin_size.cmake
         )
 
 file(COPY ${CMAKE_SOURCE_DIR}/run_rabbitbin.sh DESTINATION ${CMAKE_BINARY_DIR}/src)
@@ -130,13 +113,11 @@ add_test(NAME test_version_metadata
                  "-DWORK_DIR=${CMAKE_BINARY_DIR}/test-version-metadata"
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/test_version_metadata.cmake)
 
-if(TARGET rb_marker)
-  add_executable(test_marker_model test_marker_model.cpp)
-  target_link_libraries(test_marker_model PRIVATE rb_marker)
-  add_test(NAME test_marker_model COMMAND test_marker_model)
-  add_test(NAME test_marker_installation
-           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/marker_smoke.sh $<TARGET_FILE:rabbitbin>)
-endif()
+add_executable(test_marker_model test_marker_model.cpp)
+target_link_libraries(test_marker_model PRIVATE rb_marker)
+add_test(NAME test_marker_model COMMAND test_marker_model)
+add_test(NAME test_marker_installation
+         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/marker_smoke.sh $<TARGET_FILE:rabbitbin>)
 
 add_executable(test_pmh_table test_pmh_table.cpp ../src/probmh.cpp)
 add_test(NAME test_pmh_table COMMAND test_pmh_table)

@@ -3,6 +3,7 @@
 #include "src/marker/nearest_screen.h"
 #include <algorithm>
 #include <random>
+#include <numeric>
 #include "src/impl/rb_tasks.h"
 #include "scripts/marker/kernels.h"
 #include "scripts/marker/marker_scan.h"
@@ -69,62 +70,47 @@ static void check_shared_workers() {
 
 static void check_moments(int d) {
   const int n = 353, k = 13;
-  std::vector<float> x(n*d), w(n), probs;
+  std::vector<float> x(n*d), w(n);
   std::vector<double> noise(n);
-  Labels ptr{0}, cols;
+  Labels labels(n);
   for (int i = 0; i < n; ++i) {
     for (int q = 0; q < d; ++q) x[i*d+q] = float((i+q) % 19) / 29;
     w[i] = (i % 11) * .11f;
     noise[i] = 3. / (i + 1);
-    for (int j = 0; j < i % 6; ++j) {
-      cols.push_back((2*i+j) % (k-1));
-      probs.push_back(i % 17 == 0 ? std::numeric_limits<float>::denorm_min() : .07f * (j+1));
-    }
-    ptr.push_back(cols.size());
+    labels[i] = i % 6 ? (2*i) % (k-1) : -1;
   }
   // Compare with the original scalar, row-ordered sum. In particular the
   // final partial vector must neither read nor write the following bin.
-  auto moments = [&](int threads, bool split = false) {
+  auto moments = [&](int threads) {
     std::vector<float> mass(k), sums(k*d), squares(k*d), occ(k);
     std::vector<double> measured(k);
     if (!threads) {
-      for (int i = 0; i < n; ++i)
-        for (int j = ptr[i]; j < ptr[i+1]; ++j) {
-          const int b = cols[j];
-          const float weight = probs[j] * w[i];
-          mass[b] += weight;
-          occ[b] += probs[j];
-          volatile double weighted = double(weight) * noise[i];
-          measured[b] += weighted;
-          for (int q = 0; q < d; ++q) {
-            const float v = x[i*d+q];
-            volatile float first = weight * v, second = weight * (v * v);
-            sums[b*d+q] += first;
-            squares[b*d+q] += second;
-          }
+      for (int i = 0; i < n; ++i) {
+        const int b = labels[i];
+        if (b < 0) continue;
+        const float weight = w[i];
+        mass[b] += weight;
+        occ[b] += 1.f;
+        volatile double weighted = double(weight) * noise[i];
+        measured[b] += weighted;
+        for (int q = 0; q < d; ++q) {
+          const float v = x[i*d+q];
+          volatile float first = weight * v, second = weight * (v * v);
+          sums[b*d+q] += first;
+          squares[b*d+q] += second;
         }
-    } else if (split) {
-      std::vector<RbSoftSlice> parts;
-      std::vector<Labels> offsets;
-      for (int i = 0; i < n; i += 51) {
-        int count = std::min(51, n-i);
-        offsets.emplace_back(ptr.begin()+i, ptr.begin()+i+count+1);
-        for (auto &value : offsets.back()) value -= ptr[i];
-        parts.push_back({i, count, offsets.back().data(), cols.data()+ptr[i], probs.data()+ptr[i]});
       }
-      rb_soft_slices(d, k, x.data(), parts.data(), parts.size(), w.data(), noise.data(), threads,
-                     mass.data(), sums.data(), squares.data(), measured.data(), occ.data());
     } else {
-      rb_soft_moments(n, d, k, x.data(), ptr.data(), cols.data(), probs.data(), w.data(),
-                      noise.data(), threads, mass.data(), sums.data(), squares.data(),
-                      measured.data(), occ.data());
+      CoreRows index(n, k, labels.data(), threads);
+      core_moments(index, d, x.data(), w.data(), noise.data(), threads,
+                   mass.data(), sums.data(), squares.data(), measured.data(), occ.data());
     }
     return std::make_tuple(mass, sums, squares, measured, occ);
   };
   const auto reference = moments(0);
   for (int threads : {1, 3, 8})
-    if (moments(threads) != reference || moments(threads, true) != reference)
-      throw std::runtime_error("sparse moment sum or accumulation order changed");
+    if (moments(threads) != reference)
+      throw std::runtime_error("core moment sum or accumulation order changed");
 }
 
 static void check_hard_moments() {
@@ -140,7 +126,8 @@ static void check_hard_moments() {
   auto moments = [&](int threads) {
     std::vector<double> mass(k), sums(k*d), squares(k*d);
     if (threads) {
-      rb_hard_moments(n, d, k, x.data(), labels.data(), w.data(), threads,
+      CoreRows index(n, k, labels.data(), threads);
+      calibration_moments(index, d, x.data(), w.data(), threads,
                       mass.data(), sums.data(), squares.data());
     } else {
       for (int i = 0; i < n; ++i) {
@@ -198,58 +185,6 @@ static void check_composition() {
     throw std::runtime_error("composition counts lost precision or row order");
 }
 
-static void check_selection() {
-  // Identical candidates tie on every key except source. After removing
-  // the winner's rows, the overlapping bin is exactly at the size floor.
-  const int n = 5;
-  Labels labels{0, 0, -1, -1, 2, 1, 1, -1, -1, -1, -1, 0, 0, 0, -1};
-  const int32_t *parts[] = {labels.data(), labels.data() + n, labels.data() + 2 * n};
-  std::vector<uint64_t> lengths(n, 100000);
-  std::vector<uint8_t> dense(n * 120), groups;
-  std::vector<size_t> offsets{0};
-  for (int i = 0; i < n; ++i) {
-    // The third partition starts with duplicated groups on rows 1 and 2.
-    for (int j = 0; j < 12; ++j) {
-      int group = (i == 2 ? 1 : i) * 12 + j;
-      dense[i * 120 + group] = 1;
-      groups.push_back(group);
-    }
-    offsets.push_back(groups.size());
-  }
-  for (int workers : {0, 1, 2, 7}) {
-    Labels result(n, -1), source(n, -1);
-    int count = -1;
-    int accepted = workers
-        ? rb_select_sparse(n, 3, parts, lengths.data(), offsets.data(), groups.data(),
-                           200000, result.data(), source.data(), &count, workers)
-        : rb_select(n, 3, labels.data(), lengths.data(), dense.data(), 200000,
-                    result.data(), source.data(), &count);
-    if (count != 3 || accepted != 2 || result != Labels{0, 0, 1, 1, -1} ||
-        source[0] != 0 || source[1] != 2)
-      throw std::runtime_error("candidate ownership or priority changed");
-  }
-
-  // Exercise the packed owner rows with missing labels and a filtered bin.
-  const int large = 100000;
-  Labels padded(3 * large, -1), result(large, -1), source(large, -1);
-  const int32_t *rows[3];
-  for (int p = 0; p < 3; ++p) {
-    std::copy_n(parts[p], n, padded.data() + p * large);
-    rows[p] = padded.data() + p * large;
-  }
-  lengths.resize(large, 1);
-  offsets.resize(large + 1, groups.size());
-  int count = -1;
-  int accepted = rb_select_sparse(large, 3, rows, lengths.data(), offsets.data(),
-                                  groups.data(), 200000, result.data(), source.data(),
-                                  &count, 4);
-  Labels expected(large, -1);
-  expected[0] = expected[1] = 0;
-  expected[2] = expected[3] = 1;
-  if (count != 3 || accepted != 2 || result != expected || source[0] != 0 || source[1] != 2)
-    throw std::runtime_error("packed candidate owners changed selection");
-}
-
 static Model example() {
   Model m{};
   m.d = 34;
@@ -272,9 +207,48 @@ static Model example() {
   return m;
 }
 
-// Force both the dense and the indexed query path to process a second
-// batch. Its short final group starts with a different parity for indexed
-// queries, and includes an assigned row that must never be overwritten.
+// A higher-numbered cluster has a one-way neighbour. Seven nearer clusters
+// fill the smaller ID's list, but conflict with both endpoints.
+static void check_neighbour_union() {
+  Model m = example();
+  Labels split{0, 1, 2, 3, 4, 5, 6, 7, 8, -1};
+  for (int i = 0; i < m.n; ++i) {
+    float pos = i == 0 ? 0.f : i == 8 ? .05f : -.01f;
+    std::fill_n(m.x.data() + i * m.d, m.d, pos);
+    if (i != 8) m.marker_groups.push_back(0);
+    if (i != 0) m.marker_groups.push_back(1);
+    m.marker_offsets[i + 1] = m.marker_groups.size();
+  }
+  auto expected = split;
+  expected[8] = 0;
+  for (int threads : {1, 3})
+    if (merge(m, split, threads) != expected)
+      throw std::runtime_error("one-way neighbour omitted or marker conflict ignored");
+}
+
+static void check_quality_guard() {
+  Model m = example();
+  const Labels cores{0, 1, 0, 1, 0, 1, 0, 1, -1, -1};
+  // Row 8 duplicates a marker of core 0. Row 9 improves core 1.
+  m.marker_groups = {0, 0, 1};
+  m.marker_offsets = {0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 3};
+  auto expected = cores;
+  expected[9] = 1;
+  if (recruit(m, cores, 200000, 3) != expected)
+    throw std::runtime_error("quality guard must be independent for each core");
+  // Both proposals now target core 0. Reject the entire batch, including
+  // the complementary row, and leave the original members untouched.
+  std::fill_n(m.x.data() + 9 * m.d, m.d, 0.f);
+  if (recruit(m, cores, 200000, 1) != cores)
+    throw std::runtime_error("quality guard must reject the whole batch");
+  m.marker_groups[1] = 2;
+  expected[8] = expected[9] = 0;
+  if (recruit(m, cores, 200000, 3) != expected)
+    throw std::runtime_error("complementary markers should preserve additions");
+}
+
+// Exercise multiple query tiles, a partial final group, and an assigned
+// row at the end of the input that must never be overwritten.
 static void check_batch_boundary() {
   Model m = example();
   m.n = (1 << 18) + 23;
@@ -284,14 +258,13 @@ static void check_batch_boundary() {
   m.hard_weights.resize(m.n, 20.);
   m.measurements.resize(m.n, .05);
   m.marker_offsets.resize(m.n + 1, 0);
-  Labels expected(m.n), seeds(m.n, -1), recruited;
+  Labels expected(m.n), seeds(m.n, -1);
   for (int i = 0; i < m.n; ++i) {
     expected[i] = i % 2;
     std::fill_n(m.x.data() + size_t(i) * m.d, m.d, expected[i] * 3.f);
     if (i < 9 || i == m.n - 1) seeds[i] = expected[i];
   }
-  if (fit(m, seeds, 200000, 3, &recruited) != expected || recruited != expected ||
-      fit(m, seeds, 200000, 3, nullptr) != expected)
+  if (recruit(m, seeds, 200000, 3) != expected)
     throw std::runtime_error("marker assignment changed across a batch boundary");
 }
 
@@ -303,8 +276,11 @@ static void check_compact_scores(Model m) {
     ids.insert(ids.end(), {i % 2, -1, 1 - i % 2});
   }
   std::vector<float> variance(2 * m.d, .5f), full(ids.size());
-  rb_score(m.n, m.d, width, m.x.data(), m.lengths.data(), ids.data(), m.x.data(),
-           variance.data(), m.noise.data(), 1, 1, 1, full.data());
+  Labels all(m.n);
+  std::iota(all.begin(), all.end(), 0);
+  std::vector<double> terms(m.d);
+  rb_score_block(m.n, m.d, width, all.data(), m.x.data(), m.lengths.data(), ids.data(),
+                 m.x.data(), variance.data(), m.noise.data(), terms.data(), full.data());
   Labels rows{7, 0, 4, 9, 1}, compact_ids;
   std::vector<float> expected;
   for (int i : rows) {
@@ -312,9 +288,9 @@ static void check_compact_scores(Model m) {
     expected.insert(expected.end(), &full[i * width], &full[i * width] + width);
   }
   std::vector<float> actual(expected.size());
-  rb_score_rows(rows.size(), m.d, width, rows.data(), m.x.data(), m.lengths.data(),
+  rb_score_block(rows.size(), m.d, width, rows.data(), m.x.data(), m.lengths.data(),
                 compact_ids.data(), m.x.data(), variance.data(), m.noise.data(),
-                1, 1, 3, actual.data());
+                terms.data(), actual.data());
   if (actual != expected) throw std::runtime_error("compact marker scores changed");
 }
 
@@ -394,7 +370,8 @@ int main() {
   for (int d : {1, 7, 16, 17, 32, 33, 48, 49, 55, 64, 65, 119}) check_moments(d);
   check_hard_moments();
   check_composition();
-  check_selection();
+  check_neighbour_union();
+  check_quality_guard();
   Model m = example();
   check_compact_scores(m);
   check_batch_boundary();
@@ -403,14 +380,10 @@ int main() {
   Labels rejected(m.n, -1);
   if (compact(cores, m, 200000) != cores || compact(cores, m, 200001) != rejected)
     throw std::runtime_error("inclusive size threshold failed");
-  if (compact(cores, m, 200000, true) != cores)
-    throw std::runtime_error("candidate IDs changed");
   for (int threads : {1, 3}) {
-    Labels extra;
-    if (fit(m, cores, 200000, threads, &extra) != expected || extra != expected ||
-        fit(m, cores, 200000, threads, nullptr) != expected)
+    if (recruit(m, cores, 200000, threads) != expected)
       throw std::runtime_error("recruitment mismatch");
-    if (fit(m, rejected, 200000, threads, &extra) != rejected || extra != rejected)
+    if (recruit(m, rejected, 200000, threads) != rejected)
       throw std::runtime_error("empty model gained assignments");
   }
   Labels split{0, 1, 0, 1, 2, 1, 2, 1, -1, -1};

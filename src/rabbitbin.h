@@ -115,20 +115,10 @@ static bool debug = false;
 // FASTA (which then keeps sequences in RAM).
 static bool noBinOut = true;
 static bool binFastaWanted = false;   // set by --bin-fasta → noBinOut = false
-static bool noSampleDepths = false;
 static Distance mergeSamplesCosign = 1.0;
 static size_t min_bin_bp = 200000;
 static size_t minContig = 2500; // minimum contig size for binning
 static std::string inFile;
-static std::string depth_file;
-// Cache mode (Priority 2): --save-cache writes the post-graph state to disk
-// after the expensive feature construction (parse/sketch/depth/graph) and then
-// continues normally; --load-cache skips all of that and re-runs only the cheap
-// tail (edgeScore -> incidence -> label propagation -> split -> recruit ->
-// output) so parameter sweeps (min-bin-size, split-silhouette, min-edge-score,
-// etc.) cost seconds instead of a full rebuild.
-static std::string cache_save_file;
-static std::string cache_load_file;
 #ifdef RABBITBIN_FUSE
 // Fused build only: compute depth in-process from sorted BAMs (no temp file) so
 // BAM decompression overlaps the FASTA/sketch pass. These mirror the
@@ -140,30 +130,18 @@ static int fuse_min_contig_len = 1;
 static double fuse_min_contig_depth = 0.0;
 static int fuse_max_edge = 75;
 // Dual coverage: also derive a unique-read (MAPQ>=this) depth block in the same
-// BAM scan and use it as extra abundance dimensions. Default ON (5); 0 disables.
+// BAM scan and use it as extra abundance dimensions. Default MAPQ threshold is 5.
 static int fuse_dual_depth = 5;
 #endif
-static bool cvExt;
 static bool fullHeader = false;
 static std::string outFile;
 static bool onlyLabel = false;
-static bool no_recruit = false;
-// --no_gold: label-free multi-resolution mode. Builds the similarity graph once,
-// runs label propagation under several α / edge_power settings, and selects the
-// partition with the highest (gold-standard-free) modularity on the fixed
-// composition graph. Lets RabbitBin auto-tune binning resolution without any
-// ground truth. Default OFF — the single-resolution production path is unchanged.
-static bool no_gold = false;
 static size_t min_small_contig =
     1000;          // minimum contig size for small contig binning
 static size_t numThreads = 0;
 // Neutral point of two equal-weight Fisher supports: A2(tau) = A1(tau),
 // i.e. (1-tau) * (1-2*log(1-tau)) = 1, with 0 < tau < 1.
-// The CLI takes percentages; rb_cmd_bin normalizes min_edge_weight once.
-static constexpr double DEFAULT_MIN_EDGE_WEIGHT = 0.7153318629591614;
-static Similarity min_edge_weight = 100.0 * DEFAULT_MIN_EDGE_WEIGHT;
-static Distance minCV = 1.0;
-static Distance minCVSum = 1;
+static constexpr double min_edge_weight = 0.7153318629591614;
 static bool saveCls = false;
 static bool outUnbinned = false;
 static size_t min_sample = 3;
@@ -220,12 +198,8 @@ static size_t num_depth_samples = 0;
 static unsigned long long seed = 0;
 
 static size_t countLines(const char *f);
-static size_t ncols(std::ifstream &is, int skip);
-static size_t ncols(const char *f, int skip);
 
-static double cal_depth_dist(size_t r1, size_t r2, size_t i, bool &nz);
 
-static std::istream &safeGetline(std::istream &is, std::string &t);
 
 static timeval t1;
 
@@ -428,49 +402,19 @@ struct CompareEdge {
 };
 
 void promote_singleton_bins(BinMap &cls, size_t minimum = min_bin_bp);
-void output_bins(BinMap &cls, bool ordered = false);
-// Cache mode I/O (impl/rb_cache.cpp). rb_write_cache snapshots the post-graph
-// state; rb_load_cache restores it into the globals + the graph staging arrays.
-bool rb_write_cache(const std::string &path, const Graph &g, bool has_depth);
-bool rb_load_cache(const std::string &path);
+void output_bins(BinMap &cls);
 
-// ── QC-guided auto-selection / ensemble (impl/rb_qc.cpp) ───────────────────
-static bool g_auto_select = false;         // --auto: pick config by SCG quality
-static bool g_ensemble = false;            // --ensemble: consensus across configs
-static std::string g_markers_file;         // --markers: contig->marker map
-static std::vector<std::vector<int>> g_contig_marker_ids;  // [nobs] markers per large contig
-static long g_marker_set_size = 0;         // total markers in the set (G)
-// Load the contig->marker map and project it onto the large-contig index space
-// (matches contig_names[0..nobs)). Fills g_contig_marker_ids + g_marker_set_size.
-bool rb_load_markers_for_contigs(const std::string &path);
-// Score a large-contig membership by single-copy-gene quality: count bins with
-// completeness > comp_thr% and contamination < cont_thr%; sum_comp accumulates
-// completeness over scored bins (tie-break). `binned[i]` gates contig i.
-void rb_qc_score_membership(const std::vector<size_t> &mem,
-                            const std::vector<char> &binned,
-                            double comp_thr, double cont_thr,
-                            long &near_complete, double &sum_comp);
-// Greedy consensus across all swept partitions: rank every (config,cluster) by
-// SCG quality and keep the best non-overlapping bins. Writes a fresh per-contig
-// membership (accepted bins share an id; leftovers get unique ids).
-void rb_qc_ensemble(const std::vector<std::vector<size_t>> &mems_all,
-                    const Graph &g, std::vector<size_t> &out_membership);
-
-// ── Output-time annotation / purification / taxonomy / presets ─────────────
+// Optional output annotations never affect bin membership.
+static std::string g_markers_file;
+static long g_marker_set_size = 0;
 static bool g_qc_annotate = false;         // --qc: completeness/contamination in bins.tsv
-static bool g_keep_hq_only = false;        // --keep-hq-only: drop sub-HQ bins
 static bool g_write_bioboxes = false;      // --bioboxes: also write <prefix>.binning
-static bool g_purify = false;              // --purify: SCG contamination removal
-static bool g_autotune = false;            // --autotune: SCG-driven multi-param search
-static double g_autotune_best_sil = 0.70;  // best split-silhouette found by --autotune
 static std::string g_taxonomy_file;        // --taxonomy: contig->lineage map
 static bool g_long_read = false;           // --long-read: long-read coverage preset
-static std::string g_reference_file;       // --reference: CRAM reference FASTA
-static std::string g_resolutions;          // --resolutions: e.g. "strict,relaxed"
 static double g_hq_comp = 90.0, g_hq_cont = 5.0;   // MIMAG HQ thresholds (%)
 static double g_mq_comp = 50.0, g_mq_cont = 10.0;  // MIMAG MQ thresholds (%)
 
-// Unified (large+small) per-contig marker map for output-time QC/purify; index
+// Unified (large+small) per-contig marker map for output-time QC; index
 // space matches BinMap entries (large: i<nobs; small: j+nobs).
 static std::vector<std::vector<int>> g_allcontig_markers;
 static std::vector<int> g_contig_taxon;            // unified index -> taxon id (-1=none)
@@ -482,9 +426,6 @@ bool rb_load_taxonomy_unified();           // fill g_contig_taxon + g_taxon_name
 void rb_bin_qc(const ContigVector &contigs, double &comp, double &cont);
 // Per-bin length-weighted majority lineage id (-1 if unknown).
 int  rb_bin_taxon(const ContigVector &contigs);
-// SCG-contamination-aware purification: drop depth-outlier contigs that carry
-// duplicated single-copy markers. Operates on cls in place.
-void rb_purify_bins(BinMap &cls);
 double cal_depth_corr(size_t r1, size_t r2, bool second_is_small = false);
 // bool is_small = false, bool is_centroid = false);
 

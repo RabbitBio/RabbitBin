@@ -25,7 +25,7 @@ static int rb_validate_pmh_neighbourhoods(const std::string &gold_path,
                                           const std::string &report_path,
                                           size_t requested_queries,
                                           size_t requested_top) {
-  if (!g_pmh_mode || (g_win16.empty() && g_win_flat.empty())) {
+  if ((g_win16.empty() && g_win_flat.empty())) {
     cerr << "[Error!] --validate-pmh-gold requires the PMH winner representation\n";
     return 1;
   }

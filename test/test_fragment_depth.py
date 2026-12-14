@@ -15,7 +15,7 @@ def main():
     work = Path(sys.argv[2]).resolve()
     work.mkdir(parents=True, exist_ok=True)
     rng = random.Random(42)
-    refs = [(f"c{i}", (1999, 2000, 2001, 2499, 2500, 5001)[i % 6]) for i in range(30)]
+    refs = [(f"c{i}", (2499, 2500, 4999, 5000, 5001, 5100)[i % 6]) for i in range(30)]
     fa = work / "assembly.fa"
     with fa.open("w") as f:
         for name, length in refs:
@@ -77,7 +77,6 @@ def main():
         ("base", 4, 17, False),
         ("one", 1, 1, True),
         ("many", 4, 17, True),
-        ("limited", 4, 17, True),
         ("fallback", 4, 4096, True),
     ):
         prefix = work / label
@@ -107,10 +106,6 @@ def main():
         ]
         if export:
             cmd.extend(("--export-fragment-depth", str(prefix)))
-        if label == "limited":
-            budget = work / "budget.txt"
-            budget.write_text("2\n")
-            cmd.extend(("--phase-thread-budget-file", str(budget)))
         with Path(str(prefix) + ".log").open("w") as log:
             subprocess.run(
                 cmd, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120
@@ -129,7 +124,7 @@ def main():
         with Path(str(prefix) + ".depth.samples.tsv").open() as f:
             samples = list(csv.DictReader(f, delimiter="\t"))
         assert {row["contig"] for row in nodes} == {
-            name for name, length in refs if length // 2 >= 1000
+            name for name, length in refs if length // 2 >= 2500
         }
         indices = {row["contig"]: i for i, row in enumerate(nodes)}
         counts = [0] * (len(nodes) * 2 * 6)

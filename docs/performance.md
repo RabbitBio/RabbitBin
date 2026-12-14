@@ -37,28 +37,18 @@ Measured results, cache conditions and equivalence checks are documented in
 
 ## Native marker execution
 
-See the [paired cold-input results and reproduction command](marker-performance.md)
-for elapsed time, CPU cost, memory and accuracy with and without markers.
+The [historical cold-input measurements](marker-performance.md) cover
+earlier versions. They do not measure V6-QU.
 
 * Four-base PMH sketches up to 2,048 registers share a table generated from
   the configured width and seed. Each register checks possible arrivals in
   time order, using the maximum input weight for a conservative stopping
-  bound. Equal times retain the original ascending word order. Other word
-  sizes and inverted-index requests keep the direct generator.
+  bound. Equal times retain the original ascending word order. Larger
+  sketch widths use the direct generator.
 * Reads outside the trimmed midpoint contribute their aligned bases to
   one half directly. This reuses the count before NM correction. Reads near
   the midpoint still traverse their CIGAR to measure both overlaps.
-* With a sufficient thread budget, the three alternative graph resolutions
-  run alongside the ordered native sweep. They share sorted adjacency and
-  unrounded coverage weights. Each sweep has its own compact arc array,
-  label history and split state. The serial path remains available with
-  small thread counts and nonstandard graph options.
-* On supported x86 processors the executable selects AVX2 routines at
-  runtime for Lloyd assignments and tiled recruitment. The default build
-  also contains scalar fallback code. The ordered sweep keeps its update
-  order within each resolution.
-* Marker table loading and marker-constrained merging overlap statistical
-  fitting. Selection uses a flat ownership table and sparse marker columns.
-  `RB_TIMING=1` includes the split, candidate and native refinement stages.
-  The marker log's `wait` measures time blocked on the hit table at selection.
-  A zero value can coincide with extra CPU use and longer end-to-end time.
+* The marker scanner, composition projection, BAM reader and PMH computation
+  can overlap. V6-QU waits for marker features after depth splitting and
+  then performs one merge and recruitment pass. Use the full process
+  elapsed time when measuring a run.

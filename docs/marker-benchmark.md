@@ -1,10 +1,14 @@
 # Initial marker ensemble benchmark on CAMI2 and CAMI3 Toy
 
+> **Historical results.** This page covers earlier implementations.
+> Its commands and measurements predate V6-QU. See the
+> [current instructions](../README.md#quick-start) for the supported pipeline.
+
 These results describe the initial integration at `f089401`. See the
-[current CLI measurements](marker-performance.md) for the portable build,
+[later CLI measurements](marker-performance.md) for the portable build,
 fresh marker extraction and validated reuse.
 
-The integrated [marker runner](../scripts/marker/README.md) yielded **488 HQ bins**
+The integrated [marker runner](https://github.com/RabbitBio/RabbitBin/blob/f46695201803138950725b8471128588e25ea00b/scripts/marker/README.md) yielded **488 HQ bins**
 across three CAMI2 datasets. The original main branch yielded **403**. The original
 marker branch also yielded **488** on this machine. The integrated runner reduced
 the extra time on all three datasets. Marine still had the largest relative

@@ -1,5 +1,4 @@
-// Sparse Gaussian fitting, held-out calibration and marker-compatible mergers.
-// The reference formulas are in scripts/marker/{fast_models,models}.py.
+// Single-partition marker merging and held-out recruitment calibration.
 #include "model.h"
 #include "nearest_screen.h"
 #include "../impl/rb_tasks.h"
@@ -17,9 +16,8 @@
 namespace rb_marker {
 using namespace std;
 
-Labels compact(Labels labels, const Model &m, size_t minimum, bool appearance) {
-  // Candidate labels are usually much denser than the input row space.
-  // Keep the original numeric order for non-appearance compaction.
+Labels compact(Labels labels, const Model &m, size_t minimum) {
+  // Preserve numeric order when removing empty or undersized clusters.
   int extent = 0;
   for (int id : labels)
     if (id >= 0) extent = max(extent, id + 1);
@@ -30,75 +28,24 @@ Labels compact(Labels labels, const Model &m, size_t minimum, bool appearance) {
       sizes[labels[i]] += m.lengths[i];
   Labels ids(extent, -1);
   int count = 0;
-  if (!appearance)
-    for (int j = 0; j < extent; ++j)
-      if (sizes[j] >= minimum && sizes[j])
-        ids[j] = count++;
-  for (int &id : labels) {
-    if (id < 0)
-      continue;
-    if (sizes[id] < minimum)
-      id = -1;
-    else {
-      if (ids[id] < 0)
-        ids[id] = count++;
-      id = ids[id];
-    }
-  }
+  for (int j = 0; j < extent; ++j)
+    if (sizes[j] >= minimum && sizes[j])
+      ids[j] = count++;
+  for (int &id : labels)
+    if (id >= 0) id = ids[id];
   return labels;
 }
 
 namespace {
 constexpr float neg = -numeric_limits<float>::infinity();
-// Keep each contiguous row block in the worker's own storage. The
-// next iteration transposes the blocks in order, with no global CSR copy.
-struct alignas(64) SparsePart {
-  int first = 0;
-  Labels offsets, columns;
-  vector<float> values;
-  void reset(int begin, size_t count) {
-    first = begin;
-    offsets.resize(count + 1);
-    offsets[0] = 0;
-    columns.clear();
-    values.clear();
-  }
-  RbSoftSlice view() const {
-    return {first, int64_t(offsets.size() - 1), offsets.data(), columns.data(), values.data()};
-  }
-};
-using Sparse = vector<SparsePart>;
-
-Sparse initial_rows(const Labels &labels, int threads) {
-  const size_t n = labels.size();
-  const size_t blocks = min(size_t(threads), (n + 1023) / 1024);
-  Sparse result(blocks);
-  rb_tasks::each(blocks, threads, [&](size_t b) {
-    auto &part = result[b];
-    size_t begin = n * b / blocks, end = n * (b + 1) / blocks;
-    part.reset(begin, end - begin);
-    part.columns.reserve(end - begin);
-    for (size_t i = begin; i < end; ++i) {
-      if (labels[i] >= 0) part.columns.push_back(labels[i]);
-      part.offsets[i + 1 - begin] = part.columns.size();
-    }
-    part.values.assign(part.columns.size(), 1.f);
-  });
-  return result;
-}
-
 struct Parameters {
   int k, d;
   vector<float> mass, mean, variance, occupancy;
-  Parameters(const Model &m, int ncluster, const Sparse &r, int threads)
-      : k(ncluster), d(m.d), mass(k), mean(size_t(k) * d), variance(size_t(k) * d), occupancy(k) {
+  Parameters(const Model &m, const CoreRows &index, int threads)
+      : k(index.size()), d(m.d), mass(k), mean(size_t(k) * d), variance(size_t(k) * d), occupancy(k) {
     vector<double> measured(k);
-    vector<RbSoftSlice> slices;
-    slices.reserve(r.size());
-    for (const auto &part : r) slices.push_back(part.view());
-    rb_soft_slices(d, k, m.x.data(), slices.data(), slices.size(), m.weights.data(),
-                   m.measurements.data(), threads, mass.data(), mean.data(), variance.data(),
-                   measured.data(), occupancy.data());
+    core_moments(index, d, m.x.data(), m.weights.data(), m.measurements.data(), threads,
+                 mass.data(), mean.data(), variance.data(), measured.data(), occupancy.data());
     for (int b = 0; b < k; ++b) {
       float z = max(mass[b], 1e-5f);
       for (int j = 0; j < d; ++j) {
@@ -382,11 +329,11 @@ struct Sampler {
   }
 };
 
-double cutoff(const Model &m, const Labels &labels, int k, int threads) {
-  const int d = m.d;
+double cutoff(const Model &m, const Labels &labels, const CoreRows &index, int threads) {
+  const int d = m.d, k = index.size();
   vector<double> mass(k), sums(size_t(k) * d), squares(size_t(k) * d);
-  rb_hard_moments(m.n, d, k, m.x.data(), labels.data(), m.hard_weights.data(), threads, mass.data(),
-                  sums.data(), squares.data());
+  calibration_moments(index, d, m.x.data(), m.hard_weights.data(), threads,
+                      mass.data(), sums.data(), squares.data());
   Labels rows;
   for (int r = 0; r < int(m.parents.size()); ++r) {
     int i = m.parents[r], id = labels[i];
@@ -420,119 +367,128 @@ double cutoff(const Model &m, const Labels &labels, int k, int threads) {
 }
 } // namespace
 
-Labels fit(const Model &m, Labels labels, size_t floor, int threads, Labels *recruit) {
+// Utility of the better supported marker panel. Penalize both the proportion
+// of duplicated groups and the excess copy count relative to panel size.
+using MarkerCounts = array<int, 120>;
+static double marker_utility(const MarkerCounts &counts) {
+  double best = -numeric_limits<double>::infinity();
+  for (auto [first, last] : {pair{0, 55}, pair{16, 120}}) {
+    int present = 0, duplicated = 0, extra = 0;
+    for (int j = first; j < last; ++j) {
+      present += counts[j] > 0;
+      duplicated += counts[j] > 1;
+      extra += max(counts[j] - 1, 0);
+    }
+    const double score = double(present) / (last - first) -
+                         .5 * duplicated / max(present, 1) - .5 * extra / (last - first);
+    best = max(best, score);
+  }
+  return best;
+}
+
+// The core is fixed. A single batch of additions is accepted or declined
+// per core, without ranking bins or assigning a rejected row to another core.
+static void check_additions(const Model &m, int k, const Labels &core, const Labels &query,
+                            Labels &next) {
+  vector<MarkerCounts> counts(k);
+  auto add = [&](int row, int bin) {
+    for (size_t h = m.marker_offsets[row]; h < m.marker_offsets[row + 1]; ++h)
+      ++counts[bin][m.marker_groups[h]];
+  };
+  for (int i = 0; i < m.n; ++i)
+    if (core[i] >= 0) add(i, core[i]);
+  vector<double> before(k);
+  for (int j = 0; j < k; ++j)
+    before[j] = marker_utility(counts[j]);
+  for (int i : query)
+    if (next[i] >= 0) add(i, next[i]);
+  vector<unsigned char> decline(k);
+  for (int j = 0; j < k; ++j)
+    decline[j] = marker_utility(counts[j]) < before[j];
+  for (int i : query)
+    if (next[i] >= 0 && decline[next[i]]) next[i] = -1;
+}
+
+Labels recruit(const Model &m, Labels labels, size_t floor, int threads) {
+  if (labels.empty()) return labels;
   labels = compact(move(labels), m, floor);
   const int k = *max_element(labels.begin(), labels.end()) + 1;
-  if (recruit)
-    *recruit = labels;
-  if (!k)
-    return labels;
-  const int iterations = recruit ? 6 : 1;
-  const int n = m.n;
+  if (!k) return labels;
   Labels query;
-  if (!recruit) {
-    for (int i = 0; i < n; ++i)
-      if (labels[i] < 0) query.push_back(i);
-    if (query.empty()) return labels;
-  }
-  Sparse r = initial_rows(labels, threads);
+  for (int i = 0; i < m.n; ++i)
+    if (labels[i] < 0) query.push_back(i);
+  if (query.empty()) return labels;
+
+  // Calibrate once on the merged cores. Only unassigned rows are scored.
+  const CoreRows cores(m.n, k, labels.data(), threads);
+  Parameters p(m, cores, threads);
+  Nearest a(p, 0, 32), b(p, 32, m.d - 32);
+  const int half = min<int>(6, a.active.size()), width = 2 * half;
+  const double threshold = cutoff(m, labels, cores, threads);
   // Each worker carries a tile all the way from both nearest-neighbour
   // searches to the posterior. No synchronization is needed between tiles.
   // Only the last tile can have a partial SIMD group.
   constexpr size_t tile = 1024;
   static_assert(tile % queries == 0, "do not split SIMD query groups");
-  const size_t total = recruit ? size_t(n) : query.size();
+  const size_t total = query.size();
   const size_t tiles = (total + tile - 1) / tile;
   const size_t blocks = min(tiles, size_t(threads) * 8);
   vector<size_t> starts(blocks + 1);
   for (size_t i = 0; i <= blocks; ++i)
     starts[i] = min(total, (tiles * i / blocks) * tile);
   Labels next = labels;
-  for (int it = 0; it < iterations; ++it) {
-    Parameters p(m, k, r, threads);
-    Nearest a(p, 0, 32), b(p, 32, m.d - 32);
-    int half = min<int>(6, a.active.size()), width = 1 + 2 * half;
-    const bool keep = it + 1 < iterations;
-    if (keep) r.resize(blocks);
-    else Sparse().swap(r);
-    const double threshold = cutoff(m, labels, k, threads);
-    rb_tasks::each(blocks, threads, [&](size_t block) {
-      Nearest::Buffer left(a), right(b);
-      Labels ids(tile * width);
-      vector<float> scores(tile * width);
-      vector<double> terms(m.d);
-      if (keep) r[block].reset(starts[block], starts[block + 1] - starts[block]);
-      for (size_t first = starts[block]; first < starts[block + 1]; first += tile) {
-        const size_t count = min(tile, starts[block + 1] - first);
-        const auto *rows = recruit ? nullptr : query.data() + first;
-        const size_t offset = recruit ? first : 0;
-        const float *x = m.x.data() + offset * m.d;
-        const auto *lengths = m.lengths.data() + offset;
-        a.search(x, m.d, rows, count, 6, width, 1, ids.data(), left);
-        b.search(x, m.d, rows, count, 6, width, 1 + half, ids.data(), right);
-        for (size_t z = 0; z < count; ++z) {
-          int32_t *row = &ids[z * width];
-          row[0] = labels[rows ? rows[z] : first + z];
-          sort(row, row + width);
-          for (int j = width - 1; j > 0; --j)
-            if (row[j] == row[j - 1]) row[j] = -1;
-        }
-        rb_score_block(count, m.d, width, rows, x, lengths, ids.data(), p.mean.data(),
-                       p.variance.data(), m.noise.data(), 1, 1, terms.data(), scores.data());
-        for (size_t z = 0; z < count; ++z) {
-          const int i = rows ? rows[z] : first + z, old = labels[i];
-          const auto *c = &ids[z * width];
-          auto *s = &scores[z * width];
-          const int best = max_element(s, s + width) - s;
-          const float peak = s[best];
-          int id = -1;
-          if (!(old < 0 && peak < threshold)) {
-            float own = neg, sum = 0;
-            for (int j = 0; j < width; ++j) {
-              if (c[j] == old) own = s[j];
-              sum += exp(s[j] - peak);
-            }
-            const float normalizer = peak + log(sum);
-            sum = 0;
-            for (int j = 0; j < width; ++j) {
-              s[j] = exp(s[j] - normalizer);
-              sum += s[j];
-            }
-            for (int j = 0; j < width; ++j) s[j] /= sum;
-            id = c[best];
-            if (old >= 0) {
-              if (peak - own < 5) id = old;
-            } else if (s[best] < .9f) id = -1;
-          }
-          next[i] = id;
-          if (it == 0 && recruit && old < 0) (*recruit)[i] = id;
-          if (keep) {
-            auto &part = r[block];
-            // Preserve component order, including subnormal probabilities.
-            if (id >= 0)
-              for (int j = 0; j < width; ++j)
-                if (c[j] >= 0 && s[j] != 0.f) {
-                  part.columns.push_back(c[j]);
-                  part.values.push_back(s[j]);
-                }
-            part.offsets[i + 1 - part.first] = part.columns.size();
-          }
-        }
+  rb_tasks::each(blocks, threads, [&](size_t block) {
+    Nearest::Buffer left(a), right(b);
+    Labels ids(tile * width);
+    vector<float> scores(tile * width);
+    vector<double> terms(m.d);
+    for (size_t first = starts[block]; first < starts[block + 1]; first += tile) {
+      const size_t count = min(tile, starts[block + 1] - first);
+      const auto *rows = query.data() + first;
+      const float *x = m.x.data();
+      const auto *lengths = m.lengths.data();
+      a.search(x, m.d, rows, count, 6, width, 0, ids.data(), left);
+      b.search(x, m.d, rows, count, 6, width, half, ids.data(), right);
+      for (size_t z = 0; z < count; ++z) {
+        int32_t *row = &ids[z * width];
+        sort(row, row + width);
+        for (int j = width - 1; j > 0; --j)
+          if (row[j] == row[j - 1]) row[j] = -1;
       }
-    });
-    const bool again = keep && labels != next;
-    labels.swap(next);
-    if (!again) break;
-  }
-  return labels;
+      rb_score_block(count, m.d, width, rows, x, lengths, ids.data(), p.mean.data(),
+                     p.variance.data(), m.noise.data(), terms.data(), scores.data());
+      for (size_t z = 0; z < count; ++z) {
+        const auto *c = &ids[z * width];
+        auto *scores_row = &scores[z * width];
+        const int best = max_element(scores_row, scores_row + width) - scores_row;
+        const float peak = scores_row[best];
+        if (peak < threshold || !isfinite(peak)) continue;
+        // Keep the calibrated model's float rounding at the 0.9 boundary.
+        float sum = 0;
+        for (int j = 0; j < width; ++j)
+          sum += exp(scores_row[j] - peak);
+        const float normalizer = peak + log(sum);
+        sum = 0;
+        for (int j = 0; j < width; ++j) {
+          scores_row[j] = exp(scores_row[j] - normalizer);
+          sum += scores_row[j];
+        }
+        if (scores_row[best] / sum >= .9f) next[rows[z]] = c[best];
+      }
+    }
+  });
+  check_additions(m, k, labels, query, next);
+  return next;
 }
 
 Labels merge(const Model &m, Labels split, int threads) {
-  Labels labels = compact(move(split), m, 20000);
+  if (split.empty()) return split;
+  Labels labels = compact(move(split), m, merge_min_bp);
   int k = *max_element(labels.begin(), labels.end()) + 1;
   if (!k)
     return labels;
-  Parameters p(m, k, initial_rows(labels, threads), threads);
+  const CoreRows cores(m.n, k, labels.data(), threads);
+  Parameters p(m, cores, threads);
   vector<bitset<120>> present(k);
   for (int i = 0; i < m.n; ++i)
     if (labels[i] >= 0)
@@ -574,11 +530,17 @@ Labels merge(const Model &m, Labels split, int threads) {
   for (int i = 0; i < k; ++i)
     for (int q = 0; q < 8; ++q) {
       int j = near[size_t(i) * 8 + q];
-      if (j <= i || (present[i] & present[j]).any())
+      if (j < 0 || j == i || (present[i] & present[j]).any())
         continue;
+      // In the union of two directed neighbour lists, the reverse edge
+      // is redundant only if the smaller index also listed the larger.
+      if (j < i) {
+        const auto first = near.begin() + size_t(j) * 8;
+        if (find(first, first + 8, i) != first + 8) continue;
+      }
       float score = distance(i, j);
       if (score <= 1)
-        edges.emplace_back(score, i, j);
+        edges.emplace_back(score, min(i, j), max(i, j));
     }
   sort(edges.begin(), edges.end());
   for (auto [score, a, b] : edges) {

@@ -7,9 +7,9 @@ libraries are included in `lib/`. Keep `bin/`, `lib/` and `share/` together when
 the package. No root access, Conda, compiler, external samtools or Python is
 needed for the main BAM-binning executable.
 
-Standard BAM runs use the native marker ensemble automatically. Keep the
-two reference files and their license in `share/rabbitbin/marker/`.
-The program runs offline. Use `--no-marker` to disable the ensemble.
+Binning uses the V6-QU pipeline with the installed marker profiles.
+Keep both reference files and their license in `share/rabbitbin/marker/`.
+The program runs offline.
 
 ## Quick start
 
@@ -25,7 +25,7 @@ cd rabbitbin-1.0.0-linux-x86_64-glibc2.28
 
 Inputs remain the user's assembly and corresponding sorted BAM(s). No datasets
 or pre-trained models are downloaded. Use `./bin/rabbitbin bin --help` for all
-options. The release does not change binning defaults or scientific thresholds.
+options. The default output minimum is 200,000 bp.
 
 ## Self-test
 
@@ -37,9 +37,9 @@ bash test/binary_smoke.sh
 python3 test/test_installation.py --prefix . --source .
 ```
 
-These tests use `--min-bin-size 0` only to accommodate the 5,404 bp fixture;
-they are installation tests, not CAMI2 benchmarks. Shell self-test output is
-left in the temporary directory printed at completion.
+The 5,404 bp fixture stays unbinned even with `--min-bin-size 0` because
+the internal merge floor is 20,000 bp. Shell self-test output is left in
+the temporary directory printed at completion.
 
 ## Provenance, optional features and licenses
 
@@ -53,9 +53,8 @@ source RPMs at https://dl.rockylinux.org/vault/rocky/ . Boost source is availabl
 from https://www.boost.org/releases/ . Pinned zlib, HTSlib and libdeflate sources
 and revisions are recorded in the repository's `cmake/` build recipes.
 
-Optional marker workflows still need Prodigal, HMMER and user-supplied HMMs;
-auxiliary Python/Perl scripts need their respective interpreters. This archive
+External QC map generation requires Prodigal, HMMER and user-supplied HMMs.
+Auxiliary Python/Perl scripts need their respective interpreters. This archive
 does not bundle those optional tools. The inherited non-default
-`rabbit_depth --unmappedFastq` / wrapper `BADMAP=1` path has a known crash and
-is not supported by this release; leave `BADMAP=0` (the default). See
+`rabbit_depth --unmappedFastq` path has a known crash and is unsupported. See
 `RELEASE_NOTES.md` for validation scope and other known limitations.

@@ -23,35 +23,21 @@ cp "$fixtures/contigs-1000.fastq.bam" 'sample two.bam'
 gzip -c 'assembly space.fa' > 'assembly space.fa.gz'
 printf '%s\n' "$work/sample one.bam" "$work/sample two.bam" > 'bams list.txt'
 
-# The fixture contains one ~5 kb contig: lower only the output-size cutoff.
-# Reusing the BAM as a second sample exercises list parsing, not biology.
-common=(--threads 2 --min-bin-size 0 --seed 42 --bin-fasta)
+# The 5.4 kb fixture cannot form a 20 kb merge core. Verify all input
+# routes preserve that decision and the sequence is reported as unbinned.
+common=(--threads 2 --seed 42 --unbinned)
 "$binary" bin --assembly 'assembly space.fa' --bam 'sample one.bam' \
   --output bam "${common[@]}"
 "$binary" bin --assembly 'assembly space.fa' --bam-list 'bams list.txt' \
   --output bam-list "${common[@]}"
-"$binary" bin --assembly 'assembly space.fa.gz' --depth "$fixtures/contigs_depth.txt" \
-  --output gz-depth "${common[@]}"
+"$binary" bin --assembly 'assembly space.fa.gz' --bam 'sample one.bam' \
+  --output compressed "${common[@]}"
 "$binary" depth --bam-list 'bams list.txt' --out generated.depth.tsv --threads 2
-"$binary" bin --assembly 'assembly space.fa' --depth generated.depth.tsv \
-  --output generated-depth "${common[@]}"
-
-sequence=$(awk 'NR==1 {sub(/^>/, "", $1); print $1; exit}' 'assembly space.fa')
-for prefix in bam bam-list gz-depth generated-depth; do
-  # BAM and ordinary depth TSV inputs have different coverage features; test
-  # membership and positive coverage, not byte identity of TotalDepth.
-  awk -F '\t' -v sequence="$sequence" '
-    NR==1 {
-      for (i=1; i<=NF; ++i) column[$i]=i
-      if (!column["BinNum"] || !column["SequenceName"] || !column["TotalDepth"]) exit 1
-    }
-    NR==2 {
-      if ($(column["BinNum"]) != 1 || $(column["SequenceName"]) != sequence ||
-          $(column["TotalDepth"]) <= 0) exit 1
-    }
-    END {if (NR != 2) exit 1}
-  ' "$prefix.members.tsv"
+test "$(wc -l < generated.depth.tsv)" -eq 2
+for prefix in bam bam-list compressed; do
+  test "$(wc -l < "$prefix.members.tsv")" -eq 1
+  grep -F $'BinNum\tSequenceName\tTotalDepth' "$prefix.members.tsv"
   test -s "$prefix.bins.tsv"
-  test -s "${prefix}_bin_001.fa"
+  grep -q '^>' "$prefix.unbinned.fa"
 done
-printf 'Core smoke tests passed (single BAM, BAM list, gzip FASTA, and depth TSV).\n'
+echo "Core smoke tests passed"

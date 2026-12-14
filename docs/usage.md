@@ -1,8 +1,7 @@
 # Additional commands and options
 
-For installation and the standard BAM/depth workflow, start with the
-[README](../README.md). Standard BAM runs use local marker profiles.
-They need no external marker command or reference genome labels.
+For installation and a first V6-QU run, see the [README](../README.md).
+The [pipeline description](pipeline.md) covers the graph and marker rules.
 
 ## Commands
 
@@ -11,46 +10,19 @@ They need no external marker command or reference genome labels.
 | `rabbitbin bin`    | Bin contigs into genomes (the main pipeline) |
 | `rabbitbin depth`  | Turn sorted BAM(s)/CRAM into a MetaBAT/JGI depth TSV |
 | `rabbitbin qc`     | Score a binning by SCG completeness/contamination (no gold standard) |
-| `rabbitbin refine` | DAS Tool-style SCG consensus over several independent binnings |
 | `rabbitbin amber`  | Fast, multithreaded AMBER-compatible binning evaluation |
 
-`rabbitbin bin` is the default: a bare `rabbitbin -a contigs.fa -o out` still works.
+Use `rabbitbin bin -a contigs.fa --bam sample.bam -o out` for a single BAM.
 Read-mapping subcommands (`map`, `bwa`, `sortbam`, `bai`) exist only in builds
 configured with `-DRABBITBIN_ENABLE_MAP=ON`.
 
-## Coverage modes
+## Coverage for V6-QU
 
-`rabbitbin bin` accepts coverage in one of two forms, or none at all. The mode
-is inferred from the flags and echoed in the log line beginning `Edge weighting:`.
-
-| Mode | Flags | Edge weight | Abundance stages |
-|------|-------|-------------|------------------|
-| BAM/CRAM | `--fasta` + `--bam`/`--bam-list` | coverage only (depth computed in-process) | enabled |
-| Precomputed depth | `--assembly` + `--depth` | coverage only | enabled |
-| Sequence-only | `--assembly` alone | composition only | **disabled** |
-
-PMH selects candidate neighbours and coverage determines their edge weights.
-With one or two input samples, RabbitBin averages min/max ratios over
-informative coverage features. With at least three input samples, it combines
-Spearman correlation and weighted Jaccard; see the
-[pipeline documentation](pipeline.md). Coverage also drives splitting
-and recruitment.
-
-Here `S` counts input samples: one per BAM, or one per mean-depth column in a
-precomputed table. BAM input additionally computes MAPQ-filtered depth features
-by default (`--dual-depth 5`): each sample contributes ordinary coverage and
-coverage from reads with MAPQ >= 5. Both features are used for graph weighting
-and recruitment, giving two coverage dimensions for one BAM and four for two
-BAMs. With `--dual-depth 0`, only ordinary coverage is used. Precomputed depth
-tables supply one mean-depth feature per sample; variance columns are not
-coverage dimensions. The additional BAM features do not increase `S`. The log
-reports both the input sample count and the total number of coverage columns.
-
-**Sequence-only mode runs, but it is not the configuration used for the reported
-benchmarks.** Without coverage there is no abundance signal, so contig
-recruitment and abundance-guided bin splitting are both skipped and edges are
-weighted by PMH composition similarity alone. Use it only for assemblies with no
-reads available; expect materially lower bin quality on multi-sample datasets.
+Each sample contributes an all-read channel and a MAPQ-filtered channel.
+The same BAM scan measures both halves of eligible long contigs. These
+measurements let RabbitBin calibrate recruitment against held-out fragments
+of the assembly. Binning requires sorted BAMs, including when marker hits
+are cached. A depth TSV can still be exported for use by other tools.
 
 ## Generate a depth table
 
@@ -76,48 +48,32 @@ rabbitbin amber \
 |--------|---------|---------|
 | `-a, --assembly` / `--fasta` | — | Input contig FASTA (gzip ok) |
 | `-o, --output` | — | Output path prefix |
-| `-d, --depth` | — | Coverage depth TSV (MetaBAT/JGI format) |
 | `--bam` / `--bam-list` | — | Sorted BAM input (compute depth in-process) |
 | `-t, --threads` | 0 (all) | Worker threads |
 | `-m, --min-contig` | 2500 | Minimum length of a clustered contig (must be ≥1500) |
-| `--min-small-contig` | 1000 | Minimum length of a recruitable short contig (must be ≥500); shorter contigs are discarded |
+| `--min-small-contig` | 1000 | Minimum length of a recruitable short contig (must be ≥1000); shorter contigs are discarded |
 | `-s, --min-bin-size` | 200000 | Minimum output bin size (bp) |
-| `--min-edge-score` | 71.53318629591614 | Minimum coverage edge weight, percent (>1 and <100, decimals accepted) |
 | `--max-edges` | 200 | Maximum PMH neighbours per contig among production-feasible pairs, before mutual filtering |
 | `--sketch-m` | 500 | Number of ProbMinHash registers |
 | `--validate-pmh-gold` | — | Evaluate sequence-only PMH top-N neighbourhoods against CAMI gold, write TSV, and exit |
 | `--validate-pmh-queries` | 1000 | Seed-controlled labelled queries used by PMH validation |
 | `--validate-pmh-top` | 400 | Largest neighbourhood retained by PMH validation |
 | `--audit-graph-gold` | — | Audit production candidate and abundance-retained edges against CAMI gold without changing binning |
-| `--audit-graph-out` | `<output>.graph_audit.tsv` | Output TSV for `--audit-graph-gold` |
-| `--no-recruit` | off | Disable the post-split long/short-contig coverage recruitment |
-| `--recruit-max-fpr` | 0.05 | Maximum leave-one-out ROC false-positive rate used to select the recruitment threshold; use 1 for unconstrained Youden |
-| `--no-singleton-rescue` | off | Disable promotion of output-sized unassigned long contigs |
-| `--no-split` | off | Disable abundance-guided bin splitting |
-| `--split-silhouette` | 0.70 | Minimum mean silhouette to accept a split |
-| `--split-max-k` | 6 | Maximum sub-clusters per split bin |
-| `--split-kmeans-restarts` | 10 | K-means initializations tested for each K |
-| `--percent-identity` | 97 | Min read identity when reading BAMs |
-| `--marker` | automatic | Require the [native marker ensemble](../scripts/marker/README.md) with sorted BAM input and a 200,000 bp output floor |
-| `--no-marker` | off | Disable the ensemble and its cache for this run |
+| `--seed` | 42 | Random seed for binning. Use 0 for a time-based seed |
+| `--dual-depth` | 5 | MAPQ threshold for the second depth channel, from 1 to 255 |
+| `--export-fragment-depth` | — | File prefix for exporting half-contig depths |
+| `--split-max-k` | 6 | Maximum number of subclusters per depth split |
+| `--split-kmeans-restarts` | 10 | K-means initializations per k |
+| `--bin-fasta` | off | Write one FASTA file per bin |
+| `--unbinned` | off | Write unassigned contigs to a FASTA file |
+| `--bioboxes` | off | Write CAMI binning format |
 | `--marker-cache-dir` | user cache | Directory for verified per-assembly hits |
 | `--no-marker-cache` | off | Recompute all hits and bypass the cache |
-| `--markers` | — | Contig→marker map, required by `--qc`/`--purify`/`--auto`/`--autotune` |
-| `--qc` | off | Annotate `bins.tsv` with SCG completeness/contamination + MIMAG tier |
-| `--bioboxes` | off | Also write a CAMI bioboxes `<prefix>.binning` |
-| `--bin-fasta` | off | Also write per-bin FASTA files |
-| `--unbinned` | off | Write unbinned contigs to FASTA |
-| `--save-cache` / `--load-cache` | — | Cache the graph for fast re-binning |
+| `--markers` | — | Contig-to-marker map for optional `--qc` annotations |
 
-Run `rabbitbin <command> --help` for the full option list, including the `qc`
-and `refine` subcommands.
-
-The separate `--markers FILE` option above takes an existing map for QC or the other listed modes.
-To generate that marker map, install Prodigal, HMMER's `hmmsearch`, and a
-single-copy marker HMM collection. Set `RABBITBIN_MARKER_HMM` to that HMM file,
-then run `rabbitbin_markers.sh contigs.fa contigs.markers.tsv 32`.
-These external tools are not needed if you already have a compatible marker
-map. The automatic ensemble uses the installed profiles directly.
+The edge cutoff is fixed at `0.7153318629591614`. Marker extraction uses
+the installed profiles regardless of cache use or optional QC annotations.
+The separate `rabbitbin_markers.sh` helper can generate an external QC map.
 
 ## Key options (`depth`)
 
@@ -145,11 +101,10 @@ map. The automatic ensemble uses the installed profiles directly.
 
 ## Pipeline wrapper
 
-`run_rabbitbin.sh` runs BAM depth summarization then RabbitBin in one call:
+`run_rabbitbin.sh` passes sorted BAMs directly to `rabbitbin bin`.
+It accepts bin options before the assembly and creates a timestamped output
+directory. Existing depth tables are left untouched.
 
 ```bash
 run_rabbitbin.sh assembly.fa sample1.bam sample2.bam
 ```
-
-The default wrapper does not require external `samtools` or Python. For new
-analyses, direct `rabbitbin bin --bam ...` is the simpler entry point.

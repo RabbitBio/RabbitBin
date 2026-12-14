@@ -5,26 +5,18 @@
  * Builds a composition–abundance similarity graph from contig sketches and
  * coverage profiles, then clusters with label propagation.
  *
- * Composition similarity uses k-mer sketches and/or weighted ProbMinHash
- * (embedded in rabbit_sketch.h / probmh.h; no external sketch library).
+ * Composition similarity uses weighted ProbMinHash4 on canonical 4-mers.
  *
- * Pipeline: FASTA + depth TSV → sketch → graph → label propagation →
- *           abundance split → coverage recruitment → output bins.
- *
- * Tune via RABBIT_* environment variables (see README).
+ * Pipeline: FASTA + sorted BAM → sketch → graph → label propagation →
+ *           abundance split → marker merge → calibrated recruitment → output bins.
  */
 
-// ── K-mer sketch (self-contained, no external deps) ──────────────────────
-#include "rabbit_sketch.h"
-#include "rabbit_invidx.h"
 #ifdef RABBITBIN_FUSE
 // Fused build: in-process BAM→depth (defined in rabbit_depth.cpp, linked in).
 #include "rabbit_depth_fuse.h"
-#ifdef RABBITBIN_ENABLE_MARKER
 #include "marker/pipeline.h"
 #endif
-#endif
-// ── ProbMinHash4 weighted path (RabbitSketch), selectable via RABBIT_PMH=1 ──
+#include "phmap.h"
 #include "probmh.h"
 #include "rabbit_pmh_table.h"
 #include "impl/rb_winner_bytes.h"
@@ -98,9 +90,7 @@ static inline void numa_interleave_buffer(void *ptr, size_t bytes) {
 }
 
 // ── Sketch global parameters ────────────────────────────────────────────────
-static int      sketch_kmer_size  = 8;     // k-mer size for sketching
 static uint32_t sketch_size = 500;  // PMH registers (--sketch-m)
-static uint32_t sketch_bits        = 2;    // bits per OPH bucket (bit-planes)
 
 // Representation-level PMH validation.  This is an explicitly gold-aware
 // diagnostic that exits before graph construction / clustering; gold labels
@@ -109,76 +99,18 @@ static std::string g_validate_pmh_gold;
 static std::string g_validate_pmh_out;
 static size_t      g_validate_pmh_queries = 1000;
 static size_t      g_validate_pmh_top     = 400;
-// Optional handoffs for the marker-guided ensemble.
-static std::string g_candidate_output_dir;
-static std::string g_model_features;
-static std::string g_phase_thread_budget_file;
-static std::string g_fragment_depth_prefix;
-static size_t g_fragment_min_length = 1000;
-
 // Gold-aware audit of the production candidate and retained graphs.  Like the
 // PMH representation diagnostic above, this never contributes to binning.
 static std::string g_audit_graph_gold;
 static std::string g_audit_graph_out;
 
-// ── Marker-guided bin splitting (Phase 2; --marker-seed <file>) ─────────────
-// Seed file (MetaDecoder format): one line per single-copy marker:
-//   <marker>\t<contig>\t<contig>...
-// A marker present on >=2 contigs in one output bin => that bin merged >=2
-// genomes (contamination); such bins are re-split with abundance KMeans
-// (k = min(marker multiplicity, splitMaxK)). Empty file => disabled.
-static std::string marker_seed_file;
 static int         splitMaxK        = 6;  // cap on sub-clusters per split bin
 static int         splitKmeansRestarts = 10;
-// ── Marker-FREE Phase-2 split (--split-bins) ──────────────────────────────
-// Splits internally multi-modal bins using only the multi-sample abundance
-// already computed (no gene prediction / HMM / seed file).  A bin is split
-// into k sub-clusters (k chosen by silhouette over k=2..splitMaxK) when the
-// best silhouette >= g_split_sil.
-static bool        g_split_abundance      = true;  // ON by default; --noAbdSplit disables
-static bool        g_no_split_abundance   = false; // --noAbdSplit
-static bool        g_no_singleton_rescue  = false; // single-factor ablation control
-// Final selective recruitment into frozen output-sized cores.  The decision
-// boundary is learned within each run from leave-one-out core predictions.
-static bool        g_bin_recruit          = true;
-static double      g_recruit_max_fpr      = 0.05;
-static double      g_split_sil      = 0.70;  // silhouette threshold (RABBIT_SPLIT_SIL)
+static constexpr double g_split_sil = 0.70;
 static size_t      g_sil_sample_cap = 600;   // sample cap for O(n^2) silhouette
-static std::vector<float> g_large_means;  // nobs  × num_depth_samples (means, pre-rank)
-
-// ── Abundance edge-similarity metric (RABBIT_DEPTH_SIM) ────────────────────
-// 0 = corr  : Spearman (Pearson on rank-transformed depth)        [default]
-// 1 = wjac  : weighted Jaccard  sum_s min(a_s,b_s)/sum_s max(a_s,b_s)
-//             on RAW per-sample mean depths (magnitude-aware).  Robust at LOW
-//             sample counts where the rank vector is too coarse for Spearman.
-// g_depth_raw holds the raw per-sample means snapshotted BEFORE depth_matrix is
-// rank-transformed in place; required by the wjac path.  g_depth_colnorm[i] =
-// per-sample scaling (1/mean_i) so unequal library sizes don't dominate the
-// weighted Jaccard (RABBIT_DEPTH_WJAC_NORM=1, default ON).
-// Default = fuse: min(corr, wjac) conjunctive depth weight.
-static int                g_depth_sim       = 2;   // 0=corr, 1=wjac, 2=fuse
-// Fusion combiner (RABBIT_DEPTH_FUSE): how the pattern term (max(corr,0)) and the
-// magnitude term (wjac) are combined into one depth weight. All are conjunctive
-// ("edge supported only if BOTH shape and magnitude agree"), a dataset-agnostic
-// principle: 1=min(c,w), 0=geomean sqrt(c·w), 2=product.
-static int                g_depth_fuse      = 1;
-static bool               g_depth_wjac_norm = true;
-// Dissimilarity hard-cut for the wjac path (RABBIT_DEPTH_WJAC_CUT, default 0=off):
-// drop edges whose weighted Jaccard < cut.  Plays the role the negative-corr gate
-// plays for the correlation path — needed to separate strains whose composition
-// is near-identical (low-sample, low-composition regime).
-static double             g_depth_wjac_cut  = 0.0;
-// Hybrid (RABBIT_DEPTH_WJAC_GATE=1): use weighted Jaccard for the positive edge
-// weight BUT keep correlation's signed negative gate (corr < g_neg_depth_thr →
-// hard-cut).  Correlation's negative tail is what separates strains whose
-// abundance is anti-correlated across samples; wjac's [0,1] range cannot express
-// "definitely different", so on its own it over-merges strains.
-static bool               g_depth_wjac_gate = false;
-static std::vector<float> g_depth_raw;  // pre-rank depth, shared by graph and refinement
-static bool g_share_large_means = false;
-static inline const std::vector<float> &large_means() {
-  return g_share_large_means ? g_depth_raw : g_large_means;
-}
+// Pre-rank depths, shared by the graph, split and marker refinement.
+static std::vector<float> g_depth_raw;
+static inline const std::vector<float> &large_means() { return g_depth_raw; }
 static std::vector<double> g_depth_colnorm;        // num_depth_samples (empty = no norm)
 // Per-contig non-negative coverage totals T_i = Σ_s max(0, d̃_is) on the same
 // column-normalised scale as cal_depth_wjac. Used only after mutual top-N, to
@@ -199,40 +131,8 @@ static inline bool low_sample_coverage() {
 // sample + 2 sqrt / pair).  Built once after depth_matrix is rank-transformed.
 static std::vector<float>  g_depth_unit;           // nobs × num_depth_samples (unit ranks)
 
-// ── Cache-mode staging (Priority 2) ────────────────────────────────────────
-// rb_load_cache() populates these graph arrays (the Graph object is not yet
-// constructed at load time); the do-block in main() moves them into Graph g.
-// g_cache_seed / g_cache_has_depth carry the build-time seed + depth flag so a
-// --load-cache run reproduces the cached run unless the user overrides --seed.
-static std::vector<GraphNodeId>    g_cache_from;
-static std::vector<GraphNodeId>    g_cache_to;
-static std::vector<StoredDistance> g_cache_scomp;
-static unsigned long long          g_cache_seed = 0;
-static bool                        g_cache_has_depth = false;
-
-// Per-contig KMV sketches (indexed 0..nobs-1)
-static std::vector<rabbit_sketch::KmerSketch *> g_sketches;
-
-// Contiguous signature flat array: g_sig_flat[i * g_sig_nw * g_sig_np ... ]
-// Laid out as: sketch i, plane p, word w → g_sig_flat[i*(nw*np) + p*nw + w]
-// Populated after all getSignature() calls. Enables cache-friendly sequential
-// access in the all-pairs inner loop without pointer indirection.
-static std::vector<uint64_t> g_sig_flat;
-static uint32_t g_sig_nw = 0;  // nwords_ per sketch
-static uint32_t g_sig_np = 0;  // bit-planes per sketch (b_)
-static uint32_t g_sig_m  = 0;  // m_ (bucket count)
-
-// ── Weighted ProbMinHash4 path (RABBIT_PMH=1) ─────────────────────────────
-// When enabled, the large-contig similarity graph uses a weighted
-// ProbMinHash4 sketch (small k, contig-specific enrichment weights by default)
-// instead of the OPH b-bit signature.  This estimates the weighted Jaccard
-// Σmin(wA,wB)/Σmax(wA,wB) over the small-k composition spectrum.
-//
-// Similarity = (# registers with the same winning element) / m, read from a
-// per-contig contiguous winners array (m × uint64).  The downstream centroid /
-// leftover / small-contig steps (off by default) keep using KmerSketch.
-static bool     g_pmh_mode = true;        // RABBIT_PMH (default on; RABBIT_PMH=0 disables)
-static int      g_pmh_k    = 4;           // PMH k-mer size (env RABBIT_PMHK, default 4)
+// Contig-specific enrichment of canonical 4-mers feeds ProbMinHash4.
+static constexpr int g_pmh_k = 4;
 static uint32_t g_pmh_m    = 0;           // = sketch_size (registers)
 static uint64_t g_pmh_seed = 42;
 // Set to true when PMH winners were built on-the-fly during the kseq streaming
@@ -266,7 +166,6 @@ static inline uint32_t pmh_match_bytes(size_t i, size_t j) {
 // median winner-match over random — i.e. mostly unrelated — pairs) and rescale
 //   s' = (s - b0) / (1 - b0)
 // so the unrelated mode maps to ~0 and identical composition to ~1.
-static bool   g_pmh_base_on  = true;      // env RABBIT_PMH_BASE (default 1)
 static double g_pmh_baseline = 0.0;       // estimated chance-collision baseline b0
 // Precomputed reciprocals to replace per-pair divisions in the O(N²) hot loop
 // with multiplications.  g_inv_pmh_m = 1/m (m constant); g_inv_one_minus_b0 =
@@ -279,14 +178,6 @@ static double g_inv_one_minus_b0 = 1.0;   // 1.0 / (1.0 - g_pmh_baseline)
 // Composition similarity selects candidate neighbours; it is not an edge term.
 // With 1-2 input samples, average min/max ratios over informative coverage
 // features, including both ordinary and MAPQ-filtered depth for BAM input.
-
-// Graph precision controls:
-//   RABBIT_MUTUAL_KNN     default on (RABBIT_MUTUAL_KNN=0 disables)
-//   RABBIT_NEG_DEPTH      default -0.3 (set <-0.99 to disable depth gate)
-//   RABBIT_EDGE_POWER=<p> raise edge weight to power p before LPA (opt-in)
-static bool   g_mutual_knn  = true;
-static double g_neg_depth_thr = -0.3;
-static double g_edge_power  = 1.0;     // applied to w; 1.0 = no-op
 
 // ── Assembly-graph (GFA) integration (feature #1) ───────────────────────────
 // The assembler already computed which contigs are physically adjacent in the
@@ -329,164 +220,13 @@ static size_t g_mge_dtr_min = 21;      // --mge-dtr-min : seed / min DTR length
 static size_t g_mge_dtr_max = 1000;    // --mge-dtr-max : max DTR / search window
 static std::vector<uint32_t> g_mge_dtr; // [nobs]; >0 = circular, value = DTR len
 
-// ── Strain resolution via per-contig SNV vectors (feature #5) ───────────────
-// --strain: during the BAM depth pass, extract a per-(contig,sample) SNV vector
-// (no second 88GB scan).  Reads' aligned bases are tallied into a transient
-// per-position allele pileup (reference-free / consensus model) which is reduced
-// to: covered sites, polymorphic-site count, and summed nucleotide diversity (pi).
-// These row-aligned arrays (one row per large contig, like g_node_confidence)
-// feed <prefix>.snv.tsv (per contig) and <prefix>.strain.tsv (per-bin strain
-// heterogeneity), and are folded into the re-binning cache.  Within-bin elevated
-// pi flags multi-strain genomes that depth+composition alone cannot resolve.
-static bool   g_strain_scan   = false;  // --strain
-static int    g_snv_min_depth = 5;      // --snv-min-depth
-static double g_snv_min_af    = 0.05;   // --snv-min-af
-static int    g_snv_min_baseq = 0;      // --snv-min-baseq (0 = ignore quals)
-static SnvResult g_snv_result;          // filled by the async depth task
-static std::vector<float>    g_snv_pi;   // [nobs * num_depth_samples] per-site pi
-static std::vector<uint32_t> g_snv_nsnv; // [nobs * num_depth_samples] SNV counts
-static std::vector<uint32_t> g_snv_cov;  // [nobs * num_depth_samples] covered sites
-static bool   g_cache_has_snv = false;   // restored from a v2 cache
-// Linkage-based strain resolution (feature #5, iteration 2).  Per-site allele
-// frequencies across samples trace each minor strain's relative abundance; sites
-// whose per-sample frequency trajectories agree belong to the same strain, so
-// counting coherent trajectory clusters within a bin estimates its strain count
-// and recovers each strain's per-sample abundance — the DESMAN/inStrain signal,
-// but computed in the same BAM pass and bounded by a per-contig site cap.
-static int    g_strain_max_sites = 96;   // --strain-max-sites (per contig,sample)
-static int    g_strain_min_sites = 12;   // --strain-min-sites (min sites/bin)
-static int    g_strain_max_k     = 4;    // --strain-max-k (cap on reported strains)
-// Per (large contig, sample) capped polymorphic sites, row-aligned with
-// contig_names: g_snv_sites[idx * num_depth_samples + sample].
-static std::vector<std::vector<SnvSite>> g_snv_sites;
-
-// ── SNV-aware edge signal (strain fingerprint recovery) ─────────────────────
-// For near-identical strains, low-MAPQ reads can be scattered across strains, so
-// the per-contig COVERAGE fingerprint (what the abundance graph normally uses)
-// collapses — different strains end up with similar depth and get merged (purity
-// crashes).  The strain signal survives in the SNVs each read carries: a
-// contig's per-sample allele-frequency trajectory is a strain fingerprint.
-// g_snv_traj
-// holds each large contig's L2-normalised S-dim trajectory (zeros if none); the
-// depth edge term consults it to GATE edges whose trajectories strongly disagree
-// (different strains) and reward agreement.  Opt-in via RABBIT_SNV_EDGE (default
-// off → byte-identical baseline); auto-enabled is left to the caller.
-static std::vector<float> g_snv_traj;       // nobs * num_depth_samples, unit
-static std::vector<char>  g_snv_traj_have;  // 1 if contig idx has a trajectory
-static bool   g_snv_edge       = false;     // blend SNV trajectory into edges
-static double g_snv_edge_lo    = 0.10;      // |cos| below this ⇒ different strain
-static int    g_snv_traj_minrep = 2;        // min reporting samples per site
 // Dual-coverage: when >0, append a unique-read (MAPQ>=g_dual_q) depth block as
 // extra features alongside the all-read block (default --dual-depth=5).
 static int    g_dual_q         = 0;
-// Conjunctive dual metric (opt-in RABBIT_DUAL_CONJ, needs g_dual_q): an edge's
-// depth correlation is min(corr over the all-read half, corr over the unique-
-// read half).  A cross-strain pair that cross-mapping made look similar on the
-// all-read half but NOT on the (clean) unique-read half is cut → protects
-// purity on strain-heavy data, while same-strain pairs (agree on both) survive.
-static bool   g_dual_conj      = false;
-static std::vector<float> g_depth_unit_blk;  // per-half centered+L2 unit rows
-
-// ── Stability-aware MAG certification (feature #6) ──────────────────────────
-// --certify: after the (cheap) one-graph binning, re-run the edge-score ->
-// incidence -> label-propagation tail under a handful of parameter / seed
-// perturbations on the SAME reused similarity graph, then report how stably each
-// contig stays with its baseline bin-mates.  Leverages RabbitBin's cache-grade
-// graph reuse: the expensive parse/sketch/graph build happens once, perturbations
-// cost only the tail.  Output certifies which MAGs (and which contigs within
-// them) survive parameter wobble — the part downstream users actually need
-// (publication-grade MAG selection, contamination triage).  Per-contig stability
-// is computed by consensus: for each baseline bin, in each perturbed run we find
-// the run-cluster the bin's members predominantly fall into, and a contig "agrees"
-// when it lands there too (robust to label renumbering and bin merging/splitting).
-static bool   g_certify        = false;  // --certify
-static double g_cert_core_thr  = 0.80;   // AssignmentProb >= -> core contig
-static double g_cert_amb_thr   = 0.50;   // AssignmentProb <  -> ambiguous contig
-static double g_cert_frac_thr  = 0.80;   // CoreFraction   >= -> certified bin
-static double g_cert_prob_thr  = 0.80;   // MeanAssignProb >= -> certified bin
-static std::vector<float>  g_cert_prob;     // [nobs] AssignmentProb (-1 = unbinned/NA)
-static std::vector<size_t> g_cert_alt;      // [nobs] most-frequent alternative baseline label
-static std::vector<float>  g_cert_alt_prob; // [nobs] frequency of that alternative
-static int    g_cert_nruns     = 0;      // number of perturbation runs actually done
-static bool   g_cert_core_fasta = false; // --cert-core-fasta: write core_bins/ FASTA
-
-// ── Incremental multi-sample binning (feature #3) ───────────────────────────
-// --add-depth FILE (with --load-cache): fold the depth columns of FILE in as
-// NEW samples on top of the cached state, reusing the (expensive) one-off FASTA
-// parse + composition sketch + O(N^2) composition graph.  Realises longitudinal
-// / streaming multi-sample binning: each new sample is incorporated by re-doing
-// only the cheap depth-correlation + edge-score + label-propagation tail, so the
-// per-sample marginal cost is seconds instead of a full re-run.
-static std::string g_add_depth_file;   // --add-depth PATH ("" = disabled)
-// GC-content normalization for PMH k-mer weights (RABBIT_GC_NORM=1):
-//   Instead of using raw k-mer frequency as weight, use enrichment ratio:
-//     weight(v) = observed_freq(v) / expected_freq(v | composition)
-//
-//   RABBIT_GC_NORM=1  per-base independence model: expected(ABCDEF) = P(A)P(B)P(C)P(D)P(E)P(F)
-//                     Removes GC-content bias.
-//   RABBIT_GC_NORM=2  first-order Markov (dinucleotide) model:
-//                       expected(ABCDEF) = P(A)·P(B|A)·P(C|B)·P(D|C)·P(E|D)·P(F|E)
-//                     P(b|a) estimated from the contig's own dinucleotide counts.
-//                     Removes both GC and dinucleotide-context bias (CpG suppression etc.)
-static int    g_gc_norm     = 1;    // RABBIT_GC_NORM: 0=off, 1=per-base, 2=dinucleotide
-
 // Environment-variable helpers.
 static const char *rb_getenv(const char *key) {
   const char *e = getenv(key);
   return (e && e[0]) ? e : nullptr;
-}
-
-static bool rb_env_pmh_on() {
-  const char *e = rb_getenv("RABBIT_PMH");
-  return !e || e[0] != '0';
-}
-static bool rb_env_mutual_knn_on() {
-  const char *e = rb_getenv("RABBIT_MUTUAL_KNN");
-  return !e || e[0] != '0';
-}
-static int rb_env_gc_norm() {
-  const char *e = rb_getenv("RABBIT_GC_NORM");
-  return e ? std::atoi(e) : 1;
-}
-static double rb_env_neg_depth_thr() {
-  const char *e = rb_getenv("RABBIT_NEG_DEPTH");
-  return e ? std::atof(e) : -0.3;
-}
-// ── Shared-Nearest-Neighbour (SNN) edge reinforcement ────────────────────────
-// Shared-nearest-neighbour reinforcement uses local graph structure as an
-// independent support signal for an edge.
-// RABBIT_SNN=1 reweights each surviving edge by w' = w * (jaccard(N_i,N_j))^p
-// where N are the endpoints' neighbour sets on the surviving weighted graph
-// and p = RABBIT_SNN_POW (default 0.5, a geometric-mean-style blend). This has
-// It is a monotone reshaping of existing weights by a quantity computed from the
-// graph itself and only down-weights structurally unsupported edges.
-static bool rb_env_snn_on() {
-  const char *e = rb_getenv("RABBIT_SNN");
-  return e && e[0] != '0';
-}
-static double rb_env_snn_pow() {
-  const char *e = rb_getenv("RABBIT_SNN_POW");
-  double v = e ? std::atof(e) : 0.5;
-  return v < 0.0 ? 0.0 : v;
-}
-
-// ── Optional data-derived edge-weight cutoff ────────────────────────────────
-// RABBIT_EDGE_CUT can derive a cutoff from the unlabelled candidate-edge weight
-// distribution:
-//   fixed (default) : use min_edge_score
-//   otsu            : Otsu's method — the split that maximises between-class
-//                     variance of the positive edge-weight histogram (a
-//                     textbook, parameter-free bimodal separator; Otsu 1979)
-//   gmm             : 2-component 1D Gaussian mixture (EM), cut at the posterior
-//                     crossover of the low- vs high-weight components
-// Both methods model low- and high-weight modes and place the boundary between
-// them. They remain opt-in; the fixed mode preserves the command-line cutoff.
-static int rb_env_edge_cut_mode() {
-  const char *e = rb_getenv("RABBIT_EDGE_CUT");
-  if (!e) return 0;
-  if (!strcmp(e, "otsu")) return 1;
-  if (!strcmp(e, "gmm"))  return 2;
-  return 0;   // "fixed" or unrecognised → hand-set cutoff
 }
 
 // Per-edge coverage scoring has essentially uniform work (fixed sample count).
@@ -520,136 +260,6 @@ static void rb_apply_edge_weight_schedule() {
 static bool rb_env_wjac_bound_on() {
   const char *e = rb_getenv("RABBIT_WJAC_BOUND");
   return !e || e[0] != '0';
-}
-
-// Otsu threshold over the positive edge weights in (0, 1]. 256 bins is a
-// conventional 8-bit discretisation. Returns the upper edge
-// of the between-class-variance-maximising bin.
-static double rb_otsu_threshold(const std::vector<float> &vals) {
-  constexpr int NB = 256;
-  std::vector<double> hist(NB, 0.0);
-  double total = 0.0;
-  for (float v : vals) {
-    if (v <= 0.0f) continue;
-    int b = (int)(v * NB);
-    if (b >= NB) b = NB - 1;
-    if (b < 0) b = 0;
-    hist[b] += 1.0;
-    total += 1.0;
-  }
-  if (total <= 0.0) return 0.0;
-  double sumAll = 0.0;
-  for (int b = 0; b < NB; ++b) sumAll += (b + 0.5) * hist[b];
-  double wB = 0.0, sumB = 0.0, best = -1.0;
-  int bestBin = 0;
-  for (int b = 0; b < NB; ++b) {
-    wB += hist[b];
-    if (wB <= 0.0) continue;
-    double wF = total - wB;
-    if (wF <= 0.0) break;
-    sumB += (b + 0.5) * hist[b];
-    double mB = sumB / wB;
-    double mF = (sumAll - sumB) / wF;
-    double between = wB * wF * (mB - mF) * (mB - mF);
-    if (between > best) { best = between; bestBin = b; }
-  }
-  return (double)(bestBin + 1) / (double)NB;
-}
-
-// 2-component 1D Gaussian mixture via EM; returns the density crossover between
-// the low- and high-mean components (the Bayes-optimal split of the mixture).
-static double rb_gmm2_threshold(const std::vector<float> &vals) {
-  std::vector<double> x;
-  x.reserve(vals.size());
-  for (float v : vals) if (v > 0.0f) x.push_back((double)v);
-  if (x.size() < 8) return 0.0;
-  std::vector<double> xs = x;
-  std::sort(xs.begin(), xs.end());
-  double mu0 = xs[xs.size() / 4], mu1 = xs[(3 * xs.size()) / 4];
-  if (mu1 <= mu0) mu1 = mu0 + 1e-3;
-  double var0 = 0.01, var1 = 0.01, w0 = 0.5, w1 = 0.5;
-  auto gauss = [](double v, double mu, double var) {
-    double d = v - mu;
-    return std::exp(-0.5 * d * d / var) / std::sqrt(2.0 * M_PI * var);
-  };
-  for (int it = 0; it < 100; ++it) {
-    double s0 = 0, s1 = 0, m0 = 0, m1 = 0;
-    for (double v : x) {
-      double p0 = w0 * gauss(v, mu0, var0);
-      double p1 = w1 * gauss(v, mu1, var1);
-      double den = p0 + p1;
-      if (den <= 1e-300) continue;
-      double r0 = p0 / den, r1 = p1 / den;
-      s0 += r0; s1 += r1; m0 += r0 * v; m1 += r1 * v;
-    }
-    if (s0 < 1e-9 || s1 < 1e-9) break;
-    double nmu0 = m0 / s0, nmu1 = m1 / s1;
-    double v0 = 0, v1 = 0;
-    for (double v : x) {
-      double p0 = w0 * gauss(v, mu0, var0);
-      double p1 = w1 * gauss(v, mu1, var1);
-      double den = p0 + p1;
-      if (den <= 1e-300) continue;
-      double r0 = p0 / den, r1 = p1 / den;
-      v0 += r0 * (v - nmu0) * (v - nmu0);
-      v1 += r1 * (v - nmu1) * (v - nmu1);
-    }
-    mu0 = nmu0; mu1 = nmu1;
-    var0 = std::max(v0 / s0, 1e-6); var1 = std::max(v1 / s1, 1e-6);
-    w0 = s0 / (s0 + s1); w1 = s1 / (s0 + s1);
-  }
-  if (mu0 > mu1) { std::swap(mu0, mu1); std::swap(var0, var1); std::swap(w0, w1); }
-  double lo = mu0, hi = mu1;
-  for (int it = 0; it < 100; ++it) {
-    double mid = 0.5 * (lo + hi);
-    double p0 = w0 * gauss(mid, mu0, var0);
-    double p1 = w1 * gauss(mid, mu1, var1);
-    if (p0 > p1) lo = mid; else hi = mid;
-  }
-  return 0.5 * (lo + hi);
-}
-static double rb_env_split_sil() {
-  const char *e = rb_getenv("RABBIT_SPLIT_SIL");
-  return e ? std::atof(e) : 0.70;
-}
-static bool rb_env_bin_recruit() {
-  const char *e = rb_getenv("RABBIT_BIN_RECRUIT");
-  return !e || e[0] != '0';
-}
-static bool rb_env_depth_prefilter_on() {
-  const char *e = rb_getenv("RABBIT_DEPTH_PREFILTER");
-  return !e || e[0] != '0';
-}
-static bool rb_env_depth_parse_var() {
-  const char *e = rb_getenv("RABBIT_DEPTH_PARSE_VAR");
-  return e && e[0] == '1';
-}
-// RABBIT_DEPTH_SIM = fuse (default) | corr | wjac
-static int rb_env_depth_sim() {
-  const char *e = rb_getenv("RABBIT_DEPTH_SIM");
-  if (!e) return 2;                                          // default: fuse
-  if (e[0] == 'c' || e[0] == 'C' || e[0] == '0') return 0;  // correlation only
-  if (e[0] == 'w' || e[0] == 'W' || e[0] == '1') return 1;  // weighted Jaccard
-  return 2;                                                  // fuse corr+wjac
-}
-static int rb_env_depth_fuse() {
-  const char *e = rb_getenv("RABBIT_DEPTH_FUSE");
-  if (!e) return 1;                                          // default: min
-  if (e[0] == 'g' || e[0] == 'G' || e[0] == '0') return 0;  // geometric mean
-  if (e[0] == 'p' || e[0] == 'P' || e[0] == '2') return 2;  // product
-  return 1;                                                  // min
-}
-static bool rb_env_depth_wjac_norm_on() {
-  const char *e = rb_getenv("RABBIT_DEPTH_WJAC_NORM");
-  return !e || e[0] != '0';
-}
-static double rb_env_depth_wjac_cut() {
-  const char *e = rb_getenv("RABBIT_DEPTH_WJAC_CUT");
-  return e ? std::atof(e) : 0.0;
-}
-static bool rb_env_depth_wjac_gate() {
-  const char *e = rb_getenv("RABBIT_DEPTH_WJAC_GATE");
-  return e && e[0] == '1';
 }
 
 // Weighted-Jaccard abundance similarity on RAW per-sample depths (g_depth_raw),
@@ -695,15 +305,6 @@ static void rebuild_depth_wjac_totals() {
 
 // Jaccard of non-negative vectors satisfies
 //   J_ij <= min(T_i, T_j) / max(T_i, T_j).
-// For the default fuse w = min(max(ρ,0), J) the same bound is an upper bound
-// on the fused weight; product fuse is likewise ≤ J; geometric mean is ≤ √J.
-static inline double coverage_jaccard_pass_cut() {
-  double cut = (double)min_edge_weight;
-  if (g_depth_sim == 1 && g_depth_wjac_cut > cut) cut = g_depth_wjac_cut;
-  if (g_depth_sim == 2 && g_depth_fuse != 1 && g_depth_fuse != 2)
-    cut *= cut;  // w = sqrt(cp * J) <= sqrt(J)
-  return cut;
-}
 
 static inline bool wjac_total_bound_rejects(size_t i, size_t j) {
   if (!g_wjac_bound_on) return false;
@@ -717,12 +318,10 @@ static inline bool wjac_total_bound_rejects(size_t i, size_t j) {
 }
 
 static void prepare_coverage_edge_scoring() {
-  g_wjac_bound_on = rb_env_wjac_bound_on() && !low_sample_coverage() &&
-                    (g_depth_sim == 1 ||
-                     (g_depth_sim == 2 && num_depth_samples > 1));
+  g_wjac_bound_on = rb_env_wjac_bound_on() && !low_sample_coverage();
   rebuild_depth_wjac_totals();
   if (g_wjac_bound_on && g_depth_wjac_tot.empty()) g_wjac_bound_on = false;
-  const double cut = g_wjac_bound_on ? coverage_jaccard_pass_cut() : 0.0;
+  const double cut = g_wjac_bound_on ? min_edge_weight : 0.0;
   g_wjac_bound_cut_adj = (cut > 0.0) ? (cut * (1.0 - 1e-6) - 1e-12) : 0.0;
   if (!(g_wjac_bound_cut_adj > 0.0)) g_wjac_bound_on = false;
   rb_apply_edge_weight_schedule();
@@ -940,79 +539,16 @@ static inline int32_t unit_dot_q8_vnni(const int8_t *__restrict__ a,
 }
 #endif
 
-// Conjunctive dual depth correlation: min(corr over all-read half, corr over
-// unique-read half), using the per-half unit rows. Both halves are unit vectors
-// so each block dot is a correlation in [-1,1]; the min is the conservative
-// "agree on BOTH coverage views" signal that suppresses cross-strain edges.
-static inline double depth_corr_conj(size_t i, size_t j) {
-  if (g_depth_unit_blk.empty()) return depth_corr_fast(i, j);
-  const size_t S = num_depth_samples, Sh = S / 2;
-  const float *a = g_depth_unit_blk.data() + i * S;
-  const float *b = g_depth_unit_blk.data() + j * S;
-  double s0 = 0.0, s1 = 0.0;
-  for (size_t k = 0; k < Sh; ++k)      s0 += (double)a[k] * (double)b[k];
-  for (size_t k = Sh; k < S; ++k)      s1 += (double)a[k] * (double)b[k];
-  return s0 < s1 ? s0 : s1;
-}
-
-static inline double snv_traj_cos(size_t i, size_t j) {
-  // |cosine| of two unit trajectories; <0 means "no fingerprint for the pair".
-  if (!g_snv_traj_have[i] || !g_snv_traj_have[j]) return -1.0;
-  const size_t S = num_depth_samples;
-  const float *a = g_snv_traj.data() + i * S;
-  const float *b = g_snv_traj.data() + j * S;
-  double d = 0.0;
-  for (size_t k = 0; k < S; ++k) d += (double)a[k] * (double)b[k];
-  return d < 0 ? -d : d;   // both unit ⇒ |dot| = |cos|
-}
-
-// Coverage edge weight, dispatching on g_depth_sim. Sets ok=false for a
-// non-finite correlation or an edge rejected by an enabled evidence gate.
 static inline double depth_edge_term(size_t i, size_t j, bool &ok) {
   ok = true;
   if (low_sample_coverage()) return cal_depth_mean_ratio(i, j);
-  // SNV-aware strain gate (opt-in): when both contigs carry a trajectory
-  // fingerprint and it strongly DISAGREES, they are different strains that
-  // cross-mapping made look depth-similar — cut the edge to protect purity.
-  if (g_snv_edge) {
-    double sc = snv_traj_cos(i, j);
-    if (sc >= 0.0 && sc < g_snv_edge_lo) { ok = false; return 0.0; }
-  }
-  if (g_depth_sim == 1) {                        // weighted Jaccard (magnitude)
-    double wj = cal_depth_wjac(i, j);
-    if (!std::isfinite(wj)) { ok = false; return 0.0; }
-    if (g_depth_wjac_cut > 0.0 && wj < g_depth_wjac_cut) { ok = false; return 0.0; }
-    // Hybrid: keep correlation's signed negative gate for strain separation.
-    if (g_depth_wjac_gate && num_depth_samples > 1 && g_neg_depth_thr > -0.99) {
-      double corr = depth_corr_fast(i, j);
-      if (std::isfinite(corr) && corr < g_neg_depth_thr) { ok = false; return 0.0; }
-    }
-    return wj < 0.0 ? 0.0 : (wj > 1.0 ? 1.0 : wj);
-  }
-  double corr = g_dual_conj ? depth_corr_conj(i, j)
-                            : depth_corr_fast(i, j);   // Spearman (default)
-  if (!std::isfinite(corr)) { ok = false; return 0.0; }
-  if (g_neg_depth_thr > -0.99 && corr < g_neg_depth_thr) { ok = false; return 0.0; }
-  double cp = corr < 0.0 ? 0.0 : corr;
-  if (g_depth_sim == 2 && num_depth_samples > 1) {
-    // Fusion: require BOTH shape (corr) and magnitude (wjac) to agree.  Keeps
-    // corr's signed gate (above) AND its specificity, while letting magnitude
-    // refine same-organism edges.  Conjunctive → cross-organism pairs whose
-    // magnitude coincides but pattern doesn't are suppressed.
-    double wj = cal_depth_wjac(i, j);
-    if (!std::isfinite(wj)) wj = 0.0;
-    wj = wj < 0.0 ? 0.0 : (wj > 1.0 ? 1.0 : wj);
-    switch (g_depth_fuse) {
-      case 1:  return cp < wj ? cp : wj;          // min
-      case 2:  return cp * wj;                    // product
-      default: return std::sqrt(cp * wj);         // geometric mean
-    }
-  }
-  return cp;
+  const double corr = depth_corr_fast(i, j);
+  if (!std::isfinite(corr) || corr < -0.3) { ok = false; return 0.0; }
+  const double wj = cal_depth_wjac(i, j);
+  return std::isfinite(wj) ? std::min(std::max(corr, 0.0), std::clamp(wj, 0.0, 1.0)) : 0.0;
 }
 
-// Shared by production, graph reuse and stability certification. Coverage
-// determines the weight whenever it is available; PMH selects candidate edges.
+// PMH selects neighbours. Coverage determines the edge weight.
 static inline double depth_graph_raw_weight(size_t i, size_t j,
                                            StoredDistance composition) {
   if (num_depth_samples == 0) return (double)composition;
@@ -1025,7 +561,6 @@ static inline double depth_graph_raw_weight(size_t i, size_t j,
 static inline StoredDistance rb_apply_depth_weight(double w) {
   if (num_depth_samples > 0 &&
       (!std::isfinite(w) || w < (double)min_edge_weight)) return 0.0f;
-  if (g_edge_power != 1.0 && w > 0.0) w = std::pow(w, g_edge_power);
   return (StoredDistance)w;
 }
 
@@ -1068,141 +603,10 @@ static void dump_coverage_edge_scores(const Graph &g) {
                   g.from.size(), path);
 }
 
-// IDF (inverse document frequency) normalization for PMH k-mer weights.
-// Controlled by RABBIT_IDF_NORM=1 (requires g_gc_norm>0 and k==4).
-//
-// After building per-contig GC-normalized frequency vectors, computes a
-// global IDF weight for each canonical 4-mer:
-//   IDF(v) = log2((N+1) / (df(v)+0.5))
-// where df(v) = number of contigs in which canonical k-mer v is present.
-// Final weight = GC_norm_weight(v) × IDF(v), down-weighting ubiquitous
-// k-mers and amplifying organism-specific ones — similar to TF-IDF in NLP.
-// Stored exact k=4 frequencies (size nobs×256) are freed after rebuild.
-static bool              g_idf_norm = false;
-static std::vector<float> g_k4freq_flat; // nobs × 256, non-canonical entries=0
-
-// Exact k=4 cosine similarity mode (RABBIT_EXACT_COS=1, requires g_gc_norm>0 and k==4).
-//
-// Replaces PMH Jaccard with exact dot-product of L2-normalised GC-norm k=4
-// frequency vectors (size nobs×256, non-canonical entries=0).  More accurate
-// than sketch-based approximation on normalised k-mer frequency profiles.
-// Storage: ~30 MB for N=30k contigs.  Comparison cost: 256 FMAs per pair.
-static bool              g_exact_cos_cmp = false;
 static bool rb_use_win16() {
   const char *bits = getenv("RABBIT_WIN_BITS");
-  const char *lsh = getenv("RABBIT_LSH");
-  return (!bits || atoi(bits) == 16) && !(lsh && lsh[0] == '1') && !g_exact_cos_cmp;
+  return !bits || atoi(bits) == 16;
 }
-static std::vector<float> g_k4cosine_flat; // nobs × 256, L2-normalised GC-norm freqs
-
-// Fast Jaccard on raw pointers (no virtual dispatch, no null checks).
-// a, b: pointers to the start of two signature rows in g_sig_flat.
-// Layout: plane p, word w  →  a[p*nw + w].
-#if defined(__AVX512F__) && defined(__AVX512VPOPCNTDQ__)
-#include <immintrin.h>
-// AVX-512 VPOPCNTDQ path: process 8 × uint64 per cycle.
-// Handles the common case np∈{1,2} explicitly (unrolled inner-p loop).
-static inline double jaccard_raw(const uint64_t* __restrict__ a,
-                                  const uint64_t* __restrict__ b,
-                                  uint32_t nw, uint32_t np, uint32_t m) {
-    const uint32_t rem  = m & 63;
-    const uint64_t lastmask = (rem == 0) ? ~0ULL : ((1ULL << rem) - 1);
-    const uint32_t full = (rem == 0) ? nw : (nw - 1);  // words without tail
-    __m512i vsum = _mm512_setzero_si512();
-
-    uint32_t w = 0;
-    if (np == 1) {
-        for (; w + 8 <= full; w += 8) {
-            __m512i va = _mm512_loadu_si512((const __m512i*)(a + w));
-            __m512i vb = _mm512_loadu_si512((const __m512i*)(b + w));
-            __m512i vmatch = _mm512_ternarylogic_epi64(va, vb, _mm512_set1_epi64(-1LL), 0x09);
-            // ternary: A XNOR B = ~(A^B): LUT value for (NOT (A XOR B)) = 0x09 → wrong
-            // Correct: XNOR = ~(A XOR B). Use: 0x09? No.
-            // A XOR B = 0x66, NOT = ~0x66 = 0x99. So ternarylogic with C=all-ones: result[i] = ~(a[i]^b[i])
-            // ternarylogic(A,B,C,0x09) = A AND (NOT B): wrong.
-            // Correct ternarylogic for ~(A^B): A XNOR B = (A AND B) OR (NOT A AND NOT B)
-            //   truth table: A=0,B=0 → 1; A=0,B=1 → 0; A=1,B=0 → 0; A=1,B=1 → 1 → 1001 = 0x09? No.
-            // Actually ternarylogic indexes the truth table where bit0 = A=0,B=0,C=0;
-            // For XNOR(A,B): (A==B) = 1 when both same.
-            // truth table for XNOR(A,B): ABC: 000→1, 001→1, 010→0, 011→0, 100→0, 101→0, 110→1, 111→1
-            // = binary 11000011 = 0xC3 (but indexed from LSB: bit0 for ABC=000, etc.)
-            // Hmm, ternarylogic actually only uses 2 inputs for XNOR; C is ignored here.
-            // _mm512_ternarylogic_epi64(A,B,C,imm8): bit i of result = imm8[4*(A_bit_i)+2*(B_bit_i)+(C_bit_i)]
-            // For XNOR(A,B) ignoring C: bit = imm8[4*a + 2*b + c]
-            // a=0,b=0: both c=0,1 → 1,1 → bits 0,1 = 11
-            // a=0,b=1: both c=0,1 → 0,0 → bits 2,3 = 00
-            // a=1,b=0: both c=0,1 → 0,0 → bits 4,5 = 00
-            // a=1,b=1: both c=0,1 → 1,1 → bits 6,7 = 11
-            // = 0b11000011 = 0xC3
-            vmatch = _mm512_ternarylogic_epi64(va, vb, va, 0xC3);  // ~(A^B)
-            vsum = _mm512_add_epi64(vsum, _mm512_popcnt_epi64(vmatch));
-        }
-    } else if (np == 2) {
-        const uint64_t* a1 = a + nw;
-        const uint64_t* b1 = b + nw;
-        for (; w + 8 <= full; w += 8) {
-            __m512i va0 = _mm512_loadu_si512((const __m512i*)(a  + w));
-            __m512i vb0 = _mm512_loadu_si512((const __m512i*)(b  + w));
-            __m512i va1v= _mm512_loadu_si512((const __m512i*)(a1 + w));
-            __m512i vb1v= _mm512_loadu_si512((const __m512i*)(b1 + w));
-            // match = ~(a0^b0) & ~(a1^b1)  (bucket matches iff both planes agree)
-            __m512i xn0 = _mm512_ternarylogic_epi64(va0, vb0, va0, 0xC3);
-            __m512i xn1 = _mm512_ternarylogic_epi64(va1v, vb1v, va1v, 0xC3);
-            __m512i vmatch = _mm512_and_si512(xn0, xn1);
-            vsum = _mm512_add_epi64(vsum, _mm512_popcnt_epi64(vmatch));
-        }
-    } else {
-        for (; w + 8 <= full; w += 8) {
-            __m512i vmatch = _mm512_set1_epi64(-1LL);
-            for (uint32_t p = 0; p < np; ++p) {
-                __m512i va = _mm512_loadu_si512((const __m512i*)(a + p*nw + w));
-                __m512i vb = _mm512_loadu_si512((const __m512i*)(b + p*nw + w));
-                vmatch = _mm512_and_si512(vmatch,
-                            _mm512_ternarylogic_epi64(va, vb, va, 0xC3));
-            }
-            vsum = _mm512_add_epi64(vsum, _mm512_popcnt_epi64(vmatch));
-        }
-    }
-    // Horizontal sum of vsum
-    uint64_t matches = (uint64_t)_mm512_reduce_add_epi64(vsum);
-
-    // Scalar tail (remaining full words)
-    for (; w < full; ++w) {
-        uint64_t msk = ~0ULL;
-        for (uint32_t p = 0; p < np; ++p)
-            msk &= ~(a[p*nw + w] ^ b[p*nw + w]);
-        matches += (uint64_t)__builtin_popcountll(msk);
-    }
-    // Last partial word (if any)
-    if (rem != 0) {
-        uint64_t msk = ~0ULL;
-        for (uint32_t p = 0; p < np; ++p)
-            msk &= ~(a[p*nw + full] ^ b[p*nw + full]);
-        matches += (uint64_t)__builtin_popcountll(msk & lastmask);
-    }
-    return (double)matches / (double)m;
-}
-#else
-// Generic scalar fallback (also compiled on non-AVX-512 hosts).
-static inline double jaccard_raw(const uint64_t* __restrict__ a,
-                                  const uint64_t* __restrict__ b,
-                                  uint32_t nw, uint32_t np, uint32_t m) {
-    const uint32_t full = (m % 64 == 0) ? nw : (nw - 1);
-    const uint32_t rem  = m & 63;
-    const uint64_t lastmask = (rem == 0) ? ~0ULL : ((1ULL << rem) - 1);
-    uint64_t matches = 0;
-    for (uint32_t w = 0; w < nw; ++w) {
-        uint64_t msk = ~0ULL;
-        for (uint32_t p = 0; p < np; ++p) {
-            const size_t off = (size_t)p * nw + w;
-            msk &= ~(a[off] ^ b[off]);
-        }
-        if (w >= full) msk &= lastmask;
-        matches += (uint64_t)__builtin_popcountll(msk);
-    }
-    return (double)matches / (double)m;
-}
-#endif
 
 static inline void rb_release_scratch_pages() {
 #ifdef __GLIBC__
@@ -1355,7 +759,7 @@ static inline uint32_t pmh_match_count16(const uint16_t *__restrict__ a,
 // Shared by the 32-bit and 16-bit similarity paths so both stretch identically.
 static inline double pmh_sv_from_count(uint32_t cnt) {
   double j = (double)cnt * g_inv_pmh_m;
-  if (g_pmh_base_on && g_pmh_baseline > 0.0 && g_pmh_baseline < 1.0) {
+  if (g_pmh_baseline > 0.0 && g_pmh_baseline < 1.0) {
     j = (j - g_pmh_baseline) * g_inv_one_minus_b0;
     if (j < 0.0) j = 0.0;
   }
@@ -1379,7 +783,7 @@ static inline double pmh_sim_rows(const uint32_t *__restrict__ a,
   // Baseline correction: stretch [b0, 1] → [0, 1] so composition differences
   // regain dynamic range (analogous to b-bit MinHash's (p-2^-b)/(1-2^-b)).
   // Multiply by precomputed 1/(1-b0) instead of dividing.
-  if (g_pmh_base_on && g_pmh_baseline > 0.0 && g_pmh_baseline < 1.0) {
+  if (g_pmh_baseline > 0.0 && g_pmh_baseline < 1.0) {
     j = (j - g_pmh_baseline) * g_inv_one_minus_b0;
     if (j < 0.0) j = 0.0;
   }
@@ -1392,10 +796,6 @@ static inline double pmh_sim_rows(const uint32_t *__restrict__ a,
 // random (mostly unrelated) contig pairs.  With ~10^3 genomes the chance two
 // random contigs share a genome is <1%, so the median is firmly the unrelated
 // mode. Cheap (sampled), called once before graph construction.
-// Forward declaration needed by estimate_pmh_baseline (defined below graph_sim)
-static inline double k4_cosine_sim(const float * __restrict__ a,
-                                   const float * __restrict__ b);
-
 static double estimate_pmh_baseline(size_t nobs) {
   if (nobs < 4) return 0.0;
   const size_t NP = 30000;
@@ -1406,11 +806,7 @@ static double estimate_pmh_baseline(size_t nobs) {
   for (size_t s = 0; s < NP; ++s) {
     size_t i = uni(rng), j = uni(rng);
     if (i == j) continue;
-    if (g_exact_cos_cmp && !g_k4cosine_flat.empty()) {
-      const float *a = g_k4cosine_flat.data() + i * 256;
-      const float *b = g_k4cosine_flat.data() + j * 256;
-      vals.push_back((float)k4_cosine_sim(a, b));
-    } else if (g_win_bits == 8) {
+    if (g_win_bits == 8) {
       vals.push_back(float(double(pmh_match_bytes(i, j)) * g_inv_pmh_m));
     } else if (g_win_bits == 16) {
       if (g_pmh_m == 0) continue;
@@ -1429,63 +825,17 @@ static double estimate_pmh_baseline(size_t nobs) {
   return (double)vals[vals.size() / 2];
 }
 
-// Exact cosine similarity from L2-normalised k=4 GC-norm frequency vectors.
-// a,b: pointers to 256-float L2-normalised rows in g_k4cosine_flat.
-// Dot product of L2-normalised vectors = cosine similarity ∈ [0,1].
-static inline double k4_cosine_sim(const float * __restrict__ a,
-                                   const float * __restrict__ b) {
-  double s = 0.0;
-#if defined(__AVX512F__)
-  __m512 acc = _mm512_setzero_ps();
-  for (int v = 0; v < 256; v += 16)
-    acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + v), _mm512_loadu_ps(b + v), acc);
-  s = (double)_mm512_reduce_add_ps(acc);
-#elif defined(__AVX2__)
-  // AVX2 fallback: two 8-lane accumulators over the fixed 256-float rows.
-  __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
-  for (int v = 0; v < 256; v += 16) {
-    acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(a + v),     _mm256_loadu_ps(b + v)));
-    acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_loadu_ps(a + v + 8), _mm256_loadu_ps(b + v + 8)));
-  }
-  __m256 v8 = _mm256_add_ps(acc0, acc1);
-  __m128 lo = _mm_add_ps(_mm256_castps256_ps128(v8), _mm256_extractf128_ps(v8, 1));
-  lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
-  lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 0x1));
-  s = (double)_mm_cvtss_f32(lo);
-#else
-  for (int v = 0; v < 256; ++v) s += (double)a[v] * (double)b[v];
-#endif
-  return (s < 0.0) ? 0.0 : (s > 1.0) ? 1.0 : s;
-}
-
-// Unified pairwise similarity dispatcher used by graph construction. Selects
-// the weighted-ProbMinHash winners path (RABBIT_PMH=1),
-// exact k=4 cosine similarity (RABBIT_EXACT_COS=1), or the default OPH path.
 static inline double graph_sim(size_t i, size_t j) {
-  if (g_exact_cos_cmp && !g_k4cosine_flat.empty()) {
-    const float *a = g_k4cosine_flat.data() + i * 256;
-    const float *b = g_k4cosine_flat.data() + j * 256;
-    double s = k4_cosine_sim(a, b);
-    // Apply same baseline correction as PMH mode
-    if (g_pmh_base_on && g_pmh_baseline > 0.0 && g_pmh_baseline < 1.0)
-      s = (s - g_pmh_baseline) / (1.0 - g_pmh_baseline);
-    return (s < 0.0) ? 0.0 : (s > 1.0) ? 1.0 : s;
+  if (g_win_bits == 8)
+    return pmh_sv_from_count(pmh_match_bytes(i, j));
+  if (g_win_bits == 16) {
+    const uint16_t *a = g_win16.data() + (size_t)i * g_pmh_m;
+    const uint16_t *b = g_win16.data() + (size_t)j * g_pmh_m;
+    return pmh_sv_from_count(pmh_match_count16(a, b, g_pmh_m));
   }
-  if (g_pmh_mode) {
-    if (g_win_bits == 8)
-      return pmh_sv_from_count(pmh_match_bytes(i, j));
-    if (g_win_bits == 16) {
-      const uint16_t *a = g_win16.data() + (size_t)i * g_pmh_m;
-      const uint16_t *b = g_win16.data() + (size_t)j * g_pmh_m;
-      return pmh_sv_from_count(pmh_match_count16(a, b, g_pmh_m));
-    }
-    const uint32_t *a = g_win_flat.data() + (size_t)i * g_pmh_m;
-    const uint32_t *b = g_win_flat.data() + (size_t)j * g_pmh_m;
-    return pmh_sim_rows(a, b, g_pmh_m);
-  }
-  const size_t st = (size_t)g_sig_nw * g_sig_np;
-  return jaccard_raw(g_sig_flat.data() + i * st, g_sig_flat.data() + j * st,
-                     g_sig_nw, g_sig_np, g_sig_m);
+  const uint32_t *a = g_win_flat.data() + (size_t)i * g_pmh_m;
+  const uint32_t *b = g_win_flat.data() + (size_t)j * g_pmh_m;
+  return pmh_sim_rows(a, b, g_pmh_m);
 }
 
 // Build a weighted ProbMinHash4 sketch for one contig and copy its
@@ -1495,8 +845,6 @@ static inline double graph_sim(size_t i, size_t j) {
 // `scratch` is a caller
 // owned reusable buffer (avoids per-contig reallocation in the parallel loop).
 // out_winners32: folded 32-bit winners (for SIMD pmh_match_frac kernel)
-// out_winners64: full 64-bit winners (for inverted-index key lookup), may be null
-// out_keys:      getWinnerIndexKeys() output (64-bit, for index building), may be null
 static const rabbit_pmh::Table *pmh_table(uint32_t m, uint64_t seed) {
   static const rabbit_pmh::Table unit(m, seed);
   return unit.width == m && unit.seed == seed ? &unit : nullptr;
@@ -1505,9 +853,6 @@ static const rabbit_pmh::Table *pmh_table(uint32_t m, uint64_t seed) {
 static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
                               uint64_t seed, uint32_t *out_winners32,
                               std::vector<uint64_t> &scratch,
-                              uint64_t *out_winners64 = nullptr,
-                              std::vector<uint64_t> *out_keys = nullptr,
-                              float *out_k4freq = nullptr,
                               uint8_t *out_codes = nullptr) {
   // Thread-local pooled sketch: reuse one ProbMinHash4 per worker thread across
   // all contigs instead of constructing/destroying one per contig.  This removes
@@ -1519,12 +864,8 @@ static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
   static thread_local uint32_t tl_m = 0;
   static thread_local int      tl_k = 0;
   static thread_local uint64_t tl_seed = 0;
-  // A bounded, process-wide table covers the default 4-mer histogram.
-  // Other widths, inverted-index requests and longer words use the generator.
-  const rabbit_pmh::Table *table = nullptr;
-  if (k == 4 && m <= 2048 && !out_keys) {
-    table = pmh_table(m, seed);
-  }
+  // Larger sketches use the same generator without a table.
+  const auto *table = m <= 2048 ? pmh_table(m, seed) : nullptr;
   rabbit_pmh::Weights weights{};
   if (!table && (!tl_pmh || tl_m != m || tl_k != k || tl_seed != seed)) {
     tl_pmh.reset(new Sketch::ProbMinHash4(m, k, seed));
@@ -1536,166 +877,60 @@ static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
     if (table) weights[key] = weight;
     else tl_pmh->addHash(key, weight);
   };
-  if (len >= (size_t)k && k >= 1 && k <= 32) {
-    const uint64_t mask = (k >= 32) ? ~0ULL : ((1ULL << (2 * k)) - 1);
-    const int hishift = 2 * (k - 1);
-    uint64_t fwd = 0, rev = 0;
+  if (len >= g_pmh_k) {
+    constexpr size_t NB = rabbit_pmh::words;
+    scratch.assign(NB, 0);
+    size_t total = 0;
     int valid = 0;
-    // Small-k fast path: the canonical-code universe is 4^k, so for k<=8
-    // (<=65536 buckets) a direct frequency histogram is far cheaper than
-    // sorting every k-mer. Exact-equivalent to the sort/run-length path.
-    if (k <= 8) {
-      const size_t NB = (size_t)1 << (2 * k);
-      scratch.assign(NB, 0);
-      size_t total = 0;
-      // Base + dinucleotide frequency counts for normalisation (A=0,C=1,G=2,T=3)
-      uint64_t base_cnt[4]    = {};
-      uint64_t dinuc_cnt[4][4] = {};
-      if (k == 4 && g_gc_norm <= 1) {
-        // A four-base window fits in a byte. Canonicalize with one small
-        // lookup, and skip the unused Markov transition counts.
-        uint8_t word = 0;
-        for (size_t i = 0; i < len; ++i) {
-          const uint8_t b = rabbit_sketch::RB_BASE_ENC_LUT[(uint8_t)seq[i]];
-          if (b == 255) { valid = 0; continue; }
-          ++base_cnt[b];
-          word = uint8_t((word << 2) | b);
-          if (++valid >= 4) { ++scratch[rabbit_pmh::canonical_key[word]]; ++total; }
+    uint64_t base_cnt[4] = {};
+    uint8_t word = 0;
+    for (size_t i = 0; i < len; ++i) {
+      const uint8_t b = rabbit_pmh::RB_BASE_ENC_LUT[(uint8_t)seq[i]];
+      if (b == 255) { valid = 0; continue; }
+      ++base_cnt[b];
+      word = uint8_t((word << 2) | b);
+      if (++valid >= 4) { ++scratch[rabbit_pmh::canonical_key[word]]; ++total; }
+    }
+    if (total) {
+      // E(v) = P(v) + 1_{v != rc(v)} P(rc(v)), matching canonical counts.
+      const size_t vb = base_cnt[0]+base_cnt[1]+base_cnt[2]+base_cnt[3];
+      double p[4];
+      for (int b = 0; b < 4; ++b) p[b] = vb > 0 ? (double)base_cnt[b]/(double)vb : 0.25;
+      const double inv = 1.0 / (double)total;
+      for (uint64_t v = 0; v < NB; ++v) {
+        if (!scratch[v]) continue;
+        double p_fwd = 1.0, p_rev = 1.0;
+        uint64_t code = v;
+        uint64_t rc = 0;
+        for (int pos = 0; pos < k; ++pos) {
+          const uint8_t b = (uint8_t)(code & 3u);
+          p_fwd *= p[b];
+          p_rev *= p[3u - b];
+          rc = (rc << 2) | (uint64_t)(3u - b);
+          code >>= 2;
         }
-      } else {
-        uint8_t  prev_base = 255;
-        for (size_t i = 0; i < len; ++i) {
-          const uint8_t b = rabbit_sketch::RB_BASE_ENC_LUT[(uint8_t)seq[i]];
-          if (b == 255) { valid = 0; fwd = 0; rev = 0; prev_base = 255; continue; }
-          base_cnt[b]++;
-          if (prev_base != 255) dinuc_cnt[prev_base][b]++;
-          prev_base = b;
-          fwd = ((fwd << 2) | b) & mask;
-          rev = (rev >> 2) | ((uint64_t)(3u ^ b) << hishift);
-          if (++valid >= k) { ++scratch[(fwd <= rev) ? fwd : rev]; ++total; }
-        }
-      }
-      if (total) {
-        if (!g_gc_norm) {
-          // Original path: raw normalised frequency as weight.
-          const double inv = 1.0 / (double)total;
-          for (uint64_t v = 0; v < NB; ++v)
-            if (scratch[v]) add(v, (double)scratch[v] * inv);
-        } else if (g_gc_norm == 1) {
-          // Mode 1: per-base independence model.
-          // E(v) = P(v) + 1_{v != rc(v)} P(rc(v)), matching canonical counts.
-          const size_t vb = base_cnt[0]+base_cnt[1]+base_cnt[2]+base_cnt[3];
-          double p[4];
-          for (int b = 0; b < 4; ++b) p[b] = vb > 0 ? (double)base_cnt[b]/(double)vb : 0.25;
-          const double inv = 1.0 / (double)total;
-          if (out_k4freq && k == 4) std::fill(out_k4freq, out_k4freq + 256, 0.0f);
-          for (uint64_t v = 0; v < NB; ++v) {
-            if (!scratch[v]) continue;
-            double p_fwd = 1.0, p_rev = 1.0;
-            uint64_t code = v;
-            uint64_t rc = 0;
-            for (int pos = 0; pos < k; ++pos) {
-              const uint8_t b = (uint8_t)(code & 3u);
-              p_fwd *= p[b];
-              p_rev *= p[3u - b];
-              rc = (rc << 2) | (uint64_t)(3u - b);
-              code >>= 2;
-            }
-            const double obs_f = (double)scratch[v] * inv;
-            // Canonical counts already collapse x and rc(x) into one bucket.
-            // Palindromes (x == rc(x)) must not be charged twice.
-            const double exp_f = p_fwd + ((rc == v) ? 0.0 : p_rev);
-            const double w = (exp_f > 1e-14) ? obs_f / exp_f : 0.0;
-            if (w > 0.0) {
-              add(v, w);
-              if (out_k4freq && k == 4) out_k4freq[v] = (float)w;
-            }
-          }
-        } else {
-          // Mode 2: first-order Markov (dinucleotide) model.
-          // P(ABCDEF) = P(A) × P(B|A) × P(C|B) × P(D|C) × P(E|D) × P(F|E)
-          // P(b|a) estimated from contig's own dinucleotide counts (+ pseudocount=1).
-          // Complement mapping A(0)↔T(3), C(1)↔G(2), i.e. comp = 3-b.
-          const size_t vb = base_cnt[0]+base_cnt[1]+base_cnt[2]+base_cnt[3];
-          double p_mono[4];
-          for (int b = 0; b < 4; ++b)
-            p_mono[b] = vb > 0 ? (base_cnt[b] + 1.0) / (vb + 4.0) : 0.25;
-          // Conditional P(b|a) with Laplace pseudocount=1
-          double p_cond[4][4];
-          for (int a = 0; a < 4; ++a) {
-            double rs = 4.0;  // pseudocount sum
-            for (int b = 0; b < 4; ++b) rs += dinuc_cnt[a][b];
-            for (int b = 0; b < 4; ++b)
-              p_cond[a][b] = (dinuc_cnt[a][b] + 1.0) / rs;
-          }
-          const double inv = 1.0 / (double)total;
-          for (uint64_t v = 0; v < NB; ++v) {
-            if (!scratch[v]) continue;
-            // Decode k bases: bases[0]=lsb=first in sequence
-            uint8_t bases[8];   // max k=8
-            { uint64_t code = v; for (int i = 0; i < k; ++i) { bases[i]=(uint8_t)(code&3u); code>>=2; } }
-            // P(fwd)
-            double p_fwd = p_mono[bases[0]];
-            for (int i = 1; i < k; ++i) p_fwd *= p_cond[bases[i-1]][bases[i]];
-            // P(rev_comp): reverse the complement sequence
-            // rev_comp[i] = 3 - bases[k-1-i]
-            double p_rev = p_mono[3u - bases[k-1]];
-            for (int i = 1; i < k; ++i)
-              p_rev *= p_cond[3u - bases[k-i]][3u - bases[k-1-i]];
-            uint64_t rc = 0;
-            for (int i = 0; i < k; ++i)
-              rc = (rc << 2) | (uint64_t)(3u - bases[i]);
-            const double exp_f = p_fwd + ((rc == v) ? 0.0 : p_rev);
-            const double obs_f = (double)scratch[v] * inv;
-            const double w = (exp_f > 1e-16) ? obs_f / exp_f : 0.0;
-            if (w > 0.0) add(v, w);
-          }
-        }
-      }
-    } else {
-      scratch.clear();
-      for (size_t i = 0; i < len; ++i) {
-        const uint8_t b = rabbit_sketch::RB_BASE_ENC_LUT[(uint8_t)seq[i]];
-        if (b == 255) { valid = 0; fwd = 0; rev = 0; continue; }
-        fwd = ((fwd << 2) | b) & mask;
-        rev = (rev >> 2) | ((uint64_t)(3u ^ b) << hishift);
-        if (++valid >= k)
-          scratch.push_back((fwd <= rev) ? fwd : rev);
-      }
-      if (!scratch.empty()) {
-        std::sort(scratch.begin(), scratch.end());
-        const double inv = 1.0 / (double)scratch.size();
-        size_t i = 0;
-        while (i < scratch.size()) {
-          size_t j = i + 1;
-          while (j < scratch.size() && scratch[j] == scratch[i]) ++j;
-          add(scratch[i], (double)(j - i) * inv);
-          i = j;
-        }
+        const double obs_f = (double)scratch[v] * inv;
+        // Canonical counts already collapse x and rc(x) into one bucket.
+        // Palindromes (x == rc(x)) must not be charged twice.
+        const double exp_f = p_fwd + ((rc == v) ? 0.0 : p_rev);
+        const double w = (exp_f > 1e-14) ? obs_f / exp_f : 0.0;
+        if (w > 0.0) add(v, w);
       }
     }
   }
   if (table) {
     if (out_codes) table->evaluate_bytes(weights, out_codes);
-    else table->evaluate(weights, out_winners32, out_winners64);
+    else table->evaluate(weights, out_winners32, nullptr);
     return;
   }
   Sketch::ProbMinHash4 &pmh = *tl_pmh;
-  // Extract full-64-bit index keys (before folding).
-  if (out_keys) pmh.getWinnerIndexKeys(*out_keys);
-
   const uint64_t *w64 = pmh.getWinners();
   for (uint32_t r = 0; r < m; ++r) {
     uint64_t h = w64[r];
-    if (out_winners64) out_winners64[r] = h;
     // Fold 64→32 for the fast SIMD pairwise kernel.
     out_winners32[r] = (uint32_t)(h ^ (h >> 32));
   }
 }
-
-// OPH inverted index built inline during sketch construction (RABBIT_GRAPH_INDEX=1).
-// Nullptr when not in use (default: all-pairs path).
-static std::unique_ptr<rabbit_invidx::InvertedIndex> g_inv_idx;
 
 // ── OMP reduction operators (must be visible before parallel loops) ───────
 #pragma omp declare reduction (merge_size_t : std::vector<size_t> : omp_out.insert(omp_out.end(), omp_in.begin(), omp_in.end()) )
@@ -1703,11 +938,6 @@ static std::unique_ptr<rabbit_invidx::InvertedIndex> g_inv_idx;
 #pragma omp declare reduction (merge_dist : std::vector<Distance> : omp_out.insert(omp_out.end(), omp_in.begin(), omp_in.end()) )
 #pragma omp declare reduction (merge_storeddist : std::vector<StoredDistance> : omp_out.insert(omp_out.end(), omp_in.begin(), omp_in.end()) )
 
-// Precomputed per-contig "has any abundance sample > minCV" flag.
-// is_nz(i,j) == (g_anynz[i] || g_anynz[j]); collapses the per-pair O(num_depth_samples)
-// matrix scan (run N²/2 times in the hot graph loop) into two byte loads.
-// Empty when not yet built (is_nz then falls back to the scalar scan).
-static std::vector<uint8_t> g_anynz;
 
 // ── GFA assembly-graph edge injection (feature #1) ──────────────────────────
 // Parse an assembler GFA (segments S, links L, paths P) and append each contig
@@ -1846,25 +1076,7 @@ static void mge_write_table(const std::vector<size_t> &contig_binnum) {
   verbose_message("MGE: %zu circular/DTR contigs flagged -> %s\n", ncirc, path.c_str());
 }
 
-// Strain resolution (feature #5) + stability certification (feature #6) live in
-// impl/rb_strain.cpp and impl/rb_certify.cpp (kept out of this file to limit its
-// size); they are #included into this TU near the other impl modules.  Forward
-// declarations so rb_cmd_bin / rb_output.cpp can call them before that point.
-static void materialize_snv_rows();
-static void dump_contig_snv_traj(const char *path);
-static void build_contig_snv_traj(const char *dump_path);
-static int  estimate_bin_strains(const ContigVector &cluster,
-                                 std::vector<double> &minorAbund);
-static void certify_stability(Graph &g, const std::vector<size_t> &baseline,
-                              bool has_depth);
-static void rb_write_certification(
-    const std::unordered_map<size_t, size_t> &label2binid,
-    const std::vector<size_t> &clsMap);
-
 // ── Forward declarations for helpers used by build_similarity_graph ────────────────
-bool is_nz(size_t r1, size_t r2);
-static void build_anynz_cache();
-std::istream &safeGetline(std::istream &is, std::string &t);
 static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool);
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1984,7 +1196,6 @@ struct ContigRec {
 struct SketchRec : ContigRec {
   std::vector<uint8_t> codes;
   std::vector<uint32_t> winners; // PMH winners (size pmh_m), empty if !stream_pmh
-  std::vector<float>    k4freq;  // exact GC-norm k=4 weights [256], for IDF rebuild
 };
 
 static bool parse_fasta_mmap_parallel(
@@ -2008,7 +1219,7 @@ static bool parse_fasta_mmap_parallel(
   // Emit the final byte representation at source. Non-default paths
   // needing the original identities continue to use full-width rows.
   const bool byte_rows = stream_pmh_arg && pmh_k_arg == 4 &&
-      pmh_m_arg >= 16 && pmh_m_arg <= 2048 && !g_idf_norm && rb_use_win16() &&
+      pmh_m_arg >= 16 && pmh_m_arg <= 2048 && rb_use_win16() &&
       g_validate_pmh_gold.empty() && !getenv("RABBIT_NO_COMP_EE") &&
       !getenv("RABBIT_COMP_EE_STEP") && pmh_table(pmh_m_arg, 42);
   // ── 1. mmap ─────────────────────────────────────────────────────────────
@@ -2266,18 +1477,12 @@ static bool parse_fasta_mmap_parallel(
         if (byte_rows) {
           rec.codes.resize(pmh_m_arg);
           build_pmh_winners(seq_bytes, seq_len, pmh_k_arg, pmh_m_arg, 42u,
-                            nullptr, my_scratch, nullptr, nullptr, nullptr, rec.codes.data());
+                            nullptr, my_scratch, rec.codes.data());
         } else if (stream_pmh_arg) {
           rec.winners.resize(pmh_m_arg, 0u);
-          float *k4out = nullptr;
-          if ((g_idf_norm || g_exact_cos_cmp) && pmh_k_arg == 4 && g_gc_norm >= 1) {
-            rec.k4freq.resize(256, 0.0f);
-            k4out = rec.k4freq.data();
-          }
           build_pmh_winners(seq_bytes, seq_len,
                             pmh_k_arg, pmh_m_arg, /*seed=*/42u,
-                            rec.winners.data(), my_scratch,
-                            /*out64=*/nullptr, /*out_keys=*/nullptr, k4out);
+                            rec.winners.data(), my_scratch);
         }
         if (!no_store_seqs_arg) {
           rec.seq_view_ptr = view_ptr;   // zero-copy (single-line) or nullptr
@@ -2683,15 +1888,9 @@ static bool parse_fasta_stream_parallel(
           rec.len      = seq_len;
           if (stream_pmh_arg) {
             rec.winners.resize(pmh_m_arg, 0u);
-            float *k4out = nullptr;
-            if ((g_idf_norm || g_exact_cos_cmp) && pmh_k_arg == 4 && g_gc_norm >= 1) {
-              rec.k4freq.resize(256, 0.0f);
-              k4out = rec.k4freq.data();
-            }
             build_pmh_winners(seq_bytes, seq_len,
                               pmh_k_arg, pmh_m_arg, /*seed=*/42u,
-                              rec.winners.data(), scratch,
-                              /*out64=*/nullptr, /*out_keys=*/nullptr, k4out);
+                              rec.winners.data(), scratch);
           }
           if (!no_store_seqs_arg) {
             rec.arena_tid = cidx;     // arena slice retained
@@ -2899,275 +2098,6 @@ static bool libdeflate_read_gz(const std::string& path,
   }
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// Async depth_matrix (abundance/depth) pre-parser
-// ─────────────────────────────────────────────────────────────────────────
-// Parses the depth/abundance file into a hash map (name → coverage values)
-// independently of FASTA parsing.  This lets the two I/O phases run in
-// parallel: the main thread decompresses and parses FASTA while this runs
-// on a background thread.  After FASTA is done the caller merges the result.
-// ─────────────────────────────────────────────────────────────────────────
-struct RawDepthEntry {
-  std::vector<float> means;
-  std::vector<float> vars;
-};
-
-// parse_depth_async – reads depth_file and returns a name→RawDepthEntry map.
-// Called via std::async before FASTA decompression starts.
-//
-// Parallel mmap parser: depth matrices can be large, and a line-by-line
-// stringstream parser is a serial bottleneck. We mmap the
-// file, split it into per-thread line-aligned chunks, and parse each field with
-// strtof (no stringstream, no exceptions, no locale). Field separators are tabs;
-// strtof stops cleanly at the tab/newline that follows each number.
-// Core parser over an in-memory TSV buffer [buf, buf+fsz). Shared by the file
-// path (parse_depth_async, which mmaps) and the fused in-process path (which
-// passes the depth string returned by compute_depth_tsv_inmem). Identical
-// parsing for both, so binning results do not depend on whether depth came from
-// a file or memory.
-static phmap::flat_hash_map<std::string, RawDepthEntry>
-parse_depth_buf(const char* buf, size_t fsz, bool cvExt, int num_depth_samples,
-                bool fullHeader, int nthreads) {
-  using Map = phmap::flat_hash_map<std::string, RawDepthEntry>;
-  Map result;
-  if (nthreads < 1) nthreads = 1;
-  if (!buf || fsz == 0) return result;
-
-  const char* data_end = buf + fsz;
-  // Skip header line: data starts after the first newline.
-  const char* nl0 = (const char*)memchr(buf, '\n', fsz);
-  const char* data_start = nl0 ? nl0 + 1 : data_end;
-
-  // Split [data_start, data_end) into nthreads ranges, each starting on a line
-  // boundary so no row is parsed twice or split across threads.
-  std::vector<const char*> bounds(nthreads + 1);
-  bounds[0] = data_start;
-  bounds[nthreads] = data_end;
-  for (int t = 1; t < nthreads; ++t) {
-    const char* approx =
-        data_start + (size_t)((double)(data_end - data_start) * t / nthreads);
-    if (approx >= data_end) { bounds[t] = data_end; continue; }
-    const char* nl = (const char*)memchr(approx, '\n', (size_t)(data_end - approx));
-    bounds[t] = nl ? nl + 1 : data_end;
-  }
-
-  std::vector<std::vector<std::pair<std::string, RawDepthEntry>>> tl(nthreads);
-  const bool depth_prefilter = rb_env_depth_prefilter_on();
-  const size_t min_depth_len = min_small_contig;
-  // MetaBAT depth files interleave mean/var pairs; vars are unused in the main
-  // pipeline (depth_var_matrix is never filled). Skip strtof on var columns unless
-  // RABBIT_DEPTH_PARSE_VAR=1 (for cal_depth_dist revival / debugging).
-  const bool parse_var = cvExt ? false : rb_env_depth_parse_var();
-
-#pragma omp parallel for num_threads(nthreads) schedule(static, 1)
-  for (int t = 0; t < nthreads; ++t) {
-    const char* p   = bounds[t];
-    const char* end = bounds[t + 1];
-    if (p >= end) continue;
-    auto& out = tl[t];
-    out.reserve((size_t)((end - p) / 64));  // rough row-size estimate
-
-    while (p < end) {
-      const char* eol = (const char*)memchr(p, '\n', (size_t)(end - p));
-      const char* line_end = eol ? eol : end;
-      const char* q = p;
-      p = eol ? eol + 1 : end;
-      if (line_end <= q) continue;  // empty line
-
-      // name: up to first tab
-      const char* tabp = (const char*)memchr(q, tab_delim, (size_t)(line_end - q));
-      if (!tabp) continue;
-      std::string name(q, tabp);
-      if (!fullHeader) trim_fasta_label(name);
-      const char* c = tabp + 1;
-
-      // contigLen: parse before depth columns so short rows can be skipped early.
-      tabp = (const char*)memchr(c, tab_delim, (size_t)(line_end - c));
-      if (!tabp) continue;
-      char* ep = nullptr;
-      // contigLen may be written in float / scientific notation (jgi depth files
-      // emit megabase lengths as e.g. "2.52094e+06").  strtod consumes the whole
-      // field (ep == tabp) where strtoul would stop at the '.' and wrongly drop
-      // the row — silently discarding long contigs. strtod fixes that while
-      // keeping the "entire field consumed" malformed-row guard.
-      double contig_len_d = strtod(c, &ep);
-      if (ep != tabp) continue;
-      unsigned long contig_len = (unsigned long)(contig_len_d < 0 ? 0 : contig_len_d);
-      c = tabp + 1;
-      if (depth_prefilter && contig_len < min_depth_len) continue;
-
-      // totalAvgDepth: skip when not in cvExt mode
-      if (!cvExt) {
-        tabp = (const char*)memchr(c, tab_delim, (size_t)(line_end - c));
-        if (!tabp) continue;
-        c = tabp + 1;
-      }
-
-      RawDepthEntry entry;
-      entry.means.resize(num_depth_samples, 0.f);
-      if (parse_var) entry.vars.resize(num_depth_samples, 0.f);
-
-      auto next_field = [&](const char* cur) -> const char* {
-        const char* tp = (const char*)memchr(cur, tab_delim, (size_t)(line_end - cur));
-        return tp ? tp + 1 : line_end;
-      };
-      for (int i = 0; i < num_depth_samples; ++i) {
-        if (c >= line_end) break;
-        char* ep = nullptr;
-        entry.means[i] = strtof(c, &ep);  // stops at the trailing tab/newline
-        c = next_field(c);
-        if (!cvExt) {
-          if (c >= line_end) break;
-          if (parse_var)
-            entry.vars[i] = strtof(c, &ep);
-          c = next_field(c);
-        }
-      }
-      out.emplace_back(std::move(name), std::move(entry));
-    }
-  }
-
-  size_t total = 0;
-  for (auto& v : tl) total += v.size();
-  result.reserve(total);
-  for (auto& v : tl) {
-    for (auto& kv : v) result.emplace(std::move(kv.first), std::move(kv.second));
-    std::vector<std::pair<std::string, RawDepthEntry>>().swap(v);
-  }
-  return result;
-}
-
-// File path: mmap the depth file then parse with the shared buffer core.
-static phmap::flat_hash_map<std::string, RawDepthEntry>
-parse_depth_async(const std::string& depth_file, bool cvExt, int num_depth_samples, bool fullHeader,
-                int nthreads) {
-  using Map = phmap::flat_hash_map<std::string, RawDepthEntry>;
-  int fd = ::open(depth_file.c_str(), O_RDONLY);
-  if (fd < 0) return Map();
-  struct stat st;
-  if (fstat(fd, &st) != 0 || st.st_size <= 0) { ::close(fd); return Map(); }
-  const size_t fsz = (size_t)st.st_size;
-  const char* buf = (const char*)mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
-  ::close(fd);
-  if (buf == MAP_FAILED) return Map();
-  madvise((void*)buf, fsz, MADV_SEQUENTIAL);
-  Map result = parse_depth_buf(buf, fsz, cvExt, num_depth_samples, fullHeader, nthreads);
-  munmap((void*)buf, fsz);
-  return result;
-}
-
-// ── Incremental multi-sample depth (feature #3) ──────────────────────────────
-// Append @p add_file's depth columns as NEW samples on top of the depth state
-// restored by --load-cache, reusing the cached composition graph.  Rebuilds the
-// raw depth (g_depth_raw / g_large_means), the rank-transformed depth_matrix
-// (re-ranked over ALL samples so Spearman correlation is exact), and the raw
-// small_depth_matrix.  Returns the new total sample count, 0 on failure.
-static int apply_incremental_depth(const std::string &add_file) {
-  const int nNonFeat = cvExt ? 1 : 3;
-  long raw_cols = (long)ncols(add_file.c_str(), 1) - nNonFeat;
-  if (raw_cols <= 0) {
-    cerr << "[Error!] --add-depth: no feature columns in " << add_file << "\n";
-    return 0;
-  }
-  if (!cvExt && (raw_cols % 2 != 0)) {
-    cerr << "[Error!] --add-depth: odd feature-column count (expected depth+variance pairs)\n";
-    return 0;
-  }
-  const int new_S = cvExt ? (int)raw_cols : (int)(raw_cols / 2);
-
-  auto m = parse_depth_async(add_file, cvExt, new_S, fullHeader, (int)numThreads);
-  if (m.empty()) {
-    cerr << "[Error!] --add-depth: parsed 0 rows from " << add_file << "\n";
-    return 0;
-  }
-
-  const size_t old_S = (size_t)num_depth_samples;
-  const size_t old_samples = g_coverage_samples;
-  const size_t tot_S = old_S + (size_t)new_S;
-  const size_t total_samples = old_samples + (size_t)new_S;
-  const size_t nL = (size_t)nobs, nS = (size_t)nobs1;
-  // Keep ordinary sample columns together, ahead of any cached auxiliary
-  // BAM columns, so a one-to-two-sample update still uses the correct inputs.
-  auto old_column = [&](size_t k) { return k < old_samples ? k : k + new_S; };
-
-  // Expand raw large-contig depth + means, copying old columns then appending
-  // the new samples (matched by contig name; absent → 0).
-  std::vector<float> new_raw(nL * tot_S, 0.0f);
-  std::vector<float> new_means(nL * tot_S, 0.0f);
-  size_t matched = 0;
-  for (size_t i = 0; i < nL; ++i) {
-    for (size_t k = 0; k < old_S; ++k) {
-      const size_t o = i * old_S + k;
-      const float v  = (o < g_depth_raw.size())   ? g_depth_raw[o]   : 0.0f;
-      const float mv = (o < g_large_means.size()) ? g_large_means[o] : v;
-      new_raw[i * tot_S + old_column(k)]   = v;
-      new_means[i * tot_S + old_column(k)] = mv;
-    }
-    auto it = m.find(contig_names[i]);
-    if (it != m.end()) {
-      ++matched;
-      for (int j = 0; j < new_S; ++j) {
-        const float v = (j < (int)it->second.means.size()) ? it->second.means[j] : 0.0f;
-        new_raw[i * tot_S + old_samples + j]   = v;
-        new_means[i * tot_S + old_samples + j] = v;
-      }
-    }
-  }
-  g_depth_raw.swap(new_raw);
-  g_large_means.swap(new_means);
-
-  // Rebuild the rank-transformed depth_matrix over ALL samples (per-row Spearman
-  // rank), so the depth-correlation edge term uses every accumulated sample.
-  depth_matrix.resize(nL, tot_S, false);
-#pragma omp parallel num_threads(numThreads)
-  {
-    std::vector<double> rin(tot_S), rout(tot_S);
-#pragma omp for schedule(static)
-    for (size_t i = 0; i < nL; ++i) {
-      for (size_t k = 0; k < tot_S; ++k) rin[k] = g_depth_raw[i * tot_S + k];
-      if (total_samples >= 3) rank(rin, rout);
-      else rout = rin;
-      for (size_t k = 0; k < tot_S; ++k)
-        depth_matrix(i, k) = (StoredDistance)rout[k];
-    }
-  }
-
-  // Expand the RAW small-contig depth (recruit re-ranks it in place later).
-  if (nS > 0) {
-    Matrix new_small(nS, tot_S);
-    for (size_t i = 0; i < nS; ++i) {
-      for (size_t k = 0; k < old_S; ++k)
-        new_small(i, old_column(k)) = (k < small_depth_matrix.size2()) ? small_depth_matrix(i, k)
-                                                           : (StoredDistance)0;
-      auto it = m.find(small_contig_names[i]);
-      for (int j = 0; j < new_S; ++j)
-        new_small(i, old_samples + j) =
-            (it != m.end() && j < (int)it->second.means.size())
-                ? (StoredDistance)it->second.means[j] : (StoredDistance)0;
-    }
-    small_depth_matrix.swap(new_small);
-  }
-
-  num_depth_samples = (int)tot_S;
-  g_coverage_samples = total_samples;
-  g_depth_colnorm.clear();
-  if (rb_env_depth_wjac_norm_on()) {
-    g_depth_colnorm.assign(tot_S, 1.0);
-    for (size_t k = 0; k < tot_S; ++k) {
-      double total = 0.0;
-      for (size_t i = 0; i < nL; ++i) total += g_depth_raw[i * tot_S + k];
-      if (total > 0.0) g_depth_colnorm[k] = (double)nL / total;
-    }
-  }
-  verbose_message("Incremental: appended %d sample(s) from %s (%zu/%zu large "
-                  "contigs matched); total samples %zu -> %zu\n",
-                  new_S, add_file.c_str(), matched, nL, old_samples, total_samples);
-  return (int)tot_S;
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Marker-guided bin splitting (Phase 2) — C++ port of post_split.py
-// ═══════════════════════════════════════════════════════════════════════════
 // Lightweight dependency-free KMeans (k-means++ init, Lloyd iterations, a few
 // restarts, best inertia). Features are small (n ≤ few hundred, dim = num_depth_samples,
 // k ≤ splitMaxK) so this is microseconds per bin.
@@ -3411,9 +2341,6 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
   return best_labels;
 }
 
-// Re-split bins whose single-copy markers are duplicated (chimeric), using
-// per-sample log-abundance KMeans. Operates on the final BinMap in place.
-
 // ── split helpers (before main) ──────────────────────────────────────────
 #include "impl/rb_split.cpp"
 
@@ -3423,69 +2350,35 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
 // Gold-aware production candidate/retained-edge audit (diagnostic-only).
 #include "impl/rb_graph_audit.cpp"
 
-// ── cache I/O (before main; used by both the save hook and the load path) ──
-#include "impl/rb_cache.cpp"
-
 #include "impl/rb_cluster.cpp"
-#include "impl/rb_candidates.cpp"
 #include "impl/rb_marker_runner.cpp"
 
 // bin subcommand (also the legacy default entry point)
 // ═══════════════════════════════════════════════════════════════════════════
 static int rb_cmd_bin(int ac, char *av[]) try {
-  po::options_description desc("RabbitBin options", 100, 50);
+  po::options_description desc("RabbitBin bin (V6-QU) options", 100, 50);
   desc.add_options()
       ("help,h", "Show help")
       ("assembly,a", po::value<std::string>(&inFile), "Contig FASTA assembly (gzip ok) [required]")
       ("fasta", po::value<std::string>(&inFile), "Alias for --assembly")
       ("output,o", po::value<std::string>(&outFile), "Output path prefix [required]")
-      ("depth,d", po::value<std::string>(&depth_file), "Coverage depth TSV")
-      ("save-cache", po::value<std::string>(&cache_save_file), "Write a re-binning cache after the similarity graph is built, then continue normally")
-      ("load-cache", po::value<std::string>(&cache_load_file), "Re-bin from a cache (skips parse/sketch/depth/graph); only cheap params (min-bin-size, split-silhouette, min-edge-score, ...) take effect")
-      ("export-model-features", po::value<std::string>(&g_model_features), "Experimental: export raw measurements produced by this invocation")
-      ("export-candidates", po::value<std::string>(&g_candidate_output_dir), "Experimental: emit the fixed ensemble candidate partitions in one invocation")
-      ("phase-thread-budget-file", po::value<std::string>(&g_phase_thread_budget_file), "Experimental: read available workers at phase boundaries and during fragment depth scanning (capped by --threads)")
-      ("export-fragment-depth", po::value<std::string>(&g_fragment_depth_prefix), "Experimental: count real coverage of non-overlapping contig halves in the same BAM scan")
-      ("fragment-min-length", po::value<size_t>(&g_fragment_min_length)->default_value(1000), "Minimum length of each exported half; independent of graph contig cutoff")
-      ("add-depth", po::value<std::string>(&g_add_depth_file), "Incremental multi-sample: with --load-cache, append this depth file's samples as NEW samples on the cached composition graph (no re-sketch)")
       ("min-contig,m", po::value<size_t>(&minContig)->default_value(2500), "Minimum contig length (>=1500)")
       ("min-small-contig", po::value<size_t>(&min_small_contig)->default_value(1000), "Min length for small-contig recruiting")
-      ("min-edge-score", po::value<Similarity>(&min_edge_weight)->default_value(100.0 * DEFAULT_MIN_EDGE_WEIGHT, "71.53318629591614"), "Minimum coverage edge weight (percent, >1 and <100; decimals accepted). Default: two-edge Fisher neutral point.")
       ("gfa", po::value<std::string>(&g_gfa_file), "Assembly graph (GFA) whose L-links/P-paths are injected as high-weight same-genome edges")
       ("gfa-weight", po::value<double>(&g_gfa_weight)->default_value(0.90), "Edge weight assigned to GFA links (0,1)")
       ("confidence", po::value<bool>(&g_emit_confidence)->zero_tokens(), "Emit per-contig assignment confidence (members.tsv column + <prefix>.confidence.tsv soft assignment)")
       ("mge-scan", po::value<bool>(&g_mge_scan)->zero_tokens(), "Detect circular/DTR contigs (likely plasmids/phages/replicons) -> <prefix>.mge.tsv")
       ("mge-dtr-min", po::value<size_t>(&g_mge_dtr_min)->default_value(21), "Min direct-terminal-repeat length for circular detection")
       ("mge-dtr-max", po::value<size_t>(&g_mge_dtr_max)->default_value(1000), "Max DTR length / terminal search window")
-      ("strain", po::value<bool>(&g_strain_scan)->zero_tokens(), "Extract per-contig SNV vectors in the same --bam pass for strain resolution -> <prefix>.snv.tsv + <prefix>.strain.tsv (requires --bam)")
-      ("snv-min-depth", po::value<int>(&g_snv_min_depth)->default_value(5), "[--strain] Min position depth to score a site")
-      ("snv-min-af", po::value<double>(&g_snv_min_af)->default_value(0.05), "[--strain] Min minor-allele frequency to call a SNV")
-      ("snv-min-baseq", po::value<int>(&g_snv_min_baseq)->default_value(0), "[--strain] Min base quality (0=ignore quals)")
-      ("strain-max-sites", po::value<int>(&g_strain_max_sites)->default_value(96), "[--strain] Max polymorphic sites kept per contig per sample (memory cap)")
-      ("strain-min-sites", po::value<int>(&g_strain_min_sites)->default_value(12), "[--strain] Min polymorphic sites in a bin to attempt strain resolution")
-      ("strain-max-k", po::value<int>(&g_strain_max_k)->default_value(4), "[--strain] Max number of strains reported per bin")
-      ("certify", po::value<bool>(&g_certify)->zero_tokens(), "Stability-aware MAG certification: re-run the binning tail under parameter/seed perturbations on the reused graph -> <prefix>.bin_stability.tsv, .stable_members.tsv, .ambiguous_contigs.tsv")
-      ("cert-core", po::value<double>(&g_cert_core_thr)->default_value(0.80), "[--certify] AssignmentProb >= this marks a contig as core")
-      ("cert-fraction", po::value<double>(&g_cert_frac_thr)->default_value(0.80), "[--certify] Min stable-core length fraction to certify a bin")
-      ("cert-core-fasta", po::value<bool>(&g_cert_core_fasta)->zero_tokens(), "[--certify] Also write each certified bin's stable-core contigs to <prefix>.core_bins/ (keeps sequences in RAM)")
       ("max-edges", po::value<size_t>(&maxEdges)->default_value(200), "Max neighbors per contig")
-      ("sketch-k", po::value<int>(&sketch_kmer_size)->default_value(8), "Sketch k-mer size")
       ("sketch-m", po::value<uint32_t>(&sketch_size)->default_value(500), "Sketch size (PMH registers)")
-      ("sketch-b", po::value<uint32_t>(&sketch_bits)->default_value(2), "MinHash bucket bits")
       ("validate-pmh-gold", po::value<std::string>(&g_validate_pmh_gold), "Diagnostic only: evaluate sequence-only PMH top-N neighbourhoods against CAMI gold, then exit")
       ("validate-pmh-out", po::value<std::string>(&g_validate_pmh_out), "[--validate-pmh-gold] Output TSV (default: <output>.pmh_validation.tsv)")
       ("validate-pmh-queries", po::value<size_t>(&g_validate_pmh_queries)->default_value(1000), "[--validate-pmh-gold] Seed-controlled labelled query-contig sample")
       ("validate-pmh-top", po::value<size_t>(&g_validate_pmh_top)->default_value(400), "[--validate-pmh-gold] Largest top-N neighbourhood retained")
       ("audit-graph-gold", po::value<std::string>(&g_audit_graph_gold), "Diagnostic only: audit production candidate/retained edges against CAMI gold without affecting binning")
       ("audit-graph-out", po::value<std::string>(&g_audit_graph_out), "[--audit-graph-gold] Output TSV (default: <output>.graph_audit.tsv)")
-      ("no-recruit", po::value<bool>(&no_recruit)->zero_tokens(), "Disable post-split coverage recruitment")
-      ("recruit-max-fpr", po::value<double>(&g_recruit_max_fpr)->default_value(0.05), "Maximum leave-one-out ROC false-positive rate for recruitment threshold selection")
-      ("no-singleton-rescue", po::value<bool>(&g_no_singleton_rescue)->zero_tokens(), "Ablation: do not promote unassigned long contigs to singleton bins")
-      ("no_gold", po::value<bool>(&no_gold)->zero_tokens(), "Label-free multi-resolution: sweep edge power on the reused graph, auto-select max-modularity partition (no ground truth needed)")
-      ("depth-no-variance", po::value<bool>(&cvExt)->zero_tokens(), "Depth file has no variance columns")
       ("full-header", po::value<bool>(&fullHeader)->zero_tokens(), "Keep full FASTA headers")
-      ("min-coverage,x", po::value<Distance>(&minCV)->default_value(1), "Min per-sample mean coverage")
-      ("min-coverage-sum", po::value<Distance>(&minCVSum)->default_value(1), "Min total mean coverage")
       ("min-bin-size,s", po::value<size_t>(&min_bin_bp)->default_value(200000), "Min output bin size (bp)")
       ("threads,t", po::value<size_t>(&numThreads)->default_value(0), "Threads (0=all available CPUs)")
       ("labels-only,l", po::value<bool>(&onlyLabel)->zero_tokens(), "Output contig names only")
@@ -3493,71 +2386,46 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       ("unbinned", po::value<bool>(&outUnbinned)->zero_tokens(), "Write unbinned FASTA")
       ("no-bin-fasta", po::value<bool>(&noBinOut)->zero_tokens(), "Skip per-bin FASTA output (default)")
       ("bin-fasta", po::value<bool>(&binFastaWanted)->zero_tokens(), "Also write per-bin FASTA files (keeps sequences in RAM)")
-      ("no-sample-depths", po::value<bool>(&noSampleDepths)->zero_tokens(), "Omit per-sample depths in headers")
-      ("seed", po::value<unsigned long long>(&seed)->default_value(0), "Random seed (0=time)")
-      ("marker", "Require the marker ensemble (default for compatible sorted BAM runs)")
-      ("no-marker", "Disable the automatic marker ensemble and hit cache")
+      ("seed", po::value<unsigned long long>(&seed)->default_value(42), "Random seed (0=time)")
+      ("export-fragment-depth", po::value<std::string>(), "Save the measured half-contig depths to a file prefix")
       ("marker-cache-dir", po::value<std::string>(), "Marker hit cache directory (default: user cache)")
       ("no-marker-cache", "Recompute markers without reading or writing the hit cache")
-      ("marker-seed", po::value<std::string>(&marker_seed_file)->default_value(""), "Optional marker seed file")
       ("split-max-k", po::value<int>(&splitMaxK)->default_value(6), "Max sub-clusters per split bin")
       ("split-kmeans-restarts", po::value<int>(&splitKmeansRestarts)->default_value(10), "K-means initializations per candidate K")
-      ("split-bins", po::value<bool>(&g_split_abundance)->zero_tokens(), "Abundance bin splitting (default ON)")
-      ("no-split", po::value<bool>(&g_no_split_abundance)->zero_tokens(), "Disable abundance splitting")
-      ("split-silhouette", po::value<double>(&g_split_sil)->default_value(rb_env_split_sil()), "Silhouette split threshold")
-      ("auto", po::value<bool>(&g_auto_select)->zero_tokens(), "Build the graph once, sweep configs, and auto-select the partition with the most near-complete bins (needs --markers)")
-      ("autotune", po::value<bool>(&g_autotune)->zero_tokens(), "Self-tuning: search edge-power x split-silhouette by SCG quality and use the best (needs --markers)")
-      ("ensemble", po::value<bool>(&g_ensemble)->zero_tokens(), "[experimental] Consensus over the swept configs: greedily keep the highest-quality non-overlapping bins (needs --markers). The swept configs share one graph and are highly correlated; intended for diverse/independent partitions.")
-      ("markers", po::value<std::string>(&g_markers_file), "Contig->marker map for --auto/--autotune/--qc/--purify (from rabbitbin_markers.sh)")
+      ("markers", po::value<std::string>(&g_markers_file), "Contig->marker map for --qc (from rabbitbin_markers.sh)")
       ("qc", po::value<bool>(&g_qc_annotate)->zero_tokens(), "Annotate bins.tsv with SCG completeness/contamination + MIMAG tier (needs --markers)")
-      ("keep-hq-only", po::value<bool>(&g_keep_hq_only)->zero_tokens(), "Only output high-quality bins (comp>90,cont<5) (implies --qc; needs --markers)")
-      ("purify", po::value<bool>(&g_purify)->zero_tokens(), "Remove depth-outlier contigs carrying duplicated single-copy markers (needs --markers)")
       ("taxonomy", po::value<std::string>(&g_taxonomy_file), "Contig->lineage TSV; annotate each bin with its length-weighted majority lineage")
       ("bioboxes", po::value<bool>(&g_write_bioboxes)->zero_tokens(), "Also write a CAMI bioboxes <prefix>.binning file")
-      ("resolutions", po::value<std::string>(&g_resolutions), "Emit multiple bin sets from one graph, e.g. \"strict:200000:0.80,relaxed:20000:0.60\" (name:min-bin-bp:split-sil)")
       ("long-read", po::value<bool>(&g_long_read)->zero_tokens(), "Long-read (ONT/PacBio) coverage preset for --bam input")
-      ("reference", po::value<std::string>(&g_reference_file), "Reference FASTA for CRAM --bam input")
       ("debug", po::value<bool>(&debug)->zero_tokens(), "Debug output")
       ("quiet,q", po::value<bool>(&quiet)->zero_tokens(), "Less verbose")
-#ifdef RABBITBIN_FUSE
       ("bam", po::value<std::vector<std::string>>(&fuse_bams)->multitoken(),
-       "Sorted BAM(s); depth is computed in-process (overlaps FASTA parse). "
-       "Sidecar indexes are ignored. Mutually exclusive with --depth. BAMs may also be "
-       "given positionally.")
+       "Coordinate-sorted BAM(s), also accepted positionally. Required unless --bam-list is used.")
       ("bam-list", po::value<std::string>(&fuse_bam_list),
        "File with one sorted-BAM path per line (appended to --bam; sidecar "
        "indexes are ignored)")
       ("percent-identity", po::value<int>(&fuse_pctid)->default_value(97),
        "[--bam] Min mapped-read percent identity")
-      ("min-contig-length", po::value<int>(&fuse_min_contig_len)->default_value(1),
-       "[--bam] Min contig length emitted into depth (rabbitbin applies its own "
-       "--min-contig / small-contig filters downstream). Raising it to "
-       "--min-small-contig lets the BAM scan skip reads on contigs binning "
-       "cannot use, which pays off only when the assembly actually holds many "
-       "sub-kb fragments")
+      ("min-contig-length", po::value<int>(&fuse_min_contig_len)->default_value(1000),
+       "[--bam] Minimum length emitted into the dual-depth matrix")
       ("min-contig-depth", po::value<double>(&fuse_min_contig_depth)->default_value(0.0),
        "[--bam] Min contig depth emitted into depth (rabbit_depth default)")
       ("max-edge-bases", po::value<int>(&fuse_max_edge)->default_value(75),
        "[--bam] Max edge bases trimmed per contig end")
       ("dual-depth", po::value<int>(&fuse_dual_depth)->default_value(5),
-       "[--bam] Also add a unique-read (MAPQ>=arg) depth block as extra abundance "
-       "dimensions, computed in the same BAM scan (default 5; 0 disables). "
-       "Improves edge reliability on real mappings; near-zero extra runtime.")
-#endif
+       "Minimum MAPQ for the unique-read channel (1-255, default 5)")
       ("verbose,v", po::value<bool>(&verbose)->zero_tokens(), "Verbose progress (default ON)");
 
   po::variables_map vm;
-#ifdef RABBITBIN_FUSE
   // Allow `rabbitbin -a asm -o out bam1 bam2 ...` (BAMs positional → fuse path).
   po::positional_options_description pos;
   pos.add("bam", -1);
-  po::store(po::command_line_parser(ac, av).options(desc).positional(pos).run(), vm);
-#else
-  po::store(po::command_line_parser(ac, av).options(desc).positional({}).run(), vm);
-#endif
+  // Reject abbreviated options so a retired option cannot turn into a cache flag.
+  po::store(po::command_line_parser(ac, av).options(desc).positional(pos)
+                .style(po::command_line_style::default_style & ~po::command_line_style::allow_guessing)
+                .run(), vm);
   po::notify(vm);
 
-#ifdef RABBITBIN_FUSE
   // --bam-list: append each non-blank line (a BAM path) to the BAM vector so the
   // fuse path treats it identically to repeated --bam / positional args.
   if (!fuse_bam_list.empty()) {
@@ -3571,167 +2439,55 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       fuse_bams.push_back(ln.substr(b, e - b + 1));
     }
   }
-#endif
 
-  // Whether the user explicitly passed --seed (vs the default 0). In cache-load
-  // mode this decides whether to reproduce the cached run's seed or honour an
-  // override supplied on the rebin command line.
-  const bool user_set_seed = vm.count("seed") && !vm["seed"].defaulted();
-
-  // --add-depth (incremental multi-sample) only makes sense on a cached run.
-  if (!g_add_depth_file.empty() && cache_load_file.empty()) {
-    cerr << "[Error!] --add-depth requires --load-cache (incremental binning "
-            "folds new samples into a cached composition graph).\n";
-    return 1;
-  }
-
-  // SNV-aware strain edge gate (opt-in, env). It needs the per-site SNV data,
-  // so it implies --strain. Default OFF → baseline graph is byte-identical.
-  if (const char *e = getenv("RABBIT_SNV_EDGE")) {
-    if (atoi(e) != 0) { g_snv_edge = true; g_strain_scan = true; }
-  }
-  if (const char *e = getenv("RABBIT_SNV_EDGE_LO")) {
-    double v = atof(e); if (v > 0.0 && v < 1.0) g_snv_edge_lo = v;
-  }
-  if (const char *e = getenv("RABBIT_SNV_TRAJ_MINREP")) {
-    int v = atoi(e); if (v >= 2) g_snv_traj_minrep = v;
-  }
-
-  // --strain (per-contig SNV extraction) reads alignments, so it needs --bam
-  // (or a v2 cache that already carries SNV via --load-cache).  CRAM input is
-  // not supported by the in-memory SNV path yet.
-  if (g_strain_scan) {
-#ifdef RABBITBIN_FUSE
-    const bool have_bam = !fuse_bams.empty();
-#else
-    const bool have_bam = false;
-#endif
-    if (!have_bam && cache_load_file.empty()) {
-      cerr << "[Error!] --strain requires --bam (SNV vectors are extracted from "
-              "alignments during the depth pass).\n";
-      return 1;
-    }
-    if (!g_reference_file.empty())
-      cerr << "[Warn] --strain: SNV extraction is not supported for CRAM input; "
-              "SNV output will be empty.\n";
-  }
-
-  // Per-bin FASTA is off by default; --bin-fasta re-enables it (and so keeps
-  // sequences resident for the output stage).
   if (binFastaWanted) noBinOut = false;
-
-  // In --load-cache mode the assembly is not re-read; only the output prefix is
-  // required (contig names/lengths/depth/graph all come from the cache).
-  const bool need_assembly = cache_load_file.empty();
-  if (vm.count("help") || (need_assembly && inFile.empty()) || outFile.empty()) {
+  if (vm.count("help") || (inFile.empty()) || outFile.empty()) {
     cerr << "\nRabbitBin: sketch-based metagenome binning "
             "(version " << version << "; " << DATE << ")\n\n";
     cerr << desc << "\n\n";
     if (!vm.count("help")) {
-      if (need_assembly && inFile.empty())
+      if (inFile.empty())
         cerr << "[Error!] --assembly is required\n";
       if (outFile.empty()) cerr << "[Error!] --output is required\n";
     }
     return vm.count("help") ? 0 : 1;
   }
 
-  const bool require_marker = vm.count("marker") || vm.count("marker-cache-dir") || vm.count("no-marker-cache");
-  if (vm.count("no-marker") && require_marker)
-    throw std::runtime_error("--no-marker conflicts with --marker and marker cache options");
+  if (fuse_bams.empty())
+    throw std::runtime_error("V6-QU requires coordinate-sorted BAMs (--bam or --bam-list) "
+                             "to measure dual and half-contig depths");
+  for (const auto &bam : fuse_bams)
+    if (bam.size() >= 5 && bam.compare(bam.size() - 5, 5, ".cram") == 0)
+      throw std::runtime_error("V6-QU needs sorted BAM input, CRAM lacks the fragment depth path");
+  if (fuse_dual_depth <= 0 || fuse_dual_depth > 255)
+    throw std::runtime_error("--dual-depth must be in [1, 255] for V6-QU");
+  if (getenv("RABBIT_DEPTH_B2") && atoi(getenv("RABBIT_DEPTH_B2")) == 0)
+    throw std::runtime_error("V6-QU requires the fragment depth reader. Unset RABBIT_DEPTH_B2");
   if (vm.count("marker-cache-dir") && vm.count("no-marker-cache"))
     throw std::runtime_error("choose either --no-marker-cache or --marker-cache-dir");
-  bool use_marker = false;
-  std::function<void(const char *, std::vector<int32_t>)> marker_sink;
-#ifdef RABBITBIN_ENABLE_MARKER
-  std::shared_ptr<rb_marker::Pipeline> marker;
-  if (!vm.count("no-marker")) {
-    auto reason = rb_marker_incompatible(vm);
-    if (reason.empty()) {
-      use_marker = true;
-      if (!user_set_seed) seed = 42;
-      if (vm.at("min-contig-length").defaulted()) fuse_min_contig_len = 1000;
-    } else if (require_marker) {
-      throw std::runtime_error("--marker: " + reason);
-    } else if (!quiet && !vm.count("export-candidates")) {
-      cerr << "[marker] disabled, " << reason << "\n";
-    }
-  }
-#else
-  if (require_marker) throw std::runtime_error("rebuild with -DRABBITBIN_ENABLE_MARKER=ON");
-#endif
-  const bool need_candidates = use_marker || !g_candidate_output_dir.empty();
+  if (g_qc_annotate && g_markers_file.empty())
+    throw std::runtime_error("--qc needs --markers for output annotation");
 
-  if (!g_candidate_output_dir.empty() &&
-      (no_gold || getenv("RABBIT_REUSE_SWEEP") || g_auto_select || g_ensemble || g_autotune ||
-       g_certify || g_emit_confidence || !marker_seed_file.empty() ||
-       g_purify || !g_resolutions.empty() || !g_gfa_file.empty() ||
-       getenv("RABBIT_SEED_ENSEMBLE") || rb_env_snn_on() || rb_env_edge_cut_mode() != 0)) {
-    cerr << "[Error!] fixed candidate export requires the standard graph/refinement path\n";
-    return 1;
-  }
-
-  if (!g_fragment_depth_prefix.empty()) {
-#ifdef RABBITBIN_FUSE
-    if (fuse_bams.empty() || !cache_load_file.empty() || g_strain_scan ||
-        !g_reference_file.empty() || fuse_dual_depth <= 0 || g_fragment_min_length < 100) {
-      cerr << "[Error!] fragment export needs fresh dual-depth BAM input, "
-              "no SNV/reference mode, and fragment-min-length >= 100\n";
-      return 1;
-    }
-#else
-    cerr << "[Error!] fragment export requires a fused BAM build\n";
-    return 1;
-#endif
-  }
-  // ── Cache-mode mutual exclusions ──────────────────────────────────────────
-  if (!cache_load_file.empty()) {
-    if (!cache_save_file.empty()) {
-      cerr << "[Error!] --load-cache and --save-cache are mutually exclusive\n";
-      return 1;
-    }
-    if (!depth_file.empty()) {
-      cerr << "[Error!] --load-cache and --depth are mutually exclusive\n";
-      return 1;
-    }
-#ifdef RABBITBIN_FUSE
-    if (!fuse_bams.empty()) {
-      cerr << "[Error!] --load-cache and --bam are mutually exclusive\n";
-      return 1;
-    }
-#endif
-  }
-
-  if (quiet && verbose)  verbose = false;
-  else                   verbose = true;
+  verbose = !quiet;
 
   if (verbose) gettimeofday(&t1, NULL);
 
   if (seed == 0) seed = time(0);
   srand(seed);
 
-  if (min_edge_weight <= 1 || min_edge_weight >= 100) {
-    cerr << "[Error!] min_edge_weight should be > 1 and < 100\n"; return 1;
-  }
   if (minContig < 1500) {
     cerr << "[Error!] Contig length < 1500 is not allowed.\n"; return 1;
   }
-  if (min_small_contig < 500) {
-    cerr << "[Error!] Min small contig length < 500 is not allowed.\n"; return 1;
-  }
-  if (minCV < 0) {
-    cerr << "[Error!] minCV should be non-negative\n"; return 1;
-  }
-  if (sketch_kmer_size < 1 || sketch_kmer_size > 32) {
-    cerr << "[Error!] --sketch-k must be in [1, 32]\n"; return 1;
+  if (min_small_contig < 1000 || min_small_contig > minContig) {
+    cerr << "[Error!] --min-small-contig must be between 1000 and --min-contig.\n"; return 1;
   }
   if (sketch_size < 2) {
     cerr << "[Error!] --sketch-m must be >= 2\n"; return 1;
   }
+  if (maxEdges == 0) {
+    cerr << "[Error!] --max-edges must be positive\n"; return 1;
+  }
   if (!g_validate_pmh_gold.empty()) {
-    if (!cache_load_file.empty()) {
-      cerr << "[Error!] --validate-pmh-gold needs --assembly, not --load-cache\n";
-      return 1;
-    }
     if (g_validate_pmh_queries < 1 || g_validate_pmh_top < 1) {
       cerr << "[Error!] --validate-pmh-queries and --validate-pmh-top must be >= 1\n";
       return 1;
@@ -3743,12 +2499,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   if (splitKmeansRestarts < 1) {
     cerr << "[Error!] --split-kmeans-restarts must be >= 1\n"; return 1;
   }
-  if (!std::isfinite(g_recruit_max_fpr) || g_recruit_max_fpr < 0.0 ||
-      g_recruit_max_fpr > 1.0) {
-    cerr << "[Error!] --recruit-max-fpr must be in [0, 1]\n"; return 1;
-  }
-  if (g_no_split_abundance) g_split_abundance = false;  // explicit opt-out
-  minCVSum = std::max(minCV, minCVSum);
 
   boost::filesystem::path dir(outFile);
   boost::system::error_code ec;
@@ -3766,57 +2516,27 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     }
   }
 
-  print_message("RabbitBin (%s) using minContig %d, minCV %2.1f, "
-                "minCVSum %2.1f, min_edge_weight %.12g%%, maxEdges %d, "
-                "min_bin_bp %d, sketch-k %d, sketch-m %d, seed=%lld\n",
-                version.c_str(), minContig, minCV, minCVSum, min_edge_weight,
-                maxEdges, min_bin_bp, sketch_kmer_size, sketch_size, seed);
-
-  min_edge_weight /= 100.;
+  print_message("RabbitBin (%s) V6-QU using minContig %zu, "
+                "min_edge_weight %.16g, maxEdges %zu, "
+                "min_bin_bp %zu, PMH k=%d, sketch-m %u, seed=%llu\n",
+                version.c_str(), minContig, min_edge_weight,
+                maxEdges, min_bin_bp, g_pmh_k, sketch_size, seed);
 
   const bool auto_threads = numThreads == 0;
   numThreads = rb_threads::configure(numThreads);
-  const size_t requested_threads = numThreads;
-  rb_tasks::InputPool *input_pool = nullptr;
-#ifdef RABBITBIN_ENABLE_MARKER
-  if (use_marker) {
 #ifdef __GLIBC__
-    // Large short-lived allocations would otherwise raise glibc's dynamic
-    // mmap threshold for the rest of this process. Keep MiB-size worker
-    // buffers separately releasable. Respect explicit allocator settings.
-    const char *tunables = std::getenv("GLIBC_TUNABLES");
-    if (!std::getenv("MALLOC_MMAP_THRESHOLD_") && !std::getenv("MALLOC_MMAP_MAX_") &&
-        !std::getenv("MALLOC_TRIM_THRESHOLD_") &&
-        !(tunables && std::strstr(tunables, "glibc.malloc.")))
-      mallopt(M_MMAP_THRESHOLD, 1 << 20);
+  // Large short-lived allocations would otherwise raise glibc's dynamic
+  // mmap threshold for the rest of this process. Keep MiB-size worker
+  // buffers separately releasable. Respect explicit allocator settings.
+  const char *tunables = std::getenv("GLIBC_TUNABLES");
+  if (!std::getenv("MALLOC_MMAP_THRESHOLD_") && !std::getenv("MALLOC_MMAP_MAX_") &&
+      !std::getenv("MALLOC_TRIM_THRESHOLD_") &&
+      !(tunables && std::strstr(tunables, "glibc.malloc.")))
+    mallopt(M_MMAP_THRESHOLD, 1 << 20);
 #endif
-    marker = std::make_shared<rb_marker::Pipeline>(inFile, rb_marker_reference(),
-                                                  rb_marker_cache(vm), numThreads, min_bin_bp);
-    input_pool = &marker->pool();
-    marker_sink = [marker](const char *name, std::vector<int32_t> labels) {
-      marker->submit(name, std::move(labels));
-    };
-  }
-#endif
-  auto apply_phase_thread_budget = [&](const char *phase) {
-#ifdef RABBITBIN_ENABLE_MARKER
-    if (marker) {
-      if (getenv("RB_TIMING"))
-        fprintf(stderr, "[RB_TIMING] %s threads=%zu\n", phase, numThreads);
-      return;
-    }
-#endif
-    if (g_phase_thread_budget_file.empty()) return;
-    std::ifstream budget_file(g_phase_thread_budget_file);
-    size_t budget = 0;
-    if (!(budget_file >> budget) || budget == 0 || budget > requested_threads) {
-      throw std::runtime_error("invalid phase thread budget: "+g_phase_thread_budget_file);
-    }
-    numThreads = budget;
-    omp_set_num_threads((int)numThreads);
-    verbose_message("Phase thread budget: %s = %zu (request %zu)\n",phase,numThreads,requested_threads);
-  };
-  apply_phase_thread_budget("input");
+  rb_marker::Pipeline marker(inFile, rb_marker_reference(), rb_marker_cache(vm),
+                             numThreads, min_bin_bp);
+  auto *input_pool = &marker.pool();
   verbose_message("Executing with %zu threads%s\n", numThreads, auto_threads ? " (auto)" : "");
 
   // ── (KmerSketch needs no LUT pre-computation) ─
@@ -3833,79 +2553,14 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   phmap::flat_hash_map<std::string, size_t> small_contigs;
   bool had_dup_names = false;
 
-  const int nNonFeat = cvExt ? 1 : 3;
-  bool has_depth = depth_file.length() > 0;
-#ifdef RABBITBIN_FUSE
-  const bool fuse_mode = !fuse_bams.empty();
-  if (fuse_mode) {
-    if (has_depth) {
-      cerr << "[Error!] --bam and --depth are mutually exclusive\n";
-      return 1;
-    }
-    // In-process depth: variance columns present (mean+var per sample), so this
-    // matches a standalone rabbit_depth file with default intraDepthVariance.
-    cvExt = false;
-    has_depth = true;
-    num_depth_samples = (int)fuse_bams.size();
-    g_coverage_samples = fuse_bams.size();
-    // Dual coverage (default ON, q=5 via --dual-depth): append a unique-read
-    // depth block as extra abundance dimensions, computed in the SAME BAM scan.
-    // These are additional features, not additional independent samples.
-    // The SNV pass (--strain) forces its own depth scan and disables dual, so
-    // only double the columns when dual will actually run. Env RABBIT_DUAL_DEPTH
-    // overrides the CLI value; set either to 0 to disable.
-    int dualReq = fuse_dual_depth;
-    if (const char *e = getenv("RABBIT_DUAL_DEPTH")) dualReq = atoi(e);
-    if (dualReq > 0 && !g_strain_scan) { g_dual_q = dualReq; num_depth_samples *= 2; }
-    if (g_dual_q > 0 && getenv("RABBIT_DUAL_CONJ") &&
-        atoi(getenv("RABBIT_DUAL_CONJ")) != 0)
-      g_dual_conj = true;
-  }
-#endif
-
-  // ── Cache-mode dispatch ───────────────────────────────────────────────────
-  // from_cache: skip the entire expensive feature-construction region below
-  // (parse / depth / sketch / similarity graph) and restore that state from the
-  // cache instead, then fall through to the cheap re-binning tail.
-  const bool from_cache = !cache_load_file.empty();
-  if (from_cache) {
-    verbose_message("Loading cache %s [%.1fGb / %.1fGb]\n", cache_load_file.c_str(),
-                    getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
-    if (!rb_load_cache(cache_load_file)) return 1;
-    has_depth = g_cache_has_depth;
-    // Incremental multi-sample (feature #3): fold new samples into the cached
-    // depth before the cheap edge/LP tail re-runs on the reused composition graph.
-    if (!g_add_depth_file.empty()) {
-      if (apply_incremental_depth(g_add_depth_file) <= 0) return 1;
-      has_depth = true;
-    }
-    if (!user_set_seed) seed = g_cache_seed;  // reproduce cached run by default
-    srand(seed);
-    g_inv_one_minus_b0 = (g_pmh_baseline > 0.0 && g_pmh_baseline < 1.0)
-                             ? (1.0 / (1.0 - g_pmh_baseline)) : 1.0;
-    verbose_message("Cache loaded: nobs=%zu nobs1=%zu samples=%zu edges=%zu "
-                    "seed=%llu [%.1fGb / %.1fGb]\n",
-                    nobs, nobs1, num_depth_samples, g_cache_from.size(), seed,
-                    getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
-  } else
-  // ── Validate FASTA / depth files ─────────────────────────────────────────
-  // depth_future: asynchronously parse a depth file, or compute a structured
-  // depth matrix from BAM. Launched before FASTA work so the two overlap.
+  // The same BAM pass supplies whole-contig depth and matched half-contig
+  // measurements. The marker tasks share the input pool with BAM and FASTA.
+  g_coverage_samples = fuse_bams.size();
+  g_dual_q = fuse_dual_depth;
+  num_depth_samples = 2 * g_coverage_samples;
   {
-  if (!has_depth)
-    verbose_message("No --depth/--bam: composition-only binning "
-                    "(abundance split/recruit disabled).\n");
-  using DepthMap = phmap::flat_hash_map<std::string, RawDepthEntry>;
-  struct DepthAsyncResult {
-    DepthMap by_name;  // TSV / CRAM compatibility path
-#ifdef RABBITBIN_FUSE
-    std::unique_ptr<DepthMatrixOut> matrix;  // fused BAM contiguous path
-#endif
-  };
-  std::future<DepthAsyncResult> depth_future;
-  {
-#ifdef RABBITBIN_FUSE
-    if (fuse_mode) {
+    std::future<std::unique_ptr<DepthMatrixOut>> depth_future;
+    {
       verbose_message("Computing depth in-process from %zu BAM(s) "
                       "(overlaps FASTA parse) [%.1fGb / %.1fGb]\n",
                       fuse_bams.size(), getUsedPhysMem(),
@@ -3926,57 +2581,21 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       double mcd = fuse_min_contig_depth;
       int medge = fuse_max_edge;
       bool fH = fullHeader;
-      bool cv = cvExt;
-      int nds = num_depth_samples;
       int nt = (int)numThreads;
-      std::string ref = g_reference_file;
-      bool any_cram = !ref.empty();
-      for (const auto &p : bams)
-        if (p.size() >= 5 && p.compare(p.size() - 5, 5, ".cram") == 0) any_cram = true;
-      // Strain/SNV extraction rides the same BAM pass (in-memory path only).
-      const bool snvOn = g_strain_scan && !any_cram;
-      if (snvOn) {
-        g_snv_result.enabled = true;
-        g_snv_result.minDepth = g_snv_min_depth;
-        g_snv_result.minAf = g_snv_min_af;
-        g_snv_result.minBaseQ = g_snv_min_baseq;
-        g_snv_result.resolve = true;   // also collect per-site data (strains)
-        g_snv_result.maxSites = g_strain_max_sites;
-      }
-      depth_future = std::async(std::launch::async, [=]() -> DepthAsyncResult {
+      const auto fragment_output = vm.count("export-fragment-depth")
+          ? vm["export-fragment-depth"].as<std::string>() : std::string{};
+      depth_future = std::async(std::launch::async, [=, &marker] {
         using DepthProfileClock = std::chrono::steady_clock;
         const bool depthProfileOn = getenv("RB_DEPTH_PROF") != nullptr;
         const auto depthProfileStart = depthProfileOn
                                            ? DepthProfileClock::now()
                                            : DepthProfileClock::time_point{};
-        DepthAsyncResult result;
-        // CRAM/generic still goes through the TSV (no structured path there).
-        if (any_cram) {
-          if (!g_fragment_depth_prefix.empty())
-            throw std::runtime_error("fragment export does not support CRAM");
-          std::string tsv = compute_depth_tsv_generic(
-              bams, pctid, mcl, (float)mcd, medge,
-              /*includeEdgeBases=*/false, /*intraDepthVariance=*/true, nt, ref);
-          result.by_name =
-              parse_depth_buf(tsv.data(), tsv.size(), cv, nds, fH, nt);
-          return result;
-        }
-        // BAM path: retain the structured row-major matrix.  The main thread
-        // builds a non-owning name->row index after FASTA parsing, avoiding a
-        // separately allocated vector of sample values for every contig.
         auto cols = std::make_unique<DepthMatrixOut>();
-        cols->fragment_output_prefix = g_fragment_depth_prefix;
-        cols->fragment_min_length = g_fragment_min_length;
-        cols->thread_budget_file = g_phase_thread_budget_file;
-        cols->thread_limit = (int)requested_threads;
-#ifdef RABBITBIN_ENABLE_MARKER
-        if (marker) {
-          cols->fragment_names = &marker->fragment_names;
-          cols->fragment_means = &marker->fragment_depth;
-          cols->fragment_min_length = 2500;
-          cols->pool = input_pool;
-        }
-#endif
+        cols->fragment_output_prefix = fragment_output;
+        cols->fragment_names = &marker.fragment_names;
+        cols->fragment_means = &marker.fragment_depth;
+        cols->fragment_min_length = 2500;
+        cols->pool = input_pool;
         // intraDepthVariance=false: the structured fill computes per-sample means
         // directly from the raw depth sums (identical to variance.mean), so the
         // full num_bams × n_targets variance matrix (~1 GB on million-contig
@@ -3984,19 +2603,16 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         // Dual coverage (g_dual_q>0): a SINGLE BAM scan accumulates both the
         // all-read and the unique-read (MAPQ>=g_dual_q) depth, emitted as
         // [all-read block | unique-read block] columns — no second decode pass.
-        // (SNV extraction forces its own pass, so dual is disabled when snvOn.)
-        const int dualQ = (g_dual_q > 0 && !snvOn) ? g_dual_q : 0;
         compute_depth_tsv_inmem(bams, pctid, mcl, (float)mcd, medge,
                                 /*includeEdgeBases=*/false,
                                 /*intraDepthVariance=*/false, nt,
-                                snvOn ? &g_snv_result : nullptr, cols.get(),
-                                /*minMapQual=*/0, /*dualMapQual=*/dualQ);
+                                nullptr, cols.get(),
+                                /*minMapQual=*/0, /*dualMapQual=*/g_dual_q);
         // Apply exactly the same FASTA-label normalization as the file parser.
         // Duplicate normalized labels are resolved later by first-row emplace,
         // matching the existing name-map semantics.
         if (!fH)
           for (std::string &name : cols->names) trim_fasta_label(name);
-        result.matrix = std::move(cols);
         if (depthProfileOn) {
           const auto now = DepthProfileClock::now();
           const double totalMs = std::chrono::duration<double, std::milli>(
@@ -4004,42 +2620,11 @@ static int rb_cmd_bin(int ac, char *av[]) try {
           fprintf(stderr,
                   "[RB_DEPTH_PROF] stage=depth_matrix_ready rows=%zu "
                   "samples=%zu total_ms=%.1f\n",
-                  result.matrix->names.size(), result.matrix->num_samples,
+                  cols->names.size(), cols->num_samples,
                   totalMs);
         }
-        return result;
+        return cols;
       });
-    } else
-#endif
-    if (has_depth) {
-      verbose_message("Parsing abundance file header [%.1fGb / %.1fGb]\n",
-                      getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
-      num_depth_samples = ncols(depth_file.c_str(), 1) - nNonFeat;
-      if (!cvExt) {
-        if (num_depth_samples % 2 != 0) {
-          cerr << "[Error!] Number of columns (excluding the first column) in "
-                  "abundance data file is not even.\n";
-          exit(1);
-        }
-        num_depth_samples /= 2;
-      }
-      g_coverage_samples = num_depth_samples;
-      // Launch depth_matrix pre-parse on a background thread.  It runs while
-      // libdeflate decompresses and parses the FASTA below.
-      const std::string async_depth_file = depth_file;
-      const bool async_cv_ext = cvExt;
-      const int async_samples = num_depth_samples;
-      const bool async_full_header = fullHeader;
-      const int async_threads = (int)numThreads;
-      depth_future = std::async(
-          std::launch::async,
-          [=]() -> DepthAsyncResult {
-            DepthAsyncResult result;
-            result.by_name = parse_depth_async(
-                async_depth_file, async_cv_ext, async_samples,
-                async_full_header, async_threads);
-            return result;
-          });
     }
 
     rb_phase("parse start");
@@ -4092,7 +2677,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
             if (!fullHeader) trim_fasta_label(name);
 
             if (seq_len >= (size_t)minContig) {
-              if (has_depth && contigs.find(name) != contigs.end()) {
+              if (contigs.find(name) != contigs.end()) {
                 if (debug) verbose_message("Skipping duplicate contig: %s\n", name.c_str());
                 nskip++; had_dup_names = true;
                 return;
@@ -4104,7 +2689,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
               seq_lens.push_back(seq_len);
               nobs++;
             } else if (seq_len >= (size_t)min_small_contig) {
-              if (has_depth && small_contigs.find(name) != small_contigs.end()) {
+              if (small_contigs.find(name) != small_contigs.end()) {
                 nskip1++; had_dup_names = true;
                 return;
               }
@@ -4146,37 +2731,25 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     //     assemblies while leaving the <threshold libdeflate path
     //     and the uncompressed mmap path untouched.
     if (!parsed_ok) {
-      const bool stream_pmh_mmap = rb_env_pmh_on();
+      const bool stream_pmh_mmap = true;
       const bool no_store_seqs_mmap = [&]() -> bool {
         if (const char *e = rb_getenv("RABBIT_NOSTORE_SEQS")) return e[0] == '1';
         return stream_pmh_mmap && noBinOut && !outUnbinned &&
-               !g_mge_scan &&  // --mge-scan needs sequences resident for DTR detection
-               !(g_certify && g_cert_core_fasta);  // core_bins/ FASTA needs sequences
+               !g_mge_scan;
       }();
-      const int pmh_k_mmap = [&]() -> int {
-        const char *e = rb_getenv("RABBIT_PMHK"); return e ? std::atoi(e) : 4;
-      }();
+      const int pmh_k_mmap = g_pmh_k;
       const uint32_t pmh_m_mmap = sketch_size;
-      // Read precision-tuning globals early so build_pmh_winners (called inline
-      // in parse_fasta_mmap_parallel) already sees the correct settings.
-      g_gc_norm      = rb_env_gc_norm();
-      g_idf_norm     = [] { const char *e = rb_getenv("RABBIT_IDF_NORM"); return e && e[0] == '1'; }();
-      g_exact_cos_cmp = [] { const char *e = rb_getenv("RABBIT_EXACT_COS");
-                             return e && std::atoi(e) >= 1; }();
-
       if (no_store_seqs_mmap) onlyLabel = true;
 
       // FASTA parsing uses the requested thread count, including while fused
       // BAM-to-depth work runs asynchronously. RABBIT_PARSE_THREADS can cap the
       // parser independently when required by the host.
       int parseThreads = (int)numThreads;
-      if (fuse_mode) {
-        if (const char *e = rb_getenv("RABBIT_PARSE_THREADS")) {
-          int v = atoi(e);
-          if (v > 0) parseThreads = v;
-        }
-        if (parseThreads > (int)numThreads) parseThreads = (int)numThreads;
+      if (const char *e = rb_getenv("RABBIT_PARSE_THREADS")) {
+        int v = atoi(e);
+        if (v > 0) parseThreads = v;
       }
+      if (parseThreads > (int)numThreads) parseThreads = (int)numThreads;
 
       verbose_message("Parallel %s FASTA parse (%d threads) [%.1fGb / %.1fGb]\n",
                       is_gz ? "streaming gzip" : "mmap",
@@ -4257,7 +2830,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
         // Pack during the first copy while BAM input is still in flight.
         // IDF rebuilds the sketch later and needs the original width.
-        const bool fold_now = stream_pmh_mmap && !g_idf_norm && rb_use_win16();
+        const bool fold_now = stream_pmh_mmap && rb_use_win16();
         const bool byte_rows = !mmap_large.empty() && !mmap_large.front().codes.empty();
         const size_t blocks_per_row = (size_t(pmh_m_mmap) + 63) / 64;
         if (stream_pmh_mmap) {
@@ -4266,13 +2839,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
             g_win8.resize(mmap_large.size() * blocks_per_row);
           } else if (fold_now) g_win16.resize(mmap_large.size() * pmh_m_mmap);
           else g_win_flat.resize(mmap_large.size() * pmh_m_mmap);
-        }
-        // Pre-allocate k4freq flat array if IDF rebuild or exact-cosine is needed
-        const bool do_idf_rebuild = g_idf_norm && pmh_k_mmap == 4 && g_gc_norm == 1;
-        const bool do_collect_k4  = do_idf_rebuild ||
-                                    (g_exact_cos_cmp && pmh_k_mmap == 4 && g_gc_norm >= 1);
-        if (do_collect_k4) {
-          g_k4freq_flat.assign(mmap_large.size() * 256, 0.0f);
         }
         // Merge results into global arrays (serial, but O(nobs) and fast).
         // Sequences become string_views into the retained mmap (single-line) or
@@ -4292,13 +2858,13 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         small_contig_names.reserve(small_contig_names.size() + mmap_small.size());
         small_seq_lens.reserve(small_seq_lens.size() + mmap_small.size());
         if (!no_store_seqs_mmap) small_seqs.reserve(small_seqs.size() + mmap_small.size());
-        if (has_depth) {
+        {
           contigs.reserve(contigs.size() + mmap_large.size());
           small_contigs.reserve(small_contigs.size() + mmap_small.size());
         }
         size_t nskip = 0, nskip1 = 0;
         for (auto &rec : mmap_large) {
-          if (has_depth && !contigs.try_emplace(rec.name, nobs + nskip).second) {
+          if (!contigs.try_emplace(rec.name, nobs + nskip).second) {
             ++nskip;
             had_dup_names = true;
             continue;
@@ -4322,13 +2888,9 @@ static int rb_cmd_bin(int ac, char *av[]) try {
               std::memcpy(g_win_flat.data() + offset, rec.winners.data(),
                           pmh_m_mmap * sizeof(uint32_t));
           }
-          if (do_collect_k4 && !rec.k4freq.empty()) {
-            std::memcpy(g_k4freq_flat.data() + r * 256,
-                        rec.k4freq.data(), 256 * sizeof(float));
-          }
         }
         for (auto &rec : mmap_small) {
-          if (has_depth && !small_contigs.try_emplace(rec.name, nobs1 + nskip1).second) {
+          if (!small_contigs.try_emplace(rec.name, nobs1 + nskip1).second) {
             ++nskip1;
             had_dup_names = true;
             continue;
@@ -4370,80 +2932,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                           nobs, getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
         }
 
-        // IDF rebuild: compute global IDF from collected k=4 exact frequencies,
-        // then rebuild g_win_flat with TF×IDF weighted PMH sketches.
-        if (do_idf_rebuild && !g_k4freq_flat.empty() && nobs > 0) {
-          g_k4freq_flat.resize((size_t)nobs * 256);  // trim to actual nobs
-
-          // Step 1: compute df[v] = count of contigs containing canonical 4-mer v
-          std::vector<uint32_t> df(256, 0u);
-          for (size_t r = 0; r < (size_t)nobs; ++r) {
-            const float *row = g_k4freq_flat.data() + r * 256;
-            for (int v = 0; v < 256; ++v)
-              if (row[v] > 0.0f) df[v]++;
-          }
-
-          // Step 2: idf[v] = log2((N+1)/(df[v]+0.5))
-          std::vector<float> idf(256, 0.0f);
-          const double N1 = (double)nobs + 1.0;
-          for (int v = 0; v < 256; ++v)
-            idf[v] = (df[v] > 0) ? (float)std::log2(N1 / (df[v] + 0.5)) : 0.0f;
-
-          // Step 3: rebuild PMH sketches in parallel with TF×IDF weights
-          g_win_flat.assign((size_t)nobs * pmh_m_mmap, 0u);
-          std::vector<uint64_t> idf_scratch; // dummy, not used
-          #pragma omp parallel for schedule(static) num_threads(numThreads) \
-                  firstprivate(idf_scratch)
-          for (int r = 0; r < (int)nobs; ++r) {
-            const float *row = g_k4freq_flat.data() + (size_t)r * 256;
-            Sketch::ProbMinHash4 pmh(pmh_m_mmap, 4, 42u);
-            for (int v = 0; v < 256; ++v) {
-              if (row[v] > 0.0f && idf[v] > 0.0f)
-                pmh.addHash((uint64_t)v, (double)(row[v] * idf[v]));
-            }
-            uint32_t *dst = g_win_flat.data() + (size_t)r * pmh_m_mmap;
-            const uint64_t *w64 = pmh.getWinners();
-            for (uint32_t j = 0; j < pmh_m_mmap; ++j)
-              dst[j] = (uint32_t)(w64[j] ^ (w64[j] >> 32));
-          }
-
-          // Free exact freq storage unless we also need it for exact cosine
-          if (!g_exact_cos_cmp)
-            std::vector<float>().swap(g_k4freq_flat);
-          verbose_message("IDF rebuild complete (nobs=%zu) "
-                          "[%.1fGb / %.1fGb]\n",
-                          nobs, getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
-        }
-
-        // Exact cosine mode: L2-normalise (optionally z-score) → g_k4cosine_flat
-        // RABBIT_EXACT_COS=1: cosine of raw GC-norm freqs (each centred at 1.0 avg)
-        // RABBIT_EXACT_COS=2: cosine of z-score = (GC_norm_freq - 1.0), emphasising
-        //                     k-mers that deviate from their per-base expected frequency.
-        if (g_exact_cos_cmp && !g_k4freq_flat.empty()) {
-          g_k4freq_flat.resize((size_t)nobs * 256);
-          g_k4cosine_flat.resize((size_t)nobs * 256);
-          const bool use_zscore = ([] { const char *e = rb_getenv("RABBIT_EXACT_COS");
-                                       return e ? std::atoi(e) : 0; }() >= 2);
-          #pragma omp parallel for schedule(static) num_threads(numThreads)
-          for (int r = 0; r < (int)nobs; ++r) {
-            const float *src = g_k4freq_flat.data() + (size_t)r * 256;
-            float *dst = g_k4cosine_flat.data() + (size_t)r * 256;
-            double ss = 0.0;
-            for (int v = 0; v < 256; ++v) {
-              double x = use_zscore ? ((double)src[v] - 1.0) : (double)src[v];
-              dst[v] = (float)x;
-              ss += x * x;
-            }
-            const float inv_norm = (ss > 1e-30) ? (float)(1.0 / std::sqrt(ss)) : 0.0f;
-            for (int v = 0; v < 256; ++v) dst[v] *= inv_norm;
-          }
-          std::vector<float>().swap(g_k4freq_flat);
-          verbose_message("Exact cosine (z-score=%s) L2-norm complete (nobs=%zu) "
-                          "[%.1fGb / %.1fGb]\n",
-                          use_zscore ? "yes" : "no",
-                          nobs, getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
-        }
-
         parsed_ok = true;
       } else {
         verbose_message("parallel %s parse failed, falling back to streaming kseq\n",
@@ -4454,24 +2942,21 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     // ── streaming zlib fallback (plain FASTA, large .gz, or libdeflate error) ─
     // Borrows RabbitTClust's ThreadPool concept: one kseq reader thread produces
     // records; N-1 OMP task threads build PMH sketches concurrently (overlap
-    // decompression with computation).  Only active when RABBIT_PMH=1.
+    // decompression with computation).
     if (!parsed_ok) {
       // ── Detect streaming sketch mode early (before kseq loop) ────────────
       // We read env vars here so g_win_flat can be pre-reserved before any
       // task is spawned (prevents reallocation while tasks hold data pointers).
-      const bool stream_pmh = rb_env_pmh_on();
+      const bool stream_pmh = true;
       const bool no_store_seqs = [&]() -> bool {
         // RABBIT_NOSTORE_SEQS=1: skip in-RAM sequence storage (saves 100GB+ for
         // huge assemblies); forces label-only output since sequences are gone.
         if (const char *e = rb_getenv("RABBIT_NOSTORE_SEQS")) return e[0] == '1';
         return stream_pmh && noBinOut && !outUnbinned &&
-               !g_mge_scan &&  // --mge-scan needs sequences resident for DTR detection
-               !(g_certify && g_cert_core_fasta);  // core_bins/ FASTA needs sequences
+               !g_mge_scan;
       }();
       const uint32_t s_pmh_m = sketch_size;
-      const int s_pmh_k = [&]() -> int {
-        const char *e = rb_getenv("RABBIT_PMHK"); return e ? std::atoi(e) : 4;
-      }();
+      const int s_pmh_k = g_pmh_k;
       // Per-thread scratch buffers for build_pmh_winners (reused across tasks
       // on the same thread; tasks on one thread are non-concurrent → safe).
       std::vector<std::vector<uint64_t>> s_pmh_scratch;
@@ -4526,7 +3011,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
             std::string name(seq->name.s);
             if (!fullHeader) trim_fasta_label(name);
             if (seq->seq.l >= minContig) {
-              if (has_depth && contigs.find(name) != contigs.end()) {
+              if (contigs.find(name) != contigs.end()) {
                 if (debug) verbose_message("Skipping duplicate contig: %s\n", name.c_str());
                 nskip++; had_dup_names = true;
                 continue;
@@ -4571,7 +3056,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                 }
               }
             } else if (seq->seq.l >= min_small_contig) {
-              if (has_depth && small_contigs.find(name) != small_contigs.end()) {
+              if (small_contigs.find(name) != small_contigs.end()) {
                 nskip1++; had_dup_names = true;
                 continue;
               }
@@ -4615,8 +3100,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     // ── Merge pre-parsed depth_matrix data (async result) into depth_matrix matrices ───────
     // depth_future was launched before FASTA decompression and should be
     // complete (or nearly so) by the time we reach here.
-    if (has_depth) {
-#ifdef RABBITBIN_FUSE
+    {
       // The parser deduplicates large and small contigs separately. Also
       // rule out a name shared across the two classes: the original hash
       // join gives both rows the first BAM occurrence of that name.
@@ -4634,7 +3118,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
           }
         }
       }
-#endif
       // The name maps are only needed by the legacy duplicate-row path.
       // Drop both before waiting for the possibly much larger BAM result.
       if (!had_dup_names) {
@@ -4651,11 +3134,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       const auto depthWaitStart = depthProfileOn
                                       ? DepthMergeClock::now()
                                       : DepthMergeClock::time_point{};
-      DepthAsyncResult depth_result =
-          depth_future.get();  // blocks only if not yet done
-      const DepthMap &depth_map = depth_result.by_name;
-#ifdef RABBITBIN_FUSE
-      DepthMatrixOut *depth_cols = depth_result.matrix.get();
+      auto depth_cols = depth_future.get();
       using DepthRowMap = phmap::flat_hash_map<std::string_view, size_t>;
       DepthRowMap depth_rows;
       std::vector<size_t> ordered_large_rows, ordered_small_rows;
@@ -4715,11 +3194,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
           }
         }
       }
-#endif
-      size_t depth_result_rows = depth_map.size();
-#ifdef RABBITBIN_FUSE
-      if (depth_cols) depth_result_rows = depth_cols->names.size();
-#endif
+      const size_t depth_result_rows = depth_cols->names.size();
       auto depthMergeLast = depthProfileOn ? DepthMergeClock::now()
                                            : DepthMergeClock::time_point{};
       if (depthProfileOn) {
@@ -4754,18 +3229,12 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
       auto find_depth_means = [&](const std::string &name, size_t ordinal,
                                    bool small) -> const float * {
-#ifdef RABBITBIN_FUSE
-        if (depth_cols) {
-          if (depth_rows_ordered)
-            return depth_cols->row(small ? ordered_small_rows[ordinal]
-                                        : ordered_large_rows[ordinal]);
-          const DepthRowMap &rows = depth_rows;
-          auto it = rows.find(std::string_view(name));
-          return it == rows.end() ? nullptr : depth_cols->row(it->second);
-        }
-#endif
-        auto it = depth_map.find(name);
-        return it == depth_map.end() ? nullptr : it->second.means.data();
+        if (depth_rows_ordered)
+          return depth_cols->row(small ? ordered_small_rows[ordinal]
+                                      : ordered_large_rows[ordinal]);
+        const DepthRowMap &rows = depth_rows;
+        auto it = rows.find(std::string_view(name));
+        return it == rows.end() ? nullptr : depth_cols->row(it->second);
       };
 
       // Iterate large contigs in order (preserves original row semantics).
@@ -4832,20 +3301,10 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       // features. Only per-name destruction benefits from asynchronous cleanup.
       // The contigs / small_contigs dedup maps are also done being read here;
       // fold their (string-key) teardown into the same detached thread.
-#ifdef RABBITBIN_FUSE
-      if (depth_cols) {
-        decltype(depth_cols->means)().swap(depth_cols->means);
-        decltype(depth_cols->lens)().swap(depth_cols->lens);
-      }
-      std::thread([dm = std::move(depth_result.by_name),
-                   matrix = std::move(depth_result.matrix),
-                   cm = std::move(contigs),
+      decltype(depth_cols->means)().swap(depth_cols->means);
+      decltype(depth_cols->lens)().swap(depth_cols->lens);
+      std::thread([matrix = std::move(depth_cols), cm = std::move(contigs),
                    scm = std::move(small_contigs)]() mutable { }).detach();
-#else
-      std::thread([dm = std::move(depth_result.by_name),
-                   cm = std::move(contigs),
-                   scm = std::move(small_contigs)]() mutable { }).detach();
-#endif
 
       nobs  = r;
       nobs1 = r1;
@@ -4867,126 +3326,45 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
       verbose_message("Merged %d contigs and %d coverages from %s "
                       "[%.1fGb / %.1fGb]. Ignored %d too-small contigs.\n",
-                      r, num_depth_samples, depth_file.c_str(),
+                      r, num_depth_samples, "BAM",
                       getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024,
                       ignored_too_small);
 
-      // Strain/SNV (feature #5): contig_names is now final + row-aligned with
-      // depth_matrix, so project the SNV grid onto large-contig rows here.  Free
-      // the (potentially large) tid-keyed grid once projected.
-      if (g_strain_scan && g_snv_result.enabled) {
-        materialize_snv_rows();
-        // Build the per-contig SNV trajectory fingerprint when the SNV-aware
-        // edge gate is on or a diagnostic dump is requested.
-        const char *tp = getenv("RABBIT_SNV_TRAJ_DUMP");
-        if (g_snv_edge || tp)
-          build_contig_snv_traj(tp);
-        // g_snv_sites is consumed by build/estimate; keep it only if needed by
-        // the per-bin strain report (estimate_bin_strains runs at output time).
-        std::vector<SnvContigStat>().swap(g_snv_result.stats);
-        std::vector<std::string>().swap(g_snv_result.names);
-        std::vector<std::vector<SnvSite>>().swap(g_snv_result.sites);
-      }
-    } else {
-      // No depth_matrix file - set totalSize from sequence lengths
-      for (auto l : seq_lens)       totalSize  += l;
-      for (auto l : small_seq_lens) totalSize1 += l;
-      contigs.clear();
-      small_contigs.clear();
-      depth_matrix.resize(nobs, 1, false);
-      small_depth_matrix.resize(nobs1, 1, false);
     }
   }
-  }  // end else (non-cache feature construction)
   rb_phase("depth merge done");
-  apply_phase_thread_budget("graph");
-  g_bin_recruit = has_depth && !no_recruit && rb_env_bin_recruit();
 
   verbose_message("Number of target contigs: %d of large (>= %d) and %d of "
                   "small ones (>=%d & <%d). \n",
                   nobs, minContig, nobs1, 1000, minContig);
 
   if (nobs == 0) {
-    cerr << "[Error!] There were no large target contigs. Cannot proceed. "
-            "Rerun with the '-d' option for more details.\n";
+    cerr << "[Error!] There were no large target contigs. Check --min-contig and the input FASTA.\n";
     return 1;
   }
 
   // ── Build composition sketches ────────────────────────────────────────
-  // When the inverted-index graph build is active (RABBIT_GRAPH_INDEX=1) we also
-  // insert each sketch's (bucket, min-value) keys directly into a per-thread
-  // phmap accumulator here, so the index is fully populated by the time sketch
-  // building finishes.  This eliminates the separate N × m skKeys array.
-  const bool build_index = !from_cache && []() -> bool {
-    const char *e = rb_getenv("RABBIT_GRAPH_INDEX");
-    return e && e[0] == '1';
-  }();
-
   verbose_message("Building composition sketches%s. nobs=%zd k=%d m=%d\n",
                   (g_coverage_samples >= 3 ? " + abundance ranking" : ""),
-                  nobs, sketch_kmer_size, sketch_size);
+                  nobs, g_pmh_k, sketch_size);
 
-  // ── Weighted ProbMinHash4 path setup must come BEFORE builder creation ──
-  g_pmh_mode    = rb_env_pmh_on();
-  g_pmh_k       = [] { const char *e = rb_getenv("RABBIT_PMHK"); return e ? std::atoi(e) : 4; }();
-  g_pmh_base_on = [] { const char *e = rb_getenv("RABBIT_PMH_BASE"); return !e || e[0] != '0'; }();
-  if (rb_getenv("RABBIT_W_COMP"))
-    cerr << "[Warn] RABBIT_W_COMP is ignored: coverage determines edge weights "
-            "when available.\n";
-  if (has_depth)
-    verbose_message("Edge weighting: S=%zu; %s; coverage columns=%zu; "
+  verbose_message("Edge weighting: S=%zu; %s; coverage columns=%zu; "
                     "PMH selects candidate neighbours\n", g_coverage_samples,
                     low_sample_coverage() ? "mean coverage-feature ratio" :
                                             "coverage only",
                     num_depth_samples);
-  else
-    verbose_message("Edge weighting: S=0; composition only (no coverage)\n");
-  g_depth_sim       = rb_env_depth_sim();
-  g_depth_fuse      = rb_env_depth_fuse();
-  g_depth_wjac_norm = rb_env_depth_wjac_norm_on();
-  g_depth_wjac_cut  = rb_env_depth_wjac_cut();
-  g_depth_wjac_gate = rb_env_depth_wjac_gate();
-  g_mutual_knn  = rb_env_mutual_knn_on();
-  g_neg_depth_thr = rb_env_neg_depth_thr();
-  g_edge_power  = [] { const char *e = rb_getenv("RABBIT_EDGE_POWER"); double v = e ? std::atof(e) : 1.0;
-                       return (v < 0.1) ? 1.0 : v; }();
-  g_gc_norm     = rb_env_gc_norm();
-  if (g_pmh_mode && !from_cache) {
+  {
     g_pmh_m    = sketch_size;
     g_inv_pmh_m = (g_pmh_m > 0) ? (1.0 / (double)g_pmh_m) : 0.0;
     g_pmh_seed = 42;
     if (g_pmh_built_streaming) {
-      verbose_message("RABBIT_PMH=1 (streaming pre-built): %zu rows of %d-bit winners\n",
+      verbose_message("ProbMinHash4 (streaming pre-built): %zu rows of %d-bit winners\n",
                       nobs, g_win_bits);
     } else {
       g_win_flat.assign((size_t)nobs * g_pmh_m, 0u);
     }
-    verbose_message("RABBIT_PMH=1: weighted ProbMinHash4 graph metric "
-                    "(k=%d, m=%u, weighted Jaccard, baseline_corr=%d)\n",
-                    g_pmh_k, g_pmh_m, (int)g_pmh_base_on);
+    verbose_message("ProbMinHash4 (k=%d, m=%u, baseline corrected)\n", g_pmh_k, g_pmh_m);
   }
-
-  // Construct the builders before the parallel loop so threads can call insert().
-  std::unique_ptr<rabbit_invidx::InvertedIndexBuilder> idx_builder;
-  if (build_index)
-    idx_builder = std::make_unique<rabbit_invidx::InvertedIndexBuilder>(
-        (int)numThreads);
-
-  // ── Fusion B+E: sketch update + buildSig + sig_flat copy + freeReg
-  //               + abundance ranking, ALL in ONE parallel loop ─────────────
-  // In weighted-ProbMinHash mode the OPH (k=21) b-bit sketch is never read
-  // (graph_sim uses the PMH winners), so skip building it unless the inverted
-  // index is active.
-  // This removes a full per-contig MinHash pass + 30k heap allocations.
-  const bool oph_needed = !g_pmh_mode || build_index;
-
-  g_sig_nw = (sketch_size + 63) / 64;
-  g_sig_np = sketch_bits;
-  g_sig_m  = sketch_size;
-  const size_t sig_stride = (size_t)g_sig_nw * g_sig_np;
-  // g_sig_flat holds the OPH b-bit signatures; only written/read when oph_needed
-  // (graph_sim uses g_win_flat in PMH mode).  Skip the alloc+zero otherwise.
-  if (oph_needed) g_sig_flat.resize(nobs * sig_stride);
 
   // Spearman scratch buffer (one per thread, reused across iterations)
   std::vector<StoredDistance> rowMat_proto(num_depth_samples);
@@ -4994,92 +3372,30 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
   // Per-thread reusable k-mer code buffer for the weighted ProbMinHash path.
   std::vector<std::vector<uint64_t>> threadPmhScratch(numThreads);
-  // Per-thread key buffer for the PMH winner inverted index.
 
-  g_sketches.resize(nobs, nullptr);
-
-  // Snapshot raw per-sample mean depths BEFORE the loop below rank-transforms
-  // depth_matrix in place (Fusion E / Spearman). marker_guided_split needs raw means.
-  // The whole block below (snapshots + per-contig sketch/rank loop) is the
-  // expensive feature construction; in --load-cache mode it is restored from the
-  // cache (g_large_means/g_depth_raw cached, depth_matrix already ranked) so it
-  // is skipped entirely.
-  if (!from_cache) {
-  const bool need_means = (use_marker || !g_model_features.empty() || !marker_seed_file.empty() ||
-                           g_split_abundance || (g_bin_recruit && low_sample_coverage())) &&
-                          num_depth_samples >= 1;
-  const bool need_raw = num_depth_samples > 0 && (g_depth_sim >= 1 || low_sample_coverage());
-  // Certification perturbs raw depth. Keep its immutable reference separate.
-  g_share_large_means = need_means && need_raw && !g_certify;
-  auto snapshot_depth = [&](std::vector<float> &dest) {
-    if (!nobs) return;
-    const auto *first = &depth_matrix(0, 0);
-    dest.assign(first, first + size_t(nobs) * num_depth_samples);
-  };
-  if (need_means && !g_share_large_means) snapshot_depth(g_large_means);
-
-  // Coverage ratios and weighted Jaccard need RAW per-sample depths (magnitudes),
-  // so snapshot them here BEFORE the in-place Spearman rank transform below.
-  if (need_raw) {
-    snapshot_depth(g_depth_raw);
-    // Per-sample normalisation: scale each sample column by 1/mean so unequal
-    // library sizes / sequencing depths don't dominate the weighted Jaccard.
-    if (g_depth_wjac_norm) {
-      g_depth_colnorm.assign(num_depth_samples, 1.0);
-      for (size_t i = 0; i < (size_t)num_depth_samples; ++i) {
-        double s = 0.0;
-        for (size_t r = 0; r < nobs; ++r) s += g_depth_raw[r * num_depth_samples + i];
-        double mean = s / std::max<size_t>(nobs, 1);
-        g_depth_colnorm[i] = (mean > 1e-12) ? 1.0 / mean : 0.0;
-      }
-    } else {
-      g_depth_colnorm.clear();
-    }
-    verbose_message("Abundance edge metric: %s (per-sample norm %s)\n",
-                    low_sample_coverage() ? "mean coverage-feature ratio" :
-                    g_depth_sim != 2 ? "weighted Jaccard" :
-                    g_depth_fuse == 1 ? "min(max(Spearman,0),coverage Jaccard)" :
-                    g_depth_fuse == 2 ? "max(Spearman,0)*coverage Jaccard" :
-                                       "sqrt(max(Spearman,0)*coverage Jaccard)",
-                    g_depth_wjac_norm ? "ON" : "OFF");
+  // Both the depth split and the marker model need the pre-rank values.
+  const auto *first = &depth_matrix(0, 0);
+  g_depth_raw.assign(first, first + size_t(nobs) * num_depth_samples);
+  // Normalize columns to compensate for different library sizes.
+  g_depth_colnorm.assign(num_depth_samples, 1.0);
+  for (size_t i = 0; i < (size_t)num_depth_samples; ++i) {
+    double s = 0.0;
+    for (size_t r = 0; r < nobs; ++r) s += g_depth_raw[r * num_depth_samples + i];
+    double mean = s / std::max<size_t>(nobs, 1);
+    g_depth_colnorm[i] = (mean > 1e-12) ? 1.0 / mean : 0.0;
   }
 
   {
     ProgressTracker progress(nobs);
 #pragma omp parallel for num_threads(numThreads) schedule(dynamic, 64)
     for (size_t r = 0; r < nobs; ++r) {
-      // ── Sketch (Fusion B): update → buildSig → sig_flat copy → freeReg
-      if (oph_needed) {
-        g_sketches[r] = new rabbit_sketch::KmerSketch(sketch_size, sketch_kmer_size, sketch_bits);
-        g_sketches[r]->update(seqs[r].data(), seqs[r].size());  // fills reg_[]
-
-        if (build_index) {
-          const int tid = omp_get_thread_num();
-          std::vector<uint64_t> ks;
-          g_sketches[r]->getKeys(ks);
-          for (uint64_t k : ks)
-            idx_builder->insert(tid, k, (uint32_t)r);
-        }
-
-        const uint64_t* sig = g_sketches[r]->getSignature();         // reg_[]→bits_[]
-        std::memcpy(g_sig_flat.data() + r * sig_stride, sig,
-                    sig_stride * sizeof(uint64_t));                   // bits_[]→g_sig_flat
-        // The inverted-index graph build re-derives keys via getKeys() (reads
-        // reg_[]) at graph time, so keep reg_[] alive when indexing.
-        if (!build_index)
-          g_sketches[r]->freeRegisters();                             // free reg_[]
-      }
-
-      // ── Weighted ProbMinHash4 winners (RABBIT_PMH=1): weighted,
-      //     small-k composition spectrum ───────────────────────────────────
       // Skip when g_pmh_built_streaming: winners were already written to
       // g_win_flat during the kseq streaming pass (streaming producer-consumer).
-      if (g_pmh_mode && !g_pmh_built_streaming) {
+      if (!g_pmh_built_streaming) {
         const int tid = omp_get_thread_num();
         uint32_t *wrow32 = g_win_flat.data() + (size_t)r * g_pmh_m;
         build_pmh_winners(seqs[r].data(), seqs[r].size(), g_pmh_k, g_pmh_m,
-                          g_pmh_seed, wrow32, threadPmhScratch[tid],
-                          /*out64=*/nullptr, /*out_keys=*/nullptr);
+                          g_pmh_seed, wrow32, threadPmhScratch[tid]);
       }
 
       // ── Spearman ranking (Fusion E): rank depth_matrix[r] in-place per thread
@@ -5098,19 +3414,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       }
     }
   }
-  }  // end if (!from_cache): snapshots + sketch/rank loop
-
-  // Finalise the index (merge thread maps, remove singletons, CSR flatten).
-  if (build_index) {
-    verbose_message("Merging inverted index thread maps...\n");
-    g_inv_idx = std::make_unique<rabbit_invidx::InvertedIndex>(
-        idx_builder->build((int)numThreads));
-    idx_builder.reset();
-    verbose_message("Inverted index ready: %zu postings / %zu keys "
-                    "[%.1fGb / %.1fGb]\n",
-                    g_inv_idx->totalPostings, g_inv_idx->postIdx.size(),
-                    getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
-  }
 
   rb_phase("comp sketch loop done");
   verbose_message("Composition sketches ready%s. [%.1fGb / %.1fGb]"
@@ -5118,7 +3421,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                   (g_coverage_samples >= 3 ? " + Spearman" : ""),
                   getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
   if (g_coverage_samples >= 3) verbose_message("Calculated spearman for large contigs\n");
-  if (!g_model_features.empty()) rb_export_model_features(g_model_features);
 
   rb_phase("parse+sketch done");
 
@@ -5131,9 +3433,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     mge_detect_circular();
   }
 
-  // Precompute per-contig abundance non-zero flags so is_nz() in the O(N²)
-  // graph loop reduces to two byte loads instead of an num_depth_samples matrix scan.
-  build_anynz_cache();
 
   // Pack the 32-bit folded winners to 16 bits for the all-pairs kernel.  Must
   // run BEFORE baseline estimation so b0 is measured on the same representation
@@ -5141,7 +3440,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   // 32-bit path.  LSH (reads 32-bit winner bands) and exact-cosine paths keep
   // the 32-bit array.
   {
-    if (g_pmh_mode && rb_use_win16() && !g_win_flat.empty()) {
+    if (rb_use_win16() && !g_win_flat.empty()) {
       g_win16.resize(g_win_flat.size());
 #pragma omp parallel for schedule(static)
       for (size_t t = 0; t < g_win_flat.size(); ++t)
@@ -5157,9 +3456,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
   // Estimate the winner-match baseline b0 before graph construction so that
   // composition similarities use the corrected scale.
-  // In --load-cache mode b0 (and g_inv_one_minus_b0) were restored from the
-  // cache, and the winner array is gone, so skip re-estimation.
-  if (g_pmh_mode && g_pmh_base_on && !from_cache) {
+  {
     g_pmh_baseline = estimate_pmh_baseline(nobs);
     g_inv_one_minus_b0 = (g_pmh_baseline < 1.0)
                          ? (1.0 / (1.0 - g_pmh_baseline)) : 1.0;
@@ -5203,843 +3500,143 @@ static int rb_cmd_bin(int ac, char *av[]) try {
           u[k] = (float)(((double)depth_matrix(r, k) - mean) * inv);
       }
     }
-    // Conjunctive dual: also build per-HALF unit rows (all-read block [0,Sh),
-    // unique-read block [Sh,S)), each centered+normalised within its own half so
-    // depth_corr_conj can take min(dot_half0, dot_half1).
-    if (g_dual_conj && g_dual_q > 0 && (S % 2) == 0) {
-      const size_t Sh = S / 2;
-      g_depth_unit_blk.assign(nobs * S, 0.0f);
-#pragma omp parallel for schedule(static) num_threads(numThreads)
-      for (size_t r = 0; r < nobs; ++r) {
-        for (int half = 0; half < 2; ++half) {
-          const size_t off = (size_t)half * Sh;
-          double mean = 0.0;
-          for (size_t k = 0; k < Sh; ++k) mean += depth_matrix(r, off + k);
-          mean /= (double)Sh;
-          double ss = 0.0;
-          for (size_t k = 0; k < Sh; ++k) { double d = (double)depth_matrix(r, off + k) - mean; ss += d * d; }
-          if (ss > 0.0) {
-            const double inv = 1.0 / std::sqrt(ss);
-            float *u = g_depth_unit_blk.data() + r * S + off;
-            for (size_t k = 0; k < Sh; ++k)
-              u[k] = (float)(((double)depth_matrix(r, off + k) - mean) * inv);
-          }
+  }
+
+  BinMap cls;
+  {
+    Graph g(nobs);
+    if (nobs > 25000) {
+      gen_fused_graph(g, input_pool);
+    } else {
+      build_similarity_graph(g);
+    }
+
+    // PMH winner arrays fed only graph construction and can be released
+    // before edge scoring, clustering, and refinement.
+    if (!g_win8.empty()) std::vector<rb_winners::WinnerBlock>().swap(g_win8);
+    if (!g_win16.empty()) std::vector<uint16_t>().swap(g_win16);
+    if (!g_win_flat.empty()) std::vector<uint32_t>().swap(g_win_flat);
+    // Build the marker matrix while scoring and clustering the graph. Its
+    // source projections and destination must coexist during the join, so
+    // wait until the packed winners and bounded neighbour heaps are gone.
+    marker.prepare(rb_marker_inputs());
+    if (!g_gfa_file.empty()) inject_gfa_edges(g);
+
+    // Score the shared graph once at the Fisher neutral threshold.
+    {
+      verbose_message("Calculating depth_matrix graph [%.1fGb / %.1fGb]               "
+                      "                           \n",
+                      getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
+      size_t ne = g.getEdgeCount();
+      g.edgeScore.resize(ne);
+      prepare_coverage_edge_scoring();
+      rb_phase("edgescore start");
+
+      uint64_t wjac_skipped = 0;
+#pragma omp parallel for schedule(runtime) reduction(+:wjac_skipped)
+      for (size_t e = 0; e < ne; ++e) {
+        size_t i = g.from[e], j = g.to[e];
+        if (edge_is_gfa(g.sComp[e])) {
+          // GFA adjacency: fixed high weight, bypass the depth-correlation gate.
+          g.edgeScore[e] = (StoredDistance)g_gfa_weight;
+          continue;
         }
+        if (wjac_total_bound_rejects(i, j)) {
+          g.edgeScore[e] = 0.0f;
+          ++wjac_skipped;
+          continue;
+        }
+        const double w = depth_graph_raw_weight(i, j, g.sComp[e]);
+        g.edgeScore[e] = rb_apply_depth_weight(w);
       }
+      if (wjac_skipped)
+        verbose_message(
+            "Coverage Jaccard total-sum bound skipped %llu / %zu "
+            "candidate edges (bound < τ_F)\n",
+            (unsigned long long)wjac_skipped, ne);
+      dump_coverage_edge_scores(g);
+    }
+
+    rb_phase("graph+edgescore done");
+
+    if (!g_audit_graph_gold.empty()) {
+      const std::string report = g_audit_graph_out.empty()
+                                     ? outFile + ".graph_audit.tsv"
+                                     : g_audit_graph_out;
+      if (rb_audit_production_graph(g, g_audit_graph_gold, report) != 0)
+        return 1;
+    }
+
+    std::vector<StoredDistance>().swap(g.sComp);
+    std::vector<double>().swap(g_depth_wjac_tot);
+
+    // ── 4. Build incidence list ────────────────────────────────────────
+    // Clamp edgeScore to (0, 1-eps): Boost 1.66 cdf(chi_squared, x) throws when
+    // x = -2*LOG(1-edgeScore) is non-finite (LOG(0) = -inf when edgeScore >= 1.0).
+    static constexpr StoredDistance SSCR_MAX = 1.0f - 1e-6f;
+    g.requireCompactEdgeIds();
+    g.incs.resize(nobs);
+    for (size_t e = 0; e < g.getEdgeCount(); ++e) {
+      if (g.edgeScore[e] > 0) {
+        if (g.edgeScore[e] > SSCR_MAX) g.edgeScore[e] = SSCR_MAX;
+        g.incs[g.from[e]].push_back((GraphEdgeId)e);
+        g.incs[g.to[e]].push_back((GraphEdgeId)e);
+      }
+    }
+    // Determinism: the parallel edge build concatenates per-thread lists in a
+    // non-reproducible order, so each node's incidence list (and hence the
+    // floating-point accumulation order + first-max tie-break inside the
+    // serial Gauss-Seidel label propagation) would vary run-to-run. Sorting
+    // each incidence list by the neighbouring node id pins a canonical order,
+    // making the converged labelling reproducible at a fixed seed/threads.
+#pragma omp parallel for schedule(dynamic, 256)
+    for (size_t v = 0; v < nobs; ++v) {
+      auto &inc = g.incs[v];
+      std::sort(inc.begin(), inc.end(), [&](size_t e1, size_t e2) {
+        return g.getOtherNode(e1, v) < g.getOtherNode(e2, v);
+      });
+    }
+    // A node is "connected" iff it has ≥1 positive-weight incident edge, i.e.
+    // its incidence list is non-empty — so we read that directly instead of
+    // maintaining a separate unordered_set (which cost ~2·|E| hash inserts).
+    size_t n_connected = 0;
+    for (size_t i = 0; i < nobs; ++i) if (!g.incs[i].empty()) ++n_connected;
+
+
+    // ── 5. Label propagation ───────────────────────────────────────────
+    verbose_message("Starting Label Propagation. connected=%zu nobs=%d "
+                    "[%.1fGb / %.1fGb]                          \n",
+                    n_connected, nobs,
+                    getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
+
+    std::vector<size_t> membership(nobs), node_order(nobs);
+    std::iota(membership.begin(), membership.end(), 0);
+    std::iota(node_order.begin(), node_order.end(), 0);
+    std::shuffle(node_order.begin(), node_order.end(), std::default_random_engine(seed));
+
+    cluster_by_propagation(g, membership, node_order);
+    rb_phase("label propagation done");
+    for (size_t i = 0; i < nobs; ++i)
+      if (!g.incs[i].empty()) cls[membership[i]].push_back(i);
+
+    // Keep every nonempty split child until the marker merge. The output
+    // floor applies to merged cores before the one recruitment pass.
+    promote_singleton_bins(cls, 1);
+    abundance_guided_split_current(cls);
+    rb_phase("depth split done");
+    auto labels = marker.refine(rb_split_labels(cls));
+    rb_assign_bins(cls, labels);
+    rb_phase("marker merge and calibrated recruitment done");
+    if (g_emit_confidence) {
+      // Final IDs differ from the original propagation labels.
+      for (size_t i = 0; i < nobs; ++i)
+        membership[i] = labels[i] < 0 ? nobs : size_t(labels[i]);
+      compute_node_confidence(g, membership, g_node_confidence,
+                              g_node_second, g_node_second_score);
     }
   }
 
-  // The last search jobs may have finished during rank construction.
-  if (use_marker) apply_phase_thread_budget("pairwise");
-  BinMap cls;
-  RbRecruitProfiles recruit_profiles;
-  RbSplitChoices split_choices;
-  auto rescue = [&] {
-    if (!g_no_singleton_rescue) {
-      verbose_message("Rescuing singleton large contigs\n");
-      promote_singleton_bins(cls);
-      rb_phase("  promote singletons");
-    }
-  };
-  auto do_refine = [&](BinMap &c) {
-    if (!marker_seed_file.empty()) {
-      verbose_message("Marker-guided bin splitting...\n");
-      marker_guided_split(c);
-    } else if (g_split_abundance) {
-      verbose_message("Abundance-guided bin splitting (marker-free)...\n");
-      abundance_guided_split_current(c, need_candidates ? &split_choices : nullptr);
-    }
-    rb_phase("  split: abundance");
-    if (g_bin_recruit) {
-      recruit_unbinned_to_cores(c, min_bin_bp,
-                                need_candidates ? &recruit_profiles : nullptr);
-      rb_phase("  recruit: long+short post-split cores");
-    }
-    if (g_purify) {
-      verbose_message("Contamination-aware purification...\n");
-      rb_purify_bins(c);
-      rb_phase("  split: purify");
-    }
-  };
-
-  bool refined = false;
-  auto refine_primary = [&] {
-    rb_phase("refinement start");
-    do_refine(cls);
-    rb_phase("refinement done");
-    refined = true;
-  };
-
-  do {
-    {
-      Graph g(nobs);
-
-      // Large PMH datasets use one tiled O(N²/2) pass to maintain each
-      // contig's bounded top-neighbour heap before mutual filtering.
-      if (from_cache) {
-        // Topology (from/to/sComp) was loaded from the cache. Skip graph build.
-        g.from  = std::move(g_cache_from);
-        g.to    = std::move(g_cache_to);
-        g.sComp = std::move(g_cache_scomp);
-        verbose_message("Reusing cached similarity graph: %zu edges "
-                        "[%.1fGb / %.1fGb]\n", g.getEdgeCount(),
-                        getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
-      } else if (g_pmh_mode && nobs > 25000) {
-        gen_fused_graph(g, input_pool);
-        if (use_marker) apply_phase_thread_budget("clustering");
-      } else {
-        build_similarity_graph(g);
-      }
-
-      // PMH winner arrays fed only graph construction and can be released
-      // before edge scoring, clustering, and refinement.
-      if (!g_win8.empty()) std::vector<rb_winners::WinnerBlock>().swap(g_win8);
-      if (!g_win16.empty()) std::vector<uint16_t>().swap(g_win16);
-      if (!g_win_flat.empty()) std::vector<uint32_t>().swap(g_win_flat);
-#ifdef RABBITBIN_ENABLE_MARKER
-      // Build the marker matrix while scoring and clustering the graph. Its
-      // source projections and destination must coexist during the join, so
-      // wait until the packed winners and bounded neighbour heaps are gone.
-      if (marker) marker->prepare(rb_marker_inputs());
-#endif
-
-      // ── Save hook: persist the post-graph state, then continue normally so
-      // the same invocation also emits its bins. ───────────────────────────
-      if (!cache_save_file.empty()) {
-        verbose_message("Writing re-binning cache to %s [%.1fGb / %.1fGb]\n",
-                        cache_save_file.c_str(), getUsedPhysMem(),
-                        getTotalPhysMem() / 1024 / 1024);
-        if (rb_write_cache(cache_save_file, g, has_depth))
-          verbose_message("Cache written (%zu edges).\n", g.getEdgeCount());
-        else
-          cerr << "[Warn] failed to write cache: " << cache_save_file << "\n";
-      }
-
-      // ── GFA assembly-graph edges (feature #1) ─────────────────────────────
-      // Append assembler adjacency as high-weight edges BEFORE any edge-count is
-      // captured, so every downstream path (production, --no_gold reuse, recruit)
-      // sees them. Done after cache write so the cache stays GFA-agnostic.
-      if (!g_gfa_file.empty()) inject_gfa_edges(g);
-
-      // ── --no_gold: label-free multi-resolution auto-selection ─────────────
-      // Build the (expensive) similarity graph ONCE, then run many CHEAP
-      // (edgeScore + incidence + label-propagation) passes under different
-      // edge_power settings, and select the partition with the highest
-      // weighted modularity on the fixed coverage graph — a quality
-      // signal that needs NO ground truth. The selected membership then flows
-      // into the normal split/recruit/output pipeline (no early exit), so the
-      // final bins are a complete, auto-resolution result.
-      // Trigger: --no_gold (default grid) or RABBIT_REUSE_SWEEP="p;p;..."
-      // for a custom grid. RABBIT_NO_GOLD_DUMP=1 additionally writes per-config
-      // and selected AMBER .binning files (for offline evaluation). When neither
-      // is set, the single-resolution production path below is byte-identical.
-      std::vector<size_t> membership;     // shared by the two branches below
-      // Keep all borrowed topology, order and weights alive until the last
-      // independent candidate worker has joined, including on exceptions.
-      std::vector<double> candidate_weights;
-      std::vector<size_t> node_order;
-      RbCandidateJobs jobs;
-      bool used_no_gold = false;
-      bool run_primary = false;
-      const char *sweep_env = getenv("RABBIT_REUSE_SWEEP");
-      const bool qc_auto = (g_auto_select || g_ensemble || g_autotune);
-      if (no_gold || sweep_env || qc_auto) {
-        const bool dump = (getenv("RABBIT_NO_GOLD_DUMP") != nullptr) ||
-                          (sweep_env && !no_gold);
-
-        // --auto/--ensemble: load the SCG marker map so each swept partition can
-        // be scored by genome quality (completeness/contamination) instead of
-        // the label-free modularity proxy.
-        bool qc_ready = false;
-        if (qc_auto) {
-          if (g_markers_file.empty()) {
-            cerr << "[Error!] --auto/--ensemble require --markers FILE "
-                    "(generate once via rabbitbin_markers.sh)\n";
-            return 1;
-          }
-          qc_ready = rb_load_markers_for_contigs(g_markers_file);
-          if (!qc_ready)
-            cerr << "[Warn] no markers matched contigs; falling back to "
-                    "modularity selection\n";
-        }
-        using clk = std::chrono::steady_clock;
-        auto ms_since = [](clk::time_point t0) {
-          return std::chrono::duration<double, std::milli>(clk::now() - t0).count();
-        };
-
-        // Sweep edge powers only; coverage remains the source of edge weights.
-        // null/"1"/empty selects the default grid. Legacy alpha:power configs
-        // are rejected so a former composition sweep cannot change meaning.
-        std::vector<double> cfgs;
-        {
-          std::string spec(sweep_env ? sweep_env : "");
-          if (spec.empty() || spec == "1") {
-            cfgs = {1.0, 1.25, 1.5, 2.0, 3.0};
-          } else {
-            size_t p = 0;
-            while (p < spec.size()) {
-              size_t semi = spec.find(';', p);
-              std::string tok = spec.substr(p, semi == std::string::npos ? std::string::npos : semi - p);
-              char *end = nullptr;
-              double pw = std::strtod(tok.c_str(), &end);
-              if (tok.empty() || end == tok.c_str() || *end != '\0' ||
-                  !std::isfinite(pw) || pw < 0.1) {
-                cerr << "[Error!] RABBIT_REUSE_SWEEP expects edge powers "
-                        "p;p;... (each >=0.1); alpha:power mixing was removed.\n";
-                return 1;
-              }
-              cfgs.push_back(pw);
-              if (semi == std::string::npos) break;
-              p = semi + 1;
-            }
-          }
-        }
-        const size_t M = cfgs.size();
-        const size_t E = g.getEdgeCount();
-        static constexpr StoredDistance SSCR_MAX = 1.0f - 1e-6f;
-
-        // Recompute coverage weights on the reused candidate graph, with the
-        // same scoring function as production and certification.
-        auto compute_edgescore = [&]() {
-          g.edgeScore.assign(E, 0.0f);
-          if (has_depth) {
-            prepare_coverage_edge_scoring();
-#pragma omp parallel for schedule(runtime)
-            for (size_t e = 0; e < E; ++e) {
-              size_t i = g.from[e], j = g.to[e];
-              if (edge_is_gfa(g.sComp[e])) {
-                g.edgeScore[e] = (StoredDistance)g_gfa_weight;
-                continue;
-              }
-              g.edgeScore[e] = depth_graph_edge_score(i, j, g.sComp[e]);
-            }
-          } else {
-            g.edgeScore = g.sComp;
-            for (auto &s : g.edgeScore) {
-              if (edge_is_gfa(s)) { s = (StoredDistance)g_gfa_weight; continue; }
-              if (s < min_edge_weight) s = 0.0f;
-            }
-          }
-        };
-
-        // Rebuild incidence lists from the current g.edgeScore (clamp + sort).
-        auto rebuild_incs = [&]() {
-          g.requireCompactEdgeIds();
-          g.incs.assign(nobs, {});
-          for (size_t e = 0; e < E; ++e) {
-            if (g.edgeScore[e] > 0) {
-              if (g.edgeScore[e] > SSCR_MAX) g.edgeScore[e] = SSCR_MAX;
-              g.incs[g.from[e]].push_back((GraphEdgeId)e);
-              g.incs[g.to[e]].push_back((GraphEdgeId)e);
-            }
-          }
-#pragma omp parallel for schedule(dynamic, 256)
-          for (size_t v = 0; v < nobs; ++v) {
-            auto &inc = g.incs[v];
-            std::sort(inc.begin(), inc.end(), [&](size_t e1, size_t e2) {
-              return g.getOtherNode(e1, v) < g.getOtherNode(e2, v);
-            });
-          }
-        };
-
-        auto run_lp = [&](long long sd) {
-          std::vector<size_t> membership;
-          std::vector<size_t> node_order(nobs);
-          std::iota(node_order.begin(), node_order.end(), 0);
-          std::shuffle(node_order.begin(), node_order.end(),
-                       std::default_random_engine((unsigned)sd));
-          cluster_by_propagation(g, membership, node_order);
-          return membership;
-        };
-
-        auto write_binning = [&](const std::vector<size_t> &mem,
-                                 const std::string &path) {
-          FILE *f = fopen(path.c_str(), "w");
-          if (!f) { fprintf(stderr, "[REUSE] cannot write %s\n", path.c_str()); return; }
-          fputs("@Version:0.9.0\n@SampleID:gsa\n@@SEQUENCEID\tBINID\t_LENGTH\n", f);
-          for (size_t i = 0; i < nobs; ++i) {
-            if (g.incs[i].empty()) continue;  // unbinned (no positive edge)
-            fprintf(f, "%s\t%zu\t%zu\n", contig_names[i].c_str(), mem[i],
-                    (i < seq_lens.size() ? seq_lens[i] : 0));
-          }
-          fclose(f);
-        };
-
-        auto count_bins = [&](const std::vector<size_t> &mem) {
-          std::unordered_set<size_t> b;
-          size_t binned = 0;
-          for (size_t i = 0; i < nobs; ++i)
-            if (!g.incs[i].empty()) { b.insert(mem[i]); ++binned; }
-          return std::make_pair(b.size(), binned);
-        };
-
-        fprintf(stderr,
-                "[REUSE] graph reused: nobs=%zu edges=%zu configs=%zu seed=%lld\n",
-                (size_t)nobs, E, M, (long long)seed);
-
-        std::vector<std::vector<size_t>> mems_all(M);
-        std::string base = std::string(outFile);
-
-        // ── Label-free selection criterion: weighted modularity Q ─────────────
-        // Q is evaluated on the FIXED baseline graph (coverage when available),
-        // identical for every config, so differences in Q
-        // reflect ONLY how well each config's partition cuts the graph — not the
-        // per-config reweighting. This is the no-ground-truth selector: pick the
-        // config with the highest Q. Precompute weighted degree + total weight
-        // once (O(E)); per-config Q is then O(E + N).
-        compute_edgescore();
-        const std::vector<StoredDistance> reference_weights = g.edgeScore;
-        std::vector<double> wdeg(nobs, 0.0);
-        double Wtot = 0.0;
-        for (size_t e = 0; e < E; ++e) {
-          double w = (double)reference_weights[e];
-          Wtot += w; wdeg[g.from[e]] += w; wdeg[g.to[e]] += w;
-        }
-        const double invWtot  = Wtot > 0 ? 1.0 / Wtot : 0.0;
-        const double inv2Wtot = Wtot > 0 ? 1.0 / (2.0 * Wtot) : 0.0;
-        auto modularity = [&](const std::vector<size_t> &mem) -> double {
-          double Wintra = 0.0;
-          for (size_t e = 0; e < E; ++e)
-            if (mem[g.from[e]] == mem[g.to[e]])
-              Wintra += (double)reference_weights[e];
-          std::unordered_map<size_t, double> vol;
-          for (size_t i = 0; i < nobs; ++i)
-            if (wdeg[i] > 0.0) vol[mem[i]] += wdeg[i];
-          double sumsq = 0.0;
-          for (auto &kv : vol) { double f = kv.second * inv2Wtot; sumsq += f * f; }
-          return Wintra * invWtot - sumsq;
-        };
-
-        // ── Per-config cheap tail: edgeScore + incs + LP + modularity (+QC) ───
-        double tail_total = 0.0;
-        std::vector<double> qscore(M, 0.0);
-        std::vector<long>   qc_nc(M, 0);     // near-complete bin count per config
-        std::vector<double> qc_sum(M, 0.0);  // summed completeness (tie-break)
-        size_t best_c = 0; double best_q = -1e300;
-        size_t best_qc_c = 0; long best_nc = -1; double best_ncsum = -1.0;
-        for (size_t c = 0; c < M; ++c) {
-          g_edge_power = cfgs[c];
-          auto t0 = clk::now();
-          compute_edgescore();
-          double es_ms = ms_since(t0);
-          auto t1 = clk::now();
-          rebuild_incs();
-          double inc_ms = ms_since(t1);
-          auto t2 = clk::now();
-          mems_all[c] = run_lp(seed);
-          double lp_ms = ms_since(t2);
-          double pass_ms = es_ms + inc_ms + lp_ms;
-          tail_total += pass_ms;
-          auto bc = count_bins(mems_all[c]);
-          qscore[c] = modularity(mems_all[c]);
-          if (qscore[c] > best_q) { best_q = qscore[c]; best_c = c; }
-          if (qc_ready && !g_autotune) {
-            std::vector<char> binned(nobs, 0);
-            for (size_t i = 0; i < nobs; ++i) binned[i] = !g.incs[i].empty();
-            rb_qc_score_membership(mems_all[c], binned, 90.0, 5.0,
-                                   qc_nc[c], qc_sum[c]);
-            if (qc_nc[c] > best_nc ||
-                (qc_nc[c] == best_nc && qc_sum[c] > best_ncsum)) {
-              best_nc = qc_nc[c]; best_ncsum = qc_sum[c]; best_qc_c = c;
-            }
-          } else if (qc_ready && g_autotune) {
-            // --autotune: also sweep split-silhouette and score post-split bins.
-            // Pick (edge_power,split_sil) by the SCG objective. Reuses
-            // g_contig_marker_ids (large).
-            static const double sil_grid[] = {0.60, 0.70, 0.80};
-            const double invG = (g_marker_set_size > 0) ? 100.0 / g_marker_set_size : 0.0;
-            const size_t saved_min = min_bin_bp;
-            const bool sv = verbose; verbose = false;
-            for (double sil : sil_grid) {
-              BinMap c2;
-              for (size_t i = 0; i < nobs; ++i)
-                if (!g.incs[i].empty()) c2[mems_all[c][i]].push_back(i);
-              min_bin_bp = saved_min; g_split_sil = sil;
-              if (g_split_abundance || !g_no_split_abundance)
-                abundance_guided_split_current(c2);
-              long nc = 0;
-              for (auto &kv : c2) {
-                phmap::flat_hash_map<int, int> cnt;
-                for (size_t x : kv.second)
-                  if (x < (size_t)nobs)
-                    for (int m : g_contig_marker_ids[x]) cnt[m] += 1;
-                long pres = 0, extra = 0;
-                for (auto &mp : cnt) { if (mp.second >= 1) ++pres; if (mp.second > 1) extra += mp.second - 1; }
-                double comp = pres * invG, cont = extra * invG;
-                if (comp > 90.0 && cont < 5.0) ++nc;
-              }
-              if (nc > best_nc) {
-                best_nc = nc; best_qc_c = c; g_autotune_best_sil = sil;
-              }
-            }
-            min_bin_bp = saved_min; verbose = sv;
-            qc_nc[c] = best_nc;
-          }
-          if (dump) {
-            char path[4096];
-            snprintf(path, sizeof(path), "%s.reuse.cfg%zu_p%.2f.binning",
-                     base.c_str(), c, cfgs[c]);
-            write_binning(mems_all[c], path);
-          }
-          fprintf(stderr,
-                  "[REUSE] cfg%zu p=%.2f | edgeScore=%.1fms incs=%.1fms "
-                  "LP=%.1fms pass=%.1fms | bins=%zu binned=%zu Q=%.5f"
-                  " HQ~=%ld\n",
-                  c, cfgs[c], es_ms, inc_ms, lp_ms,
-                  pass_ms, bc.first, bc.second, qscore[c],
-                  qc_ready ? qc_nc[c] : -1L);
-        }
-
-        // ── Selection: QC near-complete count (--auto/--ensemble) else Q ──────
-        // Re-materialise the selected config's edgeScore + incidence so the
-        // downstream collect-bins / split / recruit / output stages operate on
-        // exactly the chosen partition. membership is the selected LP labelling.
-        if (qc_ready) best_c = best_qc_c;
-        if (qc_ready && g_autotune) {
-          g_split_sil = g_autotune_best_sil;     // retain the selected split threshold
-          fprintf(stderr, "[REUSE] autotune: best split-silhouette=%.2f\n",
-                  g_autotune_best_sil);
-        }
-        g_edge_power = cfgs[best_c];
-        compute_edgescore();
-        if (has_depth) dump_coverage_edge_scores(g);
-        rebuild_incs();
-        membership = mems_all[best_c];
-        used_no_gold = true;
-
-        // ── --ensemble: greedy consensus across ALL swept partitions ──────────
-        // DAS Tool-style: collect every (config, cluster) as a candidate bin,
-        // score each by SCG quality, then greedily accept the best bins whose
-        // contigs do not overlap already-accepted bins. Cheap because all
-        // partitions came from one graph build. Produces `membership` directly.
-        if (g_ensemble && qc_ready) {
-          rb_qc_ensemble(mems_all, g, membership);
-        }
-
-        if (dump) {
-          char path[4096];
-          snprintf(path, sizeof(path), "%s.reuse.selected.binning", base.c_str());
-          write_binning(membership, path);
-        }
-        if (qc_ready)
-          fprintf(stderr,
-                  "[REUSE] SELECTED (max near-complete) = cfg%zu p=%.2f "
-                  "HQ~=%ld%s\n",
-                  best_c, cfgs[best_c], best_nc,
-                  g_ensemble ? " then ensemble-consensus" : "");
-        else
-          fprintf(stderr,
-                  "[REUSE] SELECTED (max modularity) = cfg%zu p=%.2f "
-                  "Q=%.5f\n",
-                  best_c, cfgs[best_c], best_q);
-
-        // ── Pairwise edge-agreement (diversity proxy; lower = more diverse) ────
-        if (dump && M >= 2) {
-          double agree_sum = 0.0; size_t npair = 0;
-          for (size_t a = 0; a < M; ++a)
-            for (size_t b = a + 1; b < M; ++b) {
-              size_t same = 0;
-              const auto &ma = mems_all[a], &mb = mems_all[b];
-              for (size_t e = 0; e < E; ++e) {
-                bool ja = (ma[g.from[e]] == ma[g.to[e]]);
-                bool jb = (mb[g.from[e]] == mb[g.to[e]]);
-                if (ja == jb) ++same;
-              }
-              agree_sum += (double)same / (double)std::max<size_t>(E, 1);
-              ++npair;
-            }
-          fprintf(stderr, "[REUSE] mean pairwise edge-agreement=%.4f "
-                  "(1.0=identical, lower=more diverse) over %zu pairs\n",
-                  agree_sum / std::max<size_t>(npair, 1), npair);
-        }
-
-        fprintf(stderr,
-                "[REUSE] SUMMARY: 1 graph build reused for %zu LP passes; "
-                "per-pass tail avg=%.1fms (total %.1fms). Selected partition "
-                "flows into split/recruit/output below.\n",
-                M, tail_total / std::max<size_t>(M, 1), tail_total);
-      }  // end --no_gold multi-resolution selection
-
-      // ── 3. Score candidate edges using coverage whenever available ─────────
-      if (!used_no_gold) {
-      if (has_depth) {
-        verbose_message("Calculating depth_matrix graph [%.1fGb / %.1fGb]               "
-                        "                           \n",
-                        getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
-        size_t ne = g.getEdgeCount();
-        g.edgeScore.resize(ne);
-        prepare_coverage_edge_scoring();
-        rb_phase("edgescore start");
-
-        // The optional adaptive-cutoff path uses the same coverage scores
-        // as the fixed-cutoff path, including one- and two-sample inputs.
-        const int edge_cut_mode =
-            (num_depth_samples > 0) ? rb_env_edge_cut_mode() : 0;
-
-        if (edge_cut_mode != 0) {
-          // ── Phase A: compute the RAW weight for every candidate edge
-          // (no survival cutoff yet), so its unlabelled distribution can set the
-          // cutoff.  GFA edges carry a sentinel (-1) and bypass the cutoff.
-          std::vector<float> raw_w(ne, 0.0f);
-#pragma omp parallel for schedule(runtime)
-          for (size_t e = 0; e < ne; ++e) {
-            if (edge_is_gfa(g.sComp[e])) { raw_w[e] = -1.0f; continue; }
-            size_t i = g.from[e], j = g.to[e];
-            double w = depth_graph_raw_weight(i, j, g.sComp[e]);
-            if (!std::isfinite(w) || w < 0.0) w = 0.0;
-            raw_w[e] = (float)w;
-          }
-          // Positive-weight population = the candidate edges the cutoff arbitrates.
-          std::vector<float> pos;
-          pos.reserve(ne);
-          for (size_t e = 0; e < ne; ++e)
-            if (raw_w[e] > 0.0f) pos.push_back(raw_w[e]);
-          double adaptive_cut = (edge_cut_mode == 1) ? rb_otsu_threshold(pos)
-                                                     : rb_gmm2_threshold(pos);
-          // Retain a small safety floor for optional adaptive edge filtering.
-          const double floorcut = 0.05;
-          if (!(adaptive_cut > floorcut)) adaptive_cut = floorcut;
-          verbose_message(
-              "Adaptive edge cutoff (%s) = %.4f (fixed default %.4f; %zu positive "
-              "candidate edges of %zu)\n",
-              edge_cut_mode == 1 ? "otsu" : "gmm", adaptive_cut,
-              (double)min_edge_weight, pos.size(), ne);
-          // ── Phase B: apply the derived cutoff (+ optional edge power).
-#pragma omp parallel for schedule(runtime)
-          for (size_t e = 0; e < ne; ++e) {
-            if (raw_w[e] < 0.0f) {
-              g.edgeScore[e] = (StoredDistance)g_gfa_weight;
-              continue;
-            }
-            double w = (double)raw_w[e];
-            if (w < adaptive_cut) w = 0.0;
-            if (g_edge_power != 1.0 && w > 0.0) w = std::pow(w, g_edge_power);
-            g.edgeScore[e] = (StoredDistance)w;
-          }
-        } else {
-        if (need_candidates && num_depth_samples && rb_can_parallelize_candidates())
-          candidate_weights.resize(ne);
-        uint64_t wjac_skipped = 0;
-#pragma omp parallel for schedule(runtime) reduction(+:wjac_skipped)
-        for (size_t e = 0; e < ne; ++e) {
-          size_t i = g.from[e], j = g.to[e];
-          if (edge_is_gfa(g.sComp[e])) {
-            // GFA adjacency: fixed high weight, bypass the depth-correlation gate.
-            g.edgeScore[e] = (StoredDistance)g_gfa_weight;
-            continue;
-          }
-          if (wjac_total_bound_rejects(i, j)) {
-            g.edgeScore[e] = 0.0f;
-            ++wjac_skipped;
-            continue;
-          }
-          const double w = depth_graph_raw_weight(i, j, g.sComp[e]);
-          if (!candidate_weights.empty()) candidate_weights[e] = w;
-          g.edgeScore[e] = rb_apply_depth_weight(w);
-        }
-        if (wjac_skipped)
-          verbose_message(
-              "Coverage Jaccard total-sum bound skipped %llu / %zu "
-              "candidate edges (bound < τ_F)\n",
-              (unsigned long long)wjac_skipped, ne);
-        }
-        dump_coverage_edge_scores(g);
-      } else {
-        g.edgeScore = g.sComp;
-        for (auto &s : g.edgeScore) {
-          if (edge_is_gfa(s)) { s = (StoredDistance)g_gfa_weight; continue; }
-          if (s < min_edge_weight) s = 0.0f;
-        }
-      }
-
-      rb_phase("graph+edgescore done");
-
-      if (!g_audit_graph_gold.empty()) {
-        const std::string report = g_audit_graph_out.empty()
-                                       ? outFile + ".graph_audit.tsv"
-                                       : g_audit_graph_out;
-        if (rb_audit_production_graph(g, g_audit_graph_gold, report) != 0)
-          return 1;
-      }
-
-      // ── 3b. Optional SNN edge reinforcement (RABBIT_SNN=1) ──────────────
-      // Multiply each surviving edge weight by (Jaccard overlap of the two
-      // endpoints' neighbourhoods)^p. Structurally-unsupported edges (a spurious
-      // cross-genome link whose endpoints share few neighbours) are down-
-      // weighted; edges embedded in a tightly interlinked neighbourhood keep
-      // their weight through a monotone structural reshaping.
-      if (num_depth_samples > 1 && rb_env_snn_on()) {
-        const size_t ne_snn = g.getEdgeCount();
-        // Build per-node sorted neighbour lists from SURVIVING (score>0) edges.
-        std::vector<uint32_t> deg(nobs, 0);
-        for (size_t e = 0; e < ne_snn; ++e)
-          if (g.edgeScore[e] > 0.0f) { deg[g.from[e]]++; deg[g.to[e]]++; }
-        std::vector<size_t> off(nobs + 1, 0);
-        for (size_t v = 0; v < nobs; ++v) off[v + 1] = off[v] + deg[v];
-        std::vector<uint32_t> adj(off[nobs]);
-        std::vector<uint32_t> cur(off.begin(), off.begin() + nobs);
-        for (size_t e = 0; e < ne_snn; ++e) {
-          if (g.edgeScore[e] <= 0.0f) continue;
-          uint32_t a = (uint32_t)g.from[e], b = (uint32_t)g.to[e];
-          adj[cur[a]++] = b; adj[cur[b]++] = a;
-        }
-#pragma omp parallel for schedule(dynamic, 4096)
-        for (size_t v = 0; v < nobs; ++v)
-          std::sort(adj.begin() + off[v], adj.begin() + off[v + 1]);
-        const double snn_pow = rb_env_snn_pow();
-        // Per-edge Jaccard via sorted-set intersection; reweight in place.
-#pragma omp parallel for schedule(dynamic, 1024)
-        for (size_t e = 0; e < ne_snn; ++e) {
-          if (g.edgeScore[e] <= 0.0f) continue;
-          uint32_t a = (uint32_t)g.from[e], b = (uint32_t)g.to[e];
-          const uint32_t *pa = adj.data() + off[a], *ea = adj.data() + off[a + 1];
-          const uint32_t *pb = adj.data() + off[b], *eb = adj.data() + off[b + 1];
-          size_t da = (size_t)(ea - pa), db = (size_t)(eb - pb);
-          if (da == 0 || db == 0) continue;
-          size_t common = 0;
-          while (pa < ea && pb < eb) {          // merge-intersect two sorted lists
-            if (*pa < *pb) ++pa;
-            else if (*pb < *pa) ++pb;
-            else { ++common; ++pa; ++pb; }
-          }
-          size_t uni = da + db - common;        // a is in N(b) and vice versa, so
-          double jac = uni ? (double)common / (double)uni : 0.0;  // >0 typically
-          double f = (snn_pow == 1.0) ? jac : std::pow(jac, snn_pow);
-          double w = (double)g.edgeScore[e] * f;
-          g.edgeScore[e] = (StoredDistance)w;
-        }
-        verbose_message("SNN reinforcement applied (pow=%.2f) over %zu edges\n",
-                        snn_pow, ne_snn);
-      }
-
-      // Standard marker sweeps only traverse the primary graph's positive
-      // incidences. Keep raw double weights for those edges (cutoffs are
-      // applied before rounding), in their original relative order.
-      if (use_marker && !candidate_weights.empty() &&
-          std::any_of(g.edgeScore.begin(), g.edgeScore.end(), [](auto w) { return w > 0; })) {
-        std::vector<StoredDistance>().swap(g.sComp);
-        std::vector<double>().swap(g_depth_wjac_tot);
-        std::vector<float>().swap(g_depth_unit_blk);
-        size_t kept = 0;
-        for (size_t e = 0; e < g.getEdgeCount(); ++e) {
-          if (!(g.edgeScore[e] > 0)) continue;
-          if (kept != e) {
-            g.from[kept] = g.from[e];
-            g.to[kept] = g.to[e];
-            g.edgeScore[kept] = g.edgeScore[e];
-            candidate_weights[kept] = candidate_weights[e];
-          }
-          ++kept;
-        }
-        if (kept != g.getEdgeCount()) {
-          auto compact = [kept](auto &v) {
-            v.resize(kept);
-            v.shrink_to_fit();
-          };
-          compact(g.from);
-          compact(g.to);
-          compact(g.edgeScore);
-          compact(candidate_weights);
-        }
-        rb_release_scratch_pages();
-        rb_phase("retained graph");
-      }
-
-      // ── 4. Build incidence list ────────────────────────────────────────
-      // Clamp edgeScore to (0, 1-eps): Boost 1.66 cdf(chi_squared, x) throws when
-      // x = -2*LOG(1-edgeScore) is non-finite (LOG(0) = -inf when edgeScore >= 1.0).
-      static constexpr StoredDistance SSCR_MAX = 1.0f - 1e-6f;
-      g.requireCompactEdgeIds();
-      g.incs.resize(nobs);
-      if (!candidate_weights.empty() && !from_cache && g_gfa_file.empty() &&
-          g_pmh_mode && nobs > 25000) {
-        // The fused graph has one edge per unordered pair. Allocate each
-        // incidence list just once and scatter to distinct reserved slots.
-        // Sorting by neighbour below restores the canonical traversal.
-        std::vector<std::atomic<GraphEdgeId>> cursor(nobs);
-        for (auto &c : cursor) c.store(0, std::memory_order_relaxed);
-#pragma omp parallel for schedule(static)
-        for (size_t e = 0; e < g.getEdgeCount(); ++e) {
-          if (!(g.edgeScore[e] > 0)) continue;
-          if (g.edgeScore[e] > SSCR_MAX) g.edgeScore[e] = SSCR_MAX;
-          cursor[g.from[e]].fetch_add(1, std::memory_order_relaxed);
-          cursor[g.to[e]].fetch_add(1, std::memory_order_relaxed);
-        }
-#pragma omp parallel for schedule(static)
-        for (size_t v = 0; v < nobs; ++v) {
-          g.incs[v].resize(cursor[v].load(std::memory_order_relaxed));
-          cursor[v].store(0, std::memory_order_relaxed);
-        }
-#pragma omp parallel for schedule(static)
-        for (size_t e = 0; e < g.getEdgeCount(); ++e) {
-          if (!(g.edgeScore[e] > 0)) continue;
-          for (const auto v : {g.from[e], g.to[e]})
-            g.incs[v][cursor[v].fetch_add(1, std::memory_order_relaxed)] = GraphEdgeId(e);
-        }
-      } else {
-        for (size_t e = 0; e < g.getEdgeCount(); ++e) {
-          if (g.edgeScore[e] > 0) {
-            if (g.edgeScore[e] > SSCR_MAX) g.edgeScore[e] = SSCR_MAX;
-            g.incs[g.from[e]].push_back((GraphEdgeId)e);
-            g.incs[g.to[e]].push_back((GraphEdgeId)e);
-          }
-        }
-      }
-      // Determinism: the parallel edge build concatenates per-thread lists in a
-      // non-reproducible order, so each node's incidence list (and hence the
-      // floating-point accumulation order + first-max tie-break inside the
-      // serial Gauss-Seidel label propagation) would vary run-to-run. Sorting
-      // each incidence list by the neighbouring node id pins a canonical order,
-      // making the converged labelling reproducible at a fixed seed/threads.
-#pragma omp parallel for schedule(dynamic, 256)
-      for (size_t v = 0; v < nobs; ++v) {
-        auto &inc = g.incs[v];
-        std::sort(inc.begin(), inc.end(), [&](size_t e1, size_t e2) {
-          return g.getOtherNode(e1, v) < g.getOtherNode(e2, v);
-        });
-      }
-      // A node is "connected" iff it has ≥1 positive-weight incident edge, i.e.
-      // its incidence list is non-empty — so we read that directly instead of
-      // maintaining a separate unordered_set (which cost ~2·|E| hash inserts).
-      size_t n_connected = 0;
-      for (size_t i = 0; i < nobs; ++i) if (!g.incs[i].empty()) ++n_connected;
-
-      // g.sComp (raw composition similarity, 4·E bytes) has no reader left on the
-      // production path now that edgeScore + incidence exist: LP, confidence and
-      // bin collection all use edgeScore/incs.  The cache (if any) was written
-      // earlier, before edgeScore.  Release it before LP to avoid carrying both
-      // sComp + edgeScore (8·E) through propagation.  --certify re-derives
-      // edgeScore from sComp, so keep it in that case.
-      if (!g_certify && !need_candidates) std::vector<StoredDistance>().swap(g.sComp);
-
-      // ── 5. Label propagation ───────────────────────────────────────────
-      verbose_message("Starting Label Propagation. connected=%zu nobs=%d "
-                      "[%.1fGb / %.1fGb]                          \n",
-                      n_connected, nobs,
-                      getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
-
-      node_order.resize(nobs);
-      std::iota(node_order.begin(), node_order.end(), 0);
-      std::shuffle(node_order.begin(), node_order.end(), std::default_random_engine(seed));
-
-      // Optional multi-seed ensemble (RABBIT_SEED_ENSEMBLE=N, N>1).
-      // LPA is order-dependent.  Rather than selecting a single high-modularity
-      // seed, run several seeded passes, estimate same-cluster agreement on the
-      // existing positive-edge topology, and do one final Fisher-LPA pass with
-      // those agreement fractions as denoised edge weights.  The default path
-      // remains the original single seeded pass.
-      int seed_ens_n = 0;
-      if (const char *se = getenv("RABBIT_SEED_ENSEMBLE")) seed_ens_n = std::atoi(se);
-      if (seed_ens_n > 1) {
-        const size_t E = g.getEdgeCount();
-        std::vector<uint32_t> agree(E, 0);
-        std::vector<char> was_positive(E, 0);
-        for (size_t e = 0; e < E; ++e) was_positive[e] = g.edgeScore[e] > 0;
-        for (int s = 0; s < seed_ens_n; ++s) {
-          unsigned long long sd = (unsigned long long)seed + (unsigned long long)s * 104729ULL;
-          std::vector<size_t> ord(nobs);
-          std::iota(ord.begin(), ord.end(), 0);
-          std::shuffle(ord.begin(), ord.end(), std::default_random_engine((unsigned)sd));
-          std::vector<size_t> mem_s;
-          cluster_by_propagation(g, mem_s, ord);
-#pragma omp parallel for schedule(static)
-          for (size_t e = 0; e < E; ++e)
-            if (was_positive[e] && mem_s[g.from[e]] == mem_s[g.to[e]]) ++agree[e];
-          verbose_message("  [seed-ensemble] pass %d/%d seed=%llu done\n",
-                          s + 1, seed_ens_n, sd);
-        }
-        static constexpr StoredDistance SSCR_MAX_ENS = 1.0f - 1e-6f;
-        const double invN = 1.0 / (double)seed_ens_n;
-        for (size_t e = 0; e < E; ++e) {
-          if (!was_positive[e]) {
-            g.edgeScore[e] = 0.0f;
-            continue;
-          }
-          const StoredDistance frac = (StoredDistance)((double)agree[e] * invN);
-          g.edgeScore[e] = frac > SSCR_MAX_ENS ? SSCR_MAX_ENS : frac;
-        }
-        g.requireCompactEdgeIds();
-        g.incs.assign(nobs, {});
-        for (size_t e = 0; e < E; ++e) {
-          if (g.edgeScore[e] > 0) {
-            g.incs[g.from[e]].push_back((GraphEdgeId)e);
-            g.incs[g.to[e]].push_back((GraphEdgeId)e);
-          }
-        }
-#pragma omp parallel for schedule(dynamic, 256)
-        for (size_t v = 0; v < nobs; ++v) {
-          auto &inc = g.incs[v];
-          std::sort(inc.begin(), inc.end(), [&](size_t e1, size_t e2) {
-            return g.getOtherNode(e1, v) < g.getOtherNode(e2, v);
-          });
-        }
-        cluster_by_propagation(g, membership, node_order);
-        verbose_message("[seed-ensemble] consensus re-weighted LP over %d passes done\n",
-                        seed_ens_n);
-      } else {
-        run_primary = true;
-      }
-      }  // end !used_no_gold (single-resolution production path)
-
-      // The primary partition can start fitting and recruitment as soon as
-      // its own ordered propagation completes. Join each extra sweep only
-      // when its labels are due, preserving the original publication order.
-      auto collect = [&] {
-        if (run_primary) cluster_by_propagation(g, membership, node_order);
-        if (!used_no_gold) rb_phase("label propagation done");
-        if (g_emit_confidence)
-          compute_node_confidence(g, membership, g_node_confidence,
-                                  g_node_second, g_node_second_score);
-        for (size_t i = 0; i < nobs; ++i)
-          if (!g.incs[i].empty()) cls[membership[i]].push_back(i);
-        if (need_candidates)
-          rb_export_candidates(g, cls, has_depth, g_candidate_output_dir, recruit_profiles,
-                               split_choices, marker_sink, jobs);
-      };
-      if (run_primary && !candidate_weights.empty()) {
-        rb_tasks::run(numThreads, [&] {
-          rb_launch_candidates(jobs, g, node_order, candidate_weights);
-          collect();
-          // The compatible native marker path has no output-time annotations
-          // or auxiliary resolutions. Share its last recruitment with the
-          // model jobs before the team joins.
-          if (use_marker) {
-            apply_phase_thread_budget("refinement");
-            rescue();
-            refine_primary();
-          }
-        });
-        rb_phase("candidate team joined");
-      } else {
-        collect();
-      }
-      if (need_candidates && !refined) apply_phase_thread_budget("refinement");
-
-      // Stability certification (feature #6): perturb the tail on this reused
-      // graph and score per-contig stability.  Runs last (it clobbers
-      // edgeScore/incs, which are no longer needed) while `g` is still alive.
-      if (g_certify) {
-        verbose_message("Certifying MAG stability (parameter/seed perturbations "
-                        "on the reused graph)...\n");
-        certify_stability(g, membership, has_depth);
-        rb_phase("stability certification done");
-      }
-    } // graph g destroyed here
-
-  } while (false);
-
-  // Release per-contig sketches (if not already released above)
-  for (auto *p : g_sketches) delete p;
-  g_sketches.clear();
-
-  if (!refined) rescue();
-
-  // ── Output-time annotations: load SCG markers / taxonomy if requested ─────
-  if (g_keep_hq_only) g_qc_annotate = true;
-  if ((g_qc_annotate || g_purify) && !g_markers_file.empty())
-    rb_load_markers_unified();
-  else if ((g_qc_annotate || g_purify) && g_markers_file.empty())
-    cerr << "[Warn] --qc/--purify need --markers; skipping annotation\n";
+  if (g_qc_annotate) rb_load_markers_unified();
   if (!g_taxonomy_file.empty()) rb_load_taxonomy_unified();
 
   // ── MGE awareness (feature #2): write the circular/DTR table + host bin ────
@@ -6054,63 +3651,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     mge_write_table(contig_binnum);
   }
 
-  if (g_resolutions.empty()) {
-    if (!refined) refine_primary();
-    if (!g_candidate_output_dir.empty())
-      rb_candidate_labels(g_candidate_output_dir + "/baseline.labels.i32", cls, min_bin_bp);
-    bool selected = !g_candidate_output_dir.empty() &&
-                    std::getenv("RABBITBIN_MARKER_PIPE") != nullptr;
-    if (selected) rb_read_marker_selection(cls);
-#ifdef RABBITBIN_ENABLE_MARKER
-    if (marker) {
-      auto labels = marker->select(rb_partition(cls, min_bin_bp));
-      if (!labels.empty()) {
-        rb_apply_marker_selection(cls, labels);
-        selected = true;
-      }
-    }
-#endif
-    verbose_message("Outputting bins\n");
-    output_bins(cls, selected);
-  } else {
-    // Multi-resolution (feature #9): emit several bin sets from ONE graph.
-    // Spec: "name:min_bin_bp:split_sil,name2:min2:sil2,...".
-    const std::string base = outFile;
-    const size_t saved_min = min_bin_bp;
-    const double saved_sil = g_split_sil;
-    std::vector<std::tuple<std::string, size_t, double>> res;
-    {
-      std::string spec = g_resolutions; size_t p = 0;
-      while (p < spec.size()) {
-        size_t comma = spec.find(',', p);
-        std::string tok = spec.substr(p, comma == std::string::npos ? std::string::npos : comma - p);
-        size_t c1 = tok.find(':'), c2 = (c1 == std::string::npos) ? std::string::npos : tok.find(':', c1 + 1);
-        if (c1 != std::string::npos) {
-          std::string nm = tok.substr(0, c1);
-          size_t mb = (c2 == std::string::npos) ? saved_min
-                       : (size_t)strtoull(tok.substr(c1 + 1, c2 - c1 - 1).c_str(), nullptr, 10);
-          double sl = (c2 == std::string::npos) ? saved_sil : atof(tok.substr(c2 + 1).c_str());
-          res.emplace_back(nm, mb, sl);
-        }
-        if (comma == std::string::npos) break;
-        p = comma + 1;
-      }
-    }
-    for (auto &r : res) {
-      BinMap c = cls;                         // fresh pre-split copy per resolution
-      min_bin_bp = std::get<1>(r);
-      g_split_sil = std::get<2>(r);
-      outFile = base + "." + std::get<0>(r);
-      verbose_message("[resolution %s] min-bin-bp=%zu split-sil=%.2f\n",
-                      std::get<0>(r).c_str(), min_bin_bp, g_split_sil);
-      rb_phase(("resolution " + std::get<0>(r) + " start").c_str());
-      do_refine(c);
-      rb_phase(("resolution " + std::get<0>(r) + " refinement done").c_str());
-      output_bins(c);
-      rb_phase(("resolution " + std::get<0>(r) + " output done").c_str());
-    }
-    outFile = base; min_bin_bp = saved_min; g_split_sil = saved_sil;
-  }
+  verbose_message("Outputting bins\n");
+  output_bins(cls);
   rb_phase("output done");
 
   verbose_message("Finished\n");
@@ -6123,8 +3665,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 // ── implementation modules ─────────────────────────────────────────────
 #include "impl/rb_graph.cpp"
 #include "impl/rb_abundance.cpp"
-#include "impl/rb_strain.cpp"
-#include "impl/rb_certify.cpp"
 #include "impl/rb_output.cpp"
 
 // ── depth subcommand ────────────────────────────────────────────────────────
@@ -6260,7 +3800,6 @@ int main(int ac, char *av[]) {
     if (sub == "depth") return rb_cmd_depth(ac - 1, av + 1);
     if (sub == "amber") return rb_cmd_amber(ac - 1, av + 1);
     if (sub == "qc")    return rb_cmd_qc(ac - 1, av + 1);
-    if (sub == "refine") return rb_cmd_refine(ac - 1, av + 1);
 #ifdef RABBITBIN_ENABLE_MAP
     if (sub == "bwa")     return rb_cmd_bwa(ac - 1, av + 1);
     if (sub == "sortbam") return rb_cmd_sortbam(ac - 1, av + 1);
@@ -6269,19 +3808,13 @@ int main(int ac, char *av[]) {
 #endif
     if (sub == "--help" || sub == "-h") {
       cout << "RabbitBin " << version << " (commit " << RabbitBin_GIT_COMMIT << ")\n\n"
-           << "Sketch-based metagenome binning pipeline. One binary covers binning,\n"
-           << "depth summarization, quality control, evaluation, and consensus.\n\n"
+           << "Sketch-based metagenome binning with V6-QU marker refinement.\n\n"
            << "Usage: rabbitbin <command> [options]\n"
-           << "       rabbitbin -a contigs.fa -d depth.tsv -o out   # legacy bin form\n\n"
+           << "       rabbitbin -a contigs.fa --bam sample.bam -o out\n\n"
            << "Commands:\n"
-           << "  bin     Metagenome binning from FASTA + depth/BAM/CRAM\n"
-           << "          Key options: --save-cache/--load-cache (fast re-binning),\n"
-           << "          --autotune/--auto (SCG-guided parameter search),\n"
-           << "          --qc/--purify/--keep-hq-only (SCG quality + cleanup),\n"
-           << "          --taxonomy, --bioboxes, --resolutions, --long-read\n"
+           << "  bin     V6-QU binning from FASTA and coordinate-sorted BAMs\n"
            << "  depth   BAM/CRAM -> MetaBAT/JGI depth TSV (supports --long-read, --reference)\n"
            << "  qc      Score a binning by SCG completeness/contamination (no gold standard)\n"
-           << "  refine  DAS Tool-style SCG consensus over multiple independent binnings\n"
            << "  amber   Fast AMBER-compatible genome-binning evaluation (HQ/MQ/LQ)\n"
 #ifdef RABBITBIN_ENABLE_MAP
            << "  map     reads -> sorted+indexed BAM in one pass (align|sort|index fused)\n"
@@ -6291,12 +3824,7 @@ int main(int ac, char *av[]) {
 #endif
            << "\n"
            << "Typical workflow:\n"
-           << "  rabbitbin_markers.sh contigs.fa contigs.markers.tsv   # once per assembly\n"
-           << "  rabbitbin depth --bam-list bams.txt -o depth.tsv\n"
-           << "  rabbitbin bin --fasta contigs.fa --depth depth.tsv --markers contigs.markers.tsv \\\n"
-           << "                --qc --bioboxes --save-cache run.cache -o mags\n"
-           << "  rabbitbin refine -k contigs.markers.tsv -o consensus \\\n"
-           << "                   -i mags.members.tsv -i metabat2.binning\n"
+           << "  rabbitbin bin --fasta contigs.fa --bam-list bams.txt --bioboxes -o mags\n"
            << "  rabbitbin amber -g gold.binning --members mags.members.tsv\n\n"
            << "Run `rabbitbin <command> --help` for command-specific options.\n";
       return 0;

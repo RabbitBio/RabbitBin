@@ -191,8 +191,8 @@ Model prepare_model(Inputs in, Composition comp, const vector<string> &fragments
                     const vector<float> &depth, rb_tasks::InputPool &pool) {
   Model m{};
   size_t n = in.lengths.size(), samples = in.samples, d = 32 + samples;
-  if (!samples || in.names.nlong < 2 || comp.scores.empty() || fragments.empty())
-    return m;
+  if (!samples || !in.names.nlong)
+    throw runtime_error("missing assembly or dual-depth marker inputs");
   if (n > INT32_MAX / 13 || depth.size() != fragments.size() * 4 * samples ||
       !in.large || n < in.names.nlong || (n > in.names.nlong && !in.small))
     throw runtime_error("invalid marker input dimensions");
@@ -200,6 +200,7 @@ Model prepare_model(Inputs in, Composition comp, const vector<string> &fragments
   m.d = d;
   m.lengths = move(in.lengths);
   m.names = in.names;
+  if (comp.scores.empty() || fragments.empty()) return m;
   vector<float> scale(samples);
   for (size_t i = 0; i < in.names.nlong; ++i)
     for (size_t j = 0; j < samples; ++j)

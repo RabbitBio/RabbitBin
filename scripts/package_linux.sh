@@ -18,7 +18,8 @@ if [ -n "$(git -C "$source_dir" status --porcelain)" ]; then
 fi
 test "$(uname -m)" = x86_64
 grep -q '^RABBITBIN_NATIVE_ARCH:BOOL=OFF$' "$build_dir/CMakeCache.txt"
-grep -q '^RABBITBIN_ENABLE_MARKER:BOOL=ON$' "$build_dir/CMakeCache.txt"
+test -s "$build_dir/share/rabbitbin/marker/markers.gz"
+test -s "$build_dir/share/rabbitbin/marker/marker.py"
 for dep in ZLIB HTSLIB LIBDEFLATE; do
   grep -q "^RABBITBIN_USE_SYSTEM_${dep}:BOOL=OFF$" "$build_dir/CMakeCache.txt"
 done

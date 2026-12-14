@@ -1,4 +1,4 @@
-"""Compare full-file and byte-sharded BAM depth, graph and bin outputs.
+"""Compare single-shard and multi-shard BAM depth, graph and bin outputs.
 
 Usage: test_bam_depth_equivalence.py CURRENT WORK_DIR SAMTOOLS [BASELINE]
 The optional separate baseline can check changes across RabbitBin versions.
@@ -12,7 +12,7 @@ SAMTOOLS = sys.argv[3]
 BASELINE = Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else CURRENT
 WORK.mkdir(parents=True, exist_ok=True)
 rng = random.Random(20260919)
-refs = [(f'ctg_{i}', (700, 1400, 3200, 4600)[i % 4]) for i in range(96)]
+refs = [(f'ctg_{i}', (700, 1400, 3200, 5600)[i % 4]) for i in range(96)]
 seqs = {name: ''.join(rng.choice('ACGT') for _ in range(length)) for name,length in refs}
 def fasta(path, rows):
     path.write_text(''.join(f'>{name}\n{sequence}\n' for name,sequence in rows))
@@ -51,13 +51,13 @@ for sample in range(3):
     sam.unlink()
 listing=WORK/'bams.list'; listing.write_text(''.join(str(p)+'\n' for p in bams))
 env={k:v for k,v in os.environ.items() if not k.startswith(('RB_','RABBIT_','OMP_'))}
-cases=[('one',ordered,1,5,1),('boundaries',ordered,31,5,1),('compact',ordered,31,5,1000),('single-channel',ordered,31,0,1000),('reordered',reverse,17,5,1000),('extra-bam-names',subset,17,5,1000),('duplicate-fasta',duplicate,17,5,1000),('cross-class-name',cross,17,5,1000)]
+cases=[('one',ordered,1,5,1),('boundaries',ordered,31,5,1),('compact',ordered,31,5,1000),('reordered',reverse,17,5,1000),('extra-bam-names',subset,17,5,1000),('duplicate-fasta',duplicate,17,5,1000),('cross-class-name',cross,17,5,1000)]
 results=[]
 for label,assembly,shards,dual,minlen in cases:
     outputs=[]
-    for version,binary,route in [('baseline',BASELINE,'0'),('sharded',CURRENT,'1')]:
+    for version,binary,count in [('baseline',BASELINE,1),('sharded',CURRENT,shards)]:
         prefix=WORK/f'{label}-{version}'; dump=Path(str(prefix)+'.depth.tsv')
-        runenv=dict(env,RABBIT_DEPTH_B2=route,RABBIT_DEPTH_B2_SHARDS=str(shards),RABBIT_FUSE_DUMP_DEPTH=str(dump))
+        runenv=dict(env,RABBIT_DEPTH_B2='1',RABBIT_DEPTH_B2_SHARDS=str(count),RABBIT_FUSE_DUMP_DEPTH=str(dump))
         cmd=[str(binary),'bin','--fasta',str(assembly),'--bam-list',str(listing),'--output',str(prefix),'--threads','4','--seed','42','--min-bin-size','0','--dual-depth',str(dual),'--min-contig-length',str(minlen)]
         with Path(str(prefix)+'.log').open('w') as log:
             subprocess.run(cmd,env=runenv,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=90)

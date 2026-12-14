@@ -20,14 +20,15 @@ bash test/core_smoke.sh "$CONDA_PREFIX/bin/rabbitbin"
 bash test/core_smoke.sh "$HOME/.local/bin/rabbitbin"
 ```
 
-The source-build check uses Bash, ordinary Unix utilities, awk, and gzip. It
-tests a single BAM, a BAM list, gzip FASTA with stored depth, and a newly
-generated depth table, including paths containing spaces. It checks that the
-expected contig is binned, coverage is positive, and bin FASTA files exist.
-The script clears RabbitBin tuning/loader overrides, runs in a temporary
-directory outside the source tree, and prints the retained output directory.
-The `--min-bin-size 0` setting is **only for the tiny supplied fixture**; it is
-not a recommended setting for real datasets. No CAMI2 experiment is launched.
+The source-build check covers one BAM, a BAM list, compressed FASTA,
+space-containing paths and a separate depth export. The supplied 5,404 bp
+contig cannot form a 20,000 bp merge core. It must stay unbinned. The check
+prints its temporary directory so the files can be inspected.
+
+The regression suite also builds a 200,000 bp core to verify inclusive
+output filtering and bin FASTA emission. Marker tests cover one-way nearest
+neighbours, marker conflicts, per-bin rejection of additions, cache repair
+and rejection of retired binning switches. No CAMI run is launched by CTest.
 
 ## Full regression suite (for development)
 

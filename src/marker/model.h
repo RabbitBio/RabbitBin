@@ -30,7 +30,8 @@ Model prepare_model(Inputs in, Composition comp, const std::vector<std::string> 
                     const std::vector<float> &depth, rb_tasks::InputPool &pool);
 void load_hits(Model &m, const std::string &table);
 double quantile(std::vector<double> &values, double fraction);
-Labels compact(Labels labels, const Model &m, size_t floor, bool appearance = false);
-Labels fit(const Model &m, Labels labels, size_t floor, int threads, Labels *recruit);
+Labels compact(Labels labels, const Model &m, size_t floor);
+Labels recruit(const Model &m, Labels labels, size_t floor, int threads);
+inline constexpr size_t merge_min_bp = 20000;
 Labels merge(const Model &m, Labels split, int threads);
 } // namespace rb_marker

@@ -33,7 +33,7 @@ function(rb_marker_fetch url path digest)
       return()
     endif()
   endforeach()
-  message(FATAL_ERROR "Failed to fetch and verify ${url} (${status}). Use -DRABBITBIN_ENABLE_MARKER=OFF for a build without markers.")
+  message(FATAL_ERROR "Failed to fetch and verify ${url} (${status}). Restore the bundled file or check network access.")
 endfunction()
 
 set(metacat "https://raw.githubusercontent.com/liu-congcong/MetaCAT/5de573fbce0a6549010b07002e278620a7da22b9/MetaCAT")
@@ -94,7 +94,6 @@ target_include_directories(rb_marker PRIVATE "${helpers}" ${ZLIB_INCLUDE_DIRS})
 target_link_libraries(rb_marker PRIVATE libhmmer OpenSSL::Crypto OpenMP::OpenMP_CXX ${ZLIB_LIBRARIES} ${Boost_LIBRARIES})
 target_compile_options(rb_marker PRIVATE -fno-math-errno -fno-trapping-math -ffp-contract=off)
 target_link_libraries(rabbitbin rb_marker)
-target_compile_definitions(rabbitbin PRIVATE RABBITBIN_ENABLE_MARKER)
 install(FILES "${reference}/marker.py" "${reference}/markers.gz"
         "${PROJECT_SOURCE_DIR}/data/marker/README.md" "${PROJECT_SOURCE_DIR}/data/marker/LICENSE"
         DESTINATION share/rabbitbin/marker)

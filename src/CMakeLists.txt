@@ -38,13 +38,8 @@ if(RABBITBIN_USE_VENDORED_BAM)
 endif()
 
 # RabbitBin: sketch-based metagenome binning.
-# Inputs may be a depth TSV (--depth) OR sorted BAM(s) (positional / --bam): when
-# BAMs are given, rabbitbin computes coverage depth in-process (rabbit_depth.cpp
-# linked in with its main() dropped via RABBIT_DEPTH_NO_MAIN — the only symbol
-# the two .cpp files share) so BAM decompression overlaps the FASTA/sketch pass
-# and no depth file is written. The standalone rabbit_depth binary is built
-# from the same source without
-# RABBIT_DEPTH_NO_MAIN, so its behavior is unchanged.
+# Binning always computes dual and half-contig depths from BAM. The
+# standalone rabbit_depth binary also exposes the depth table writer.
 set(RABBITBIN_SRC rabbitbin.cpp probmh.cpp)
 list(APPEND RABBITBIN_SRC rabbit_depth.cpp)
 if(RABBITBIN_USE_VENDORED_BAM)
@@ -293,11 +288,8 @@ install(TARGETS ${targets}
         DESTINATION bin/
        )
 
-set(marker_default OFF)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64)$")
-  set(marker_default ON)
+# V6-QU needs the native marker model and half-contig BAM measurements.
+if(DEFINED RABBITBIN_ENABLE_MARKER AND NOT RABBITBIN_ENABLE_MARKER)
+  message(FATAL_ERROR "V6-QU requires native marker support. Remove -DRABBITBIN_ENABLE_MARKER=OFF.")
 endif()
-option(RABBITBIN_ENABLE_MARKER "Build native marker-guided BAM binning" ${marker_default})
-if(RABBITBIN_ENABLE_MARKER)
-  add_subdirectory(marker)
-endif()
+add_subdirectory(marker)

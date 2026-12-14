@@ -1,117 +1,4 @@
-// RabbitBin module: rb_split.cpp
-#include "rb_recruit_screen.h"
-
-static void marker_guided_split(BinMap &cls) {
-  if (marker_seed_file.empty()) return;
-
-  // contig name -> unified index (large: i; small: j + nobs)
-  std::unordered_map<std::string, size_t> name2idx;
-  name2idx.reserve((nobs + nobs1) * 2);
-  auto add_name = [&](const std::string &raw, size_t idx) {
-    std::string nm = raw;
-    size_t sp = nm.find_first_of(" \t");
-    if (sp != std::string::npos) nm.resize(sp);
-    name2idx[nm] = idx;
-  };
-  for (size_t i = 0; i < nobs; ++i)  add_name(contig_names[i], i);
-  for (size_t j = 0; j < nobs1; ++j) add_name(small_contig_names[j], j + nobs);
-
-  std::ifstream fin(marker_seed_file);
-  if (!fin) {
-    cerr << "[Warn] cannot open --marker-seed file: " << marker_seed_file
-         << " (skipping marker-guided split)\n";
-    return;
-  }
-  std::unordered_map<size_t, std::vector<int>> contig_markers;
-  std::string line;
-  int marker_id = 0;
-  size_t hits = 0;
-  while (std::getline(fin, line)) {
-    if (line.empty() || line[0] == '#') continue;
-    std::istringstream ss(line);
-    std::string tok;
-    bool first = true, any = false;
-    while (std::getline(ss, tok, '\t')) {
-      if (first) { first = false; continue; }     // marker name column
-      if (tok.empty()) continue;
-      auto it = name2idx.find(tok);
-      if (it != name2idx.end()) {
-        contig_markers[it->second].push_back(marker_id);
-        ++hits; any = true;
-      }
-    }
-    if (any) ++marker_id;
-  }
-  if (marker_id == 0 || num_depth_samples < 1) {
-    verbose_message("Marker-guided split: no usable markers (%d) — skipped\n",
-                    marker_id);
-    return;
-  }
-
-  // Large-contig depth is rank-transformed for graph scoring; short-contig
-  // depth remains raw until the final recruitment pass.
-  auto depth_at = [&](size_t c, size_t i) -> double {
-    if (c < nobs) {
-      if (!large_means().empty() && c * (size_t)num_depth_samples + i < large_means().size())
-        return (double)large_means()[c * num_depth_samples + i];
-      return (double)depth_matrix(c, i);
-    }
-    size_t s = c - nobs;
-    return (double)small_depth_matrix(s, i);
-  };
-
-  auto bin_bp = [&](const ContigVector &contigs) -> size_t {
-    size_t bp = 0;
-    for (size_t c : contigs)
-      bp += (c < nobs) ? seq_lens[c] : small_seq_lens[c - nobs];
-    return bp;
-  };
-
-  std::mt19937 rng((unsigned)(seed ? seed : 1ULL));
-  BinMap out;
-  int next = 0;
-  size_t n_split = 0, n_kept = 0, n_drop = 0;
-  for (auto &kv : cls) {
-    const ContigVector &contigs = kv.second;
-    // Size gate: only refine bins that would pass the min_bin_bp output filter.
-    if (bin_bp(contigs) < min_bin_bp) { ++n_drop; continue; }
-    // marker multiplicity within this bin
-    std::unordered_map<int, int> mc;
-    int mult = 1;
-    for (size_t c : contigs) {
-      auto it = contig_markers.find(c);
-      if (it == contig_markers.end()) continue;
-      for (int m : it->second) { int v = ++mc[m]; if (v > mult) mult = v; }
-    }
-    if (mult <= 1) {
-      out[next++] = contigs; ++n_kept; continue;
-    }
-    int k = std::min((int)contigs.size(), std::min(mult, splitMaxK));
-    const size_t n = contigs.size();
-    std::vector<float> X(n * num_depth_samples);
-    for (size_t r = 0; r < n; ++r)
-      for (size_t i = 0; i < num_depth_samples; ++i)
-        X[r * num_depth_samples + i] = (float)std::log(depth_at(contigs[r], i) + 1.0);
-    std::vector<int> labels = rb_kmeans(X.data(), n, num_depth_samples, k, rng);
-    std::vector<ContigVector> sub(k);
-    for (size_t r = 0; r < n; ++r) sub[labels[r]].push_back(contigs[r]);
-    for (int t = 0; t < k; ++t)
-      if (!sub[t].empty()) out[next++] = std::move(sub[t]);
-    ++n_split;
-  }
-  cls.swap(out);
-  verbose_message("Marker-guided split: %d markers (%zu hits), %zu kept, "
-                  "%zu split, %zu dropped(<min_bin_bp) -> %d bins\n",
-                  marker_id, hits, n_kept, n_split, n_drop, next);
-  // Split products may be < min_bin_bp; output_bins() applies the final strict
-  // size filter.
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Marker-FREE bin splitting (Phase 2; --split-bins) — abundance multimodality
-// ═══════════════════════════════════════════════════════════════════════════
-// Mean silhouette of a labeling over feature rows X (Euclidean).  O(n^2 d); for
-// large bins we sample up to g_sil_sample_cap rows so this stays cheap.
+// Depth K-means splitting before the marker merge.
 #include "rb_silhouette.h"
 
 static double fkmv_silhouette(const float *X, size_t n, size_t d,
@@ -123,31 +10,8 @@ static double fkmv_silhouette(const float *X, size_t n, size_t d,
   return rb_mean_silhouette(n, labels, k, g_sil_sample_cap, rng, dist);
 }
 
-// Re-split internally multi-modal bins using per-sample log-abundance KMeans,
-// choosing k by silhouette.  No markers / gene prediction needed.
-
-// Re-split output-sized, internally multi-modal bins using per-sample
-// log-abundance K-means, choosing K by mean silhouette.
-// The baseline and the 0.50 candidate differ only in their acceptance
-// threshold. Reuse their K-means work within this run only when the ordered
-// contigs and the RNG row index both match.
-struct RbSplitChoice {
-  ContigVector items;
-  std::vector<int> labels;
-  int k = 1;
-  double silhouette = -1.;
-};
-using RbSplitChoices = std::vector<RbSplitChoice>;
-
-static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices = nullptr,
-                                            size_t minimum = min_bin_bp,
-                                            double threshold = g_split_sil,
-                                            size_t workers = numThreads) {
-  if (num_depth_samples < 1) {
-    verbose_message("Abundance split: needs >=1 abundance sample — skipped\n");
-    return;
-  }
-
+// Split by silhouette, keeping all nonempty pieces for marker merging.
+static void abundance_guided_split_current(BinMap &cls) {
   auto depth_at = [&](size_t c, size_t i) -> double {
     if (c < nobs) {
       const size_t off = c * (size_t)num_depth_samples + i;
@@ -180,47 +44,39 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
     // generator for the many singletons retained for marker merging.
     if (n < 3) return false;
 
-    RbSplitChoice local;
-    auto &choice = choices ? (*choices)[bi] : local;
-    auto &best_k = choice.k;
-    auto &best_sil = choice.silhouette;
-    auto &best_labels = choice.labels;
-    if (!choices || choice.items != items) {
-      if (choices) {
-        choice = RbSplitChoice{};
-        choice.items = items;
-      }
-      const size_t sd = (size_t)num_depth_samples;
-      std::vector<float> X(n * sd);
-      for (size_t r = 0; r < n; ++r)
-        for (size_t i = 0; i < sd; ++i)
-          X[r * sd + i] = (float)std::log(depth_at(items[r], i) + 1.0);
+    int best_k = 1;
+    double best_sil = -1.;
+    std::vector<int> best_labels;
+    const size_t sd = (size_t)num_depth_samples;
+    std::vector<float> X(n * sd);
+    for (size_t r = 0; r < n; ++r)
+      for (size_t i = 0; i < sd; ++i)
+        X[r * sd + i] = (float)std::log(depth_at(items[r], i) + 1.0);
 
-      const uint64_t rng_seed =
-          (seed ? (uint64_t)seed : 1ULL) + bi * 2654435761ULL;
-      std::mt19937 rng((unsigned)rng_seed);
-      const int kmax = std::min((int)n - 1, splitMaxK);
-      for (int k = 2; k <= kmax; ++k) {
-        std::vector<int> lab = rb_kmeans(X.data(), n, sd, k, rng);
-        std::vector<char> seen((size_t)k, 0);
-        int represented = 0;
-        for (int label : lab)
-          if (!seen[(size_t)label]) {
-            seen[(size_t)label] = 1;
-            ++represented;
-          }
-        if (represented < 2) continue;
-
-        const double sil = fkmv_silhouette(X.data(), n, sd, lab, k, rng);
-        if (sil > best_sil) {
-          best_sil = sil;
-          best_k = k;
-          best_labels = std::move(lab);
+    const uint64_t rng_seed =
+        (seed ? (uint64_t)seed : 1ULL) + bi * 2654435761ULL;
+    std::mt19937 rng((unsigned)rng_seed);
+    const int kmax = std::min((int)n - 1, splitMaxK);
+    for (int k = 2; k <= kmax; ++k) {
+      std::vector<int> lab = rb_kmeans(X.data(), n, sd, k, rng);
+      std::vector<char> seen((size_t)k, 0);
+      int represented = 0;
+      for (int label : lab)
+        if (!seen[(size_t)label]) {
+          seen[(size_t)label] = 1;
+          ++represented;
         }
+      if (represented < 2) continue;
+
+      const double sil = fkmv_silhouette(X.data(), n, sd, lab, k, rng);
+      if (sil > best_sil) {
+        best_sil = sil;
+        best_k = k;
+        best_labels = std::move(lab);
       }
     }
 
-    const bool passed = best_k > 1 && best_sil >= threshold;
+    const bool passed = best_k > 1 && best_sil >= g_split_sil;
     if (audit) {
       audit->best_k = best_k;
       audit->best_sil = best_sil;
@@ -238,7 +94,6 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
   bins.reserve(cls.size());
   for (auto &kv : cls) bins.push_back(&kv.second);
   const size_t nbins = bins.size();
-  if (choices) choices->resize(nbins);
 
   std::vector<size_t> order(nbins);
   for (size_t i = 0; i < nbins; ++i) order[i] = i;
@@ -248,36 +103,23 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
 
   struct BinResult {
     std::vector<ContigVector> emit;
-    size_t dropped_children = 0;
     bool split = false;
   };
   std::vector<BinResult> results(nbins);
   std::vector<SplitAudit> audits(audit_splits ? nbins : 0);
 
-  rb_tasks::dynamic(nbins, workers, [&](size_t oi) {
+  rb_tasks::dynamic(nbins, numThreads, [&](size_t oi) {
     const size_t bi = order[oi];
     const ContigVector &contigs = *bins[bi];
 
-    if (bin_bp(contigs) >= minimum) {
-      std::vector<ContigVector> children;
-      const bool accepted = split_bin(
-          contigs, bi, children, audit_splits ? &audits[bi] : nullptr);
-      if (accepted) {
-        for (auto &child : children) {
-          if (child.empty()) continue;
-          if (bin_bp(child) >= minimum)
-            results[bi].emit.push_back(std::move(child));
-          else
-            ++results[bi].dropped_children;
-        }
-        if (!results[bi].emit.empty())
-          results[bi].split = true;
-        else
-          results[bi].emit.push_back(contigs);
-      } else {
-        results[bi].emit.push_back(contigs);
-      }
+    std::vector<ContigVector> children;
+    auto &result = results[bi];
+    if (split_bin(contigs, bi, children, audit_splits ? &audits[bi] : nullptr)) {
+      for (auto &child : children)
+        if (!child.empty()) result.emit.push_back(std::move(child));
+      result.split = !result.emit.empty();
     }
+    if (!result.split) result.emit.push_back(contigs);
   });
 
   if (audit_splits) {
@@ -296,7 +138,7 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
       const SplitAudit &audit = audits[bi];
       out << bi << '\t' << bins[bi]->size() << '\t' << bin_bp(*bins[bi])
           << '\t' << audit.attempted << '\t' << audit.best_k << '\t'
-          << audit.best_sil << '\t' << threshold << '\t' << audit.passed
+          << audit.best_sil << '\t' << g_split_sil << '\t' << audit.passed
           << '\t' << results[bi].emit.size() << '\t' << retained_contigs
           << '\t' << retained_bp << '\n';
     }
@@ -304,417 +146,13 @@ static void abundance_guided_split_current(BinMap &cls, RbSplitChoices *choices 
 
   BinMap refined;
   int next = 0;
-  size_t kept = 0, split = 0, dropped = 0, dropped_children = 0;
-  for (size_t bi = 0; bi < nbins; ++bi) {
-    if (results[bi].emit.empty()) {
-      ++dropped;
-      continue;
-    }
-    if (results[bi].split) ++split;
-    else ++kept;
-    dropped_children += results[bi].dropped_children;
-    for (auto &piece : results[bi].emit)
+  size_t split = 0;
+  for (auto &result : results) {
+    if (result.split) ++split;
+    for (auto &piece : result.emit)
       refined[next++] = std::move(piece);
   }
   cls.swap(refined);
-  verbose_message(
-      "Abundance split (sil>=%.2f): %zu kept, %zu split, %zu dropped below "
-      "minimum size (%zu split children) -> %d bins\n",
-      threshold, kept, split, dropped, dropped_children, next);
-}
-
-// Selectively attach all unassigned large and short contigs to immutable
-// output-sized cores after abundance splitting.
-// Recruitment uses rank-cosine coverage similarity for S>=3 and the mean of
-// per-feature min/max coverage ratios for S<=2. S counts independent input
-// samples; auxiliary BAM depth columns do not change the low-sample branch.
-// Leave-one-out winner confidence supplies the ROC
-// classes.  If all predictions have the same outcome, paired source-core and
-// strongest-wrong-core counterfactuals supply the missing class, avoiding a
-// fixed fallback cutoff.  No reference labels are used.
-#include "rb_recruit.h"
-
-// Owned by one invocation. Profiles depend only on its immutable depth rows,
-// so all candidate refinements can share them while rebuilding their own cores.
-struct RbRecruitProfiles {
-  bool ready = false;
-  std::vector<float> depth_norms, small_unit, small_norms;
-};
-
-static void recruit_unbinned_to_cores(BinMap &cls, size_t floor,
-                                     RbRecruitProfiles *shared = nullptr) {
-  if (!g_bin_recruit) return;
-  if (num_depth_samples < 1) return;
-  const size_t depth_columns = (size_t)num_depth_samples;
-  const bool use_rank_profiles = !low_sample_coverage();
-  // Actual samples choose rank vs magnitude scoring. Both paths use every
-  // coverage feature, including the auxiliary MAPQ-filtered BAM block.
-  const size_t samples = depth_columns;
-  if (use_rank_profiles && g_depth_unit.size() < nobs * samples) return;
-  const size_t candidate_count = nobs + nobs1;
-
-  std::vector<ContigVector *> bins;
-  bins.reserve(cls.size());
-  for (auto &entry : cls) bins.push_back(&entry.second);
-
-  auto bin_bp = [](const ContigVector &contigs) {
-    size_t total = 0;
-    for (size_t c : contigs)
-      total += c < nobs ? seq_lens[c] : small_seq_lens[c - nobs];
-    return total;
-  };
-
-  std::vector<size_t> core_bins;
-  std::vector<char> binned(candidate_count, 0);
-  for (size_t b = 0; b < bins.size(); ++b) {
-    if (bin_bp(*bins[b]) >= floor) core_bins.push_back(b);
-    for (size_t c : *bins[b])
-      if (c < candidate_count) binned[c] = 1;
-  }
-  if (core_bins.size() < 2) return;
-  const size_t core_count = core_bins.size();
-
-  struct CoreFeatures {
-    size_t dimension = 0;
-    std::vector<double> sums;
-    std::vector<double> norms;
-  };
-
-  auto row_norms = [](const std::vector<float> &features, size_t rows,
-                      size_t dimension) {
-    std::vector<float> norms(rows, 0.0f);
-    rb_tasks::each(rows, numThreads, [&](size_t c) {
-      const float *row = features.data() + c * dimension;
-      double sum_squares = 0.0;
-      for (size_t k = 0; k < dimension; ++k)
-        sum_squares += (double)row[k] * row[k];
-      if (sum_squares > 1e-30) norms[c] = (float)std::sqrt(sum_squares);
-    });
-    return norms;
-  };
-
-  auto build_core_features = [&](const std::vector<float> &features,
-                                 const std::vector<float> &norms,
-                                 size_t dimension) {
-    CoreFeatures result;
-    result.dimension = dimension;
-    result.sums.assign(core_count * dimension, 0.0);
-    result.norms.assign(core_count, 0.0);
-    rb_tasks::dynamic(core_count, numThreads, [&](size_t ci) {
-      double *sum = result.sums.data() + ci * dimension;
-      for (size_t c : *bins[core_bins[ci]]) {
-        if (c >= nobs || !(norms[c] > 0.0f)) continue;
-        const float *row = features.data() + c * dimension;
-        const double scale = 1.0 / (double)norms[c];
-        for (size_t k = 0; k < dimension; ++k)
-          sum[k] += scale * (double)row[k];
-      }
-      double sum_squares = 0.0;
-      for (size_t k = 0; k < dimension; ++k)
-        sum_squares += sum[k] * sum[k];
-      if (sum_squares > 1e-30) result.norms[ci] = std::sqrt(sum_squares);
-    });
-    return result;
-  };
-
-  RbRecruitProfiles local_profiles;
-  RbRecruitProfiles &profiles = shared ? *shared : local_profiles;
-  auto &depth_norms = profiles.depth_norms;
-  auto &small_unit = profiles.small_unit;
-  auto &small_norms = profiles.small_norms;
-  if (use_rank_profiles && !profiles.ready) {
-    depth_norms = row_norms(g_depth_unit, nobs, samples);
-
-    // Short contigs were excluded from graph construction. Build the same
-    // centered unit-rank representation used by long contigs.
-    small_unit.assign(nobs1 * samples, 0.0f);
-    rb_tasks::ranges(nobs1, numThreads, [&](size_t first, size_t last) {
-      std::vector<StoredDistance> row(samples);
-      for (size_t s = first; s < last; ++s) {
-        for (size_t k = 0; k < samples; ++k)
-          row[k] = small_depth_matrix(s, k);
-        rank(row, row);
-        double mean = 0.0;
-        for (size_t k = 0; k < samples; ++k) mean += row[k];
-        mean /= (double)samples;
-        double sum_squares = 0.0;
-        for (size_t k = 0; k < samples; ++k) {
-          const double d = (double)row[k] - mean;
-          sum_squares += d * d;
-        }
-        if (!(sum_squares > 1e-30)) continue;
-        const double inv = 1.0 / std::sqrt(sum_squares);
-        float *out = small_unit.data() + s * samples;
-        for (size_t k = 0; k < samples; ++k)
-          out[k] = (float)(((double)row[k] - mean) * inv);
-      }
-    });
-    small_norms = row_norms(small_unit, nobs1, samples);
-    profiles.ready = true;
-  }
-
-  CoreFeatures depth_cores;
-  if (use_rank_profiles)
-    depth_cores = build_core_features(g_depth_unit, depth_norms, samples);
-
-  // ── Fast per-contig scoring against every core ────────────────────────────
-  // With leave_self_out=false, feature_cosine(c, ci) is just
-  //   dot(q_c, core_sums[ci]) / sqrt(core_norms[ci]^2),  q_c[k] = row[k]/norm[c]
-  // and q_c depends only on the contig, not on the core.  The original
-  // recomputed that division inside the per-core loop, so each contig paid
-  // core_count x dimension divisions (the profile's `vdivsd` hot spot).  We
-  // hoist q_c out of the loop and transpose the core sums to [k][ci] so
-  // independent cores can be scored together. Each core accumulates over
-  // samples in ascending order.
-  std::vector<double> coreSumsT;  // transposed in contiguous core tiles
-  std::vector<double> coreDenom;  // sqrt(norm^2), 0 marks "unusable core"
-  if (use_rank_profiles) {
-    coreSumsT.assign(samples * core_count, 0.0);
-    coreDenom.assign(core_count, 0.0);
-    for (size_t ci = 0; ci < core_count; ++ci) {
-      const double *sum = depth_cores.sums.data() + ci * samples;
-      for (size_t k = 0; k < samples; ++k) {
-        coreSumsT[rb_distance::offset(ci, k, samples, core_count)] = sum[k];
-      }
-      // Match the original exactly: it squared the norm, tested the square,
-      // then took its square root (sqrt(x*x) is not always x to the last bit).
-      const double ss = depth_cores.norms[ci] * depth_cores.norms[ci];
-      coreDenom[ci] = (ss > 1e-30) ? std::sqrt(ss) : 0.0;
-    }
-  }
-
-  // q[k] = row[k] / norm[c], the unit-scaled rank profile of contig c.
-  auto make_q = [&](size_t c, double *q) -> bool {
-    const float *row;
-    double nc;
-    if (c < nobs) {
-      if (!(depth_norms[c] > 0.0f)) return false;
-      row = g_depth_unit.data() + c * samples;
-      nc = (double)depth_norms[c];
-    } else {
-      if (!(small_norms[c - nobs] > 0.0f)) return false;
-      row = small_unit.data() + (c - nobs) * samples;
-      nc = (double)small_norms[c - nobs];
-    }
-    for (size_t k = 0; k < samples; ++k) q[k] = (double)row[k] / nc;
-    return true;
-  };
-
-  using rb_distance::Choice;
-  constexpr size_t batch_size = rb_distance::queries;
-  auto magnitude_at = [&](size_t c, size_t k) {
-    double value = 0.0;
-    if (c < nobs) {
-      const size_t offset = c * depth_columns + k;
-      if (offset < g_depth_raw.size())
-        value = (double)g_depth_raw[offset];
-      else if (offset < large_means().size())
-        value = (double)large_means()[offset];
-      else
-        value = (double)depth_matrix(c, k);
-    } else {
-      value = (double)small_depth_matrix(c - nobs, k);
-    }
-    if (!g_depth_colnorm.empty()) value *= g_depth_colnorm[k];
-    return std::max(0.0, value);
-  };
-
-  struct MagnitudeCores {
-    std::vector<double> sums;
-    std::vector<size_t> counts;
-  } magnitude_cores;
-  if (!use_rank_profiles) {
-    magnitude_cores.sums.assign(core_count * samples, 0.0);
-    magnitude_cores.counts.assign(core_count, 0);
-    for (size_t ci = 0; ci < core_count; ++ci) {
-      double *sum = magnitude_cores.sums.data() + ci * samples;
-      for (size_t c : *bins[core_bins[ci]]) {
-        if (c >= nobs) continue;
-        double total = 0.0;
-        for (size_t k = 0; k < samples; ++k) total += magnitude_at(c, k);
-        if (!(total > 1e-30)) continue;
-        for (size_t k = 0; k < samples; ++k) sum[k] += magnitude_at(c, k);
-        ++magnitude_cores.counts[ci];
-      }
-    }
-  }
-
-  auto feature_cosine = [](size_t c, size_t ci,
-                           const std::vector<float> &features,
-                           const std::vector<float> &norms,
-                           const CoreFeatures &cores,
-                           bool leave_self_out) {
-    if (!(norms[c] > 0.0f))
-      return -std::numeric_limits<double>::infinity();
-    const float *row = features.data() + c * cores.dimension;
-    const double *sum = cores.sums.data() + ci * cores.dimension;
-    double dot = 0.0;
-    double sum_squares = leave_self_out ? 0.0 : cores.norms[ci] * cores.norms[ci];
-    for (size_t k = 0; k < cores.dimension; ++k) {
-      const double core_value = leave_self_out
-          ? sum[k] - (double)row[k] / (double)norms[c]
-          : sum[k];
-      dot += (double)row[k] / (double)norms[c] * core_value;
-      if (leave_self_out) sum_squares += core_value * core_value;
-    }
-    if (!(sum_squares > 1e-30))
-      return -std::numeric_limits<double>::infinity();
-    return std::max(-1.0, std::min(1.0, dot / std::sqrt(sum_squares)));
-  };
-
-  auto magnitude_score = [&](size_t c, size_t ci, bool leave_self_out) {
-    size_t count = magnitude_cores.counts[ci];
-    if (leave_self_out) {
-      if (c >= nobs || count == 0)
-        return -std::numeric_limits<double>::infinity();
-      --count;
-    }
-    if (count == 0) return -std::numeric_limits<double>::infinity();
-    const double *sum = magnitude_cores.sums.data() + ci * samples;
-    double contig_total = 0.0;
-    for (size_t k = 0; k < samples; ++k) contig_total += magnitude_at(c, k);
-    if (!(contig_total > 1e-30))
-      return -std::numeric_limits<double>::infinity();
-    return rb_mean_coverage_ratio(samples,
-        [&](size_t k) { return magnitude_at(c, k); }, [&](size_t k) {
-      const double value = magnitude_at(c, k);
-      const double core_sum = sum[k] - (leave_self_out ? value : 0.0);
-      return std::max(0.0, core_sum / (double)count);
-    });
-  };
-
-  auto depth_score = [&](size_t c, size_t ci, bool leave_self_out) {
-    if (!use_rank_profiles) return magnitude_score(c, ci, leave_self_out);
-    if (c >= nobs)
-      return feature_cosine(c - nobs, ci, small_unit, small_norms,
-                            depth_cores, false);
-    return feature_cosine(c, ci, g_depth_unit, depth_norms, depth_cores,
-                          leave_self_out);
-  };
-
-  // For calibration every row in the batch excludes the same source core.
-  // For recruitment the sentinel core_count excludes nothing.
-  auto score_batch = [&](const double *q, const size_t *rows, size_t count, size_t exclude,
-                         Choice *choices) {
-    if (use_rank_profiles) {
-      rb_distance::best_batch(q, coreSumsT.data(), coreDenom.data(), samples, core_count,
-                              exclude, choices);
-      return;
-    }
-    for (size_t r = 0; r < count; ++r)
-      for (size_t ci = 0; ci < core_count; ++ci)
-        if (ci != exclude) choices[r].offer(ci, magnitude_score(rows[r], ci, false));
-  };
-
-  std::vector<std::vector<RbRecruitEvidence>> evidence(core_count);
-  rb_tasks::ranges(core_count, numThreads, [&](size_t first, size_t last) {
-    std::vector<double> q(batch_size * samples);
-    size_t rows[batch_size];
-    for (size_t ci = first; ci < last; ++ci) {
-      const auto &members = *bins[core_bins[ci]];
-      evidence[ci].reserve(members.size());
-      for (size_t pos = 0; pos < members.size();) {
-        size_t count = 0;
-        while (pos < members.size() && count < batch_size) {
-          const size_t c = members[pos++];
-          if (c >= nobs) continue;
-          if (use_rank_profiles && !make_q(c, q.data() + count * samples)) continue;
-          rows[count++] = c;
-        }
-        if (!count) break;
-        Choice choices[batch_size];
-        score_batch(q.data(), rows, count, ci, choices);
-        for (size_t r = 0; r < count; ++r) {
-          const double own = depth_score(rows[r], ci, true);
-          RbRecruitEvidence item;
-          if (rb_make_recruit_evidence(own, choices[r].best, choices[r].second, item))
-            evidence[ci].push_back(item);
-        }
-      }
-    }
-  });
-
-  std::vector<double> positives, negatives;
-  std::vector<double> fallback_positives, fallback_negatives;
-  for (const auto &core_evidence : evidence)
-    for (const RbRecruitEvidence &item : core_evidence) {
-      if (item.outcome > 0) positives.push_back(item.winner);
-      if (item.outcome < 0) negatives.push_back(item.winner);
-      fallback_positives.push_back(item.source_counterfactual);
-      fallback_negatives.push_back(item.wrong_counterfactual);
-    }
-  if (positives.empty()) positives.swap(fallback_positives);
-  if (negatives.empty()) negatives.swap(fallback_negatives);
-  if (positives.empty() || negatives.empty()) return;
-
-  const RbRecruitThreshold selected = rb_select_recruit_threshold(
-      positives, negatives, g_recruit_max_fpr);
-  const double boundary = selected.value;
-  const double boundary_tpr = selected.tpr;
-  const double boundary_fpr = selected.fpr;
-
-#ifdef RB_RANK8_TARGET
-  const rb_distance::RecruitScreen screen(depth_cores.sums.data(), coreDenom.data(),
-                                          samples, use_rank_profiles ? core_count : 0);
-#endif
-  std::vector<int> assignments(candidate_count, -1);
-  std::atomic<size_t> candidates{0};
-  rb_tasks::ranges(candidate_count, numThreads, [&](size_t first, size_t last) {
-#ifdef RB_RANK8_TARGET
-    auto scratch = screen.scratch();
-#endif
-    size_t tried = 0;
-    std::vector<double> q(batch_size * samples);
-    size_t rows[batch_size];
-    while (first < last) {
-      size_t count = 0;
-      while (first < last && count < batch_size) {
-        const size_t c = first++;
-        if (binned[c]) continue;
-        if (use_rank_profiles) {
-          if (!make_q(c, q.data() + count * samples)) continue;
-        } else {
-          size_t k = 0;
-          while (k < samples && !(magnitude_at(c, k) > 0.)) ++k;
-          if (k == samples) continue;
-        }
-        rows[count++] = c;
-      }
-      if (!count) break;
-      tried += count;
-      Choice choices[batch_size];
-#ifdef RB_RANK8_TARGET
-      const bool screened = count == batch_size &&
-          screen.best(q.data(), depth_cores.sums.data(), coreDenom.data(), scratch, choices);
-#else
-      constexpr bool screened = false;
-#endif
-      if (!screened) score_batch(q.data(), rows, count, core_count, choices);
-      for (size_t r = 0; r < count; ++r) {
-        const auto &choice = choices[r];
-        if (choice.core >= 0 && rb_recruit_confidence(choice.best, choice.second) >= boundary)
-          assignments[rows[r]] = (int)core_bins[(size_t)choice.core];
-      }
-    }
-    candidates.fetch_add(tried, std::memory_order_relaxed);
-  });
-
-  size_t recruited = 0, recruited_large = 0, recruited_small = 0;
-  for (size_t c = 0; c < candidate_count; ++c) {
-    if (assignments[c] < 0) continue;
-    bins[(size_t)assignments[c]]->push_back(c);
-    ++recruited;
-    if (c < nobs) ++recruited_large; else ++recruited_small;
-  }
-  verbose_message(
-      "Post-split coverage recruit (%s, leave-one-out FPR-constrained "
-      "ROC/Youden alpha=%.4g, confidence>=%.4g [TPR=%.3g,FPR=%.3g]): "
-      "%zu/%zu unbinned "
-      "contigs recruited (%zu large, %zu short; %zu rejected; "
-      "calibration=%zu positive/%zu negative)\n",
-      use_rank_profiles ? "rank-cosine" : "mean coverage ratio",
-      g_recruit_max_fpr, boundary, boundary_tpr, boundary_fpr,
-      recruited, candidates.load(),
-      recruited_large, recruited_small, candidates.load() - recruited,
-      positives.size(), negatives.size());
+  verbose_message("Abundance split (sil>=%.2f): %zu split -> %d bins\n",
+                  g_split_sil, split, next);
 }

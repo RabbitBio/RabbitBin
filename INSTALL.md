@@ -11,14 +11,14 @@ source build, a system-compiler build, or Docker. You do not need all four.
 | Compile from source | CMake 3.20+, C++17 compiler with OpenMP (GCC 7+ or recent Clang), Make, Git, pkg-config, GNU patch, OpenSSL development headers, Boost 1.66+, zlib 1.2.11+, HTSlib 1.13+, libdeflate development libraries |
 | Build missing libraries automatically | Also Autoconf, Automake, Libtool, and network access |
 | Run the optional full regression suite | Also Python 3.6+ and external `samtools`; see [testing](docs/testing.md) |
-| Generate a marker map for optional QC/purification | Prodigal, HMMER (`hmmsearch`), and a single-copy-marker HMM collection |
+| Generate a marker map for optional QC | Prodigal, HMMER (`hmmsearch`), and a single-copy-marker HMM collection |
 
-Normal BAM/depth binning requires **neither Python nor external `samtools`**.
+Normal BAM binning requires **neither Python nor external `samtools`**.
 HTSlib is a C library linked into RabbitBin, not the `samtools` executable.
 Optional Python/Perl helper scripts need their respective interpreters only
 when invoked.
 
-The default Linux x86-64 and AArch64 builds include a native marker ensemble.
+V6-QU requires native marker support.
 The repository carries the [two reference files](data/marker/README.md) and
 [HMMER C sources](thirdparty/README.md). CMake checks their SHA-256 digests
 and uses local copies first. Only missing files trigger a download at configure
@@ -26,10 +26,8 @@ time. With the system libraries installed, a complete checkout builds offline.
 The installed program never downloads marker data.
 
 Keep `share/rabbitbin/marker/` beside the installation's `bin/` directory.
-If the two reference files are missing, reinstall the package or use
-`--no-marker`. Use `-DRABBITBIN_ENABLE_MARKER=OFF` to build without this
-feature and its extra build dependencies. For an existing build, use
-`rabbitbin bin --help` to check the available options.
+If the references are missing, restore both files from the same source
+revision or reinstall the package. Check `rabbitbin bin --help` for V6-QU.
 
 ## Precompiled Linux release
 
@@ -131,7 +129,7 @@ docker run --rm rabbitbin:local rabbitbin --version
 mkdir -p results
 docker run --rm -v "$PWD:/work" -w /work rabbitbin:local \
   rabbitbin bin --assembly contigs.fa --bam sample1.sorted.bam \
-  --output results/out --threads 8 --seed 1 --bin-fasta
+  --output results/out --threads 8 --seed 42 --bin-fasta
 ```
 
 Input paths must exist **inside the container**. With this mount, use paths
@@ -148,8 +146,10 @@ scripts needing those tools are outside the default image workflow.
   library locations; do not move/remove those dependencies after installing.
   A precompiled release must keep its sibling `lib/` directory.
 - **No bin FASTA files:** add `--bin-fasta`; the default output is TSV tables.
-- **No bins for a small assembly:** the default minimum output bin size is
-  200,000 bp. A tiny installation fixture needs a smaller test-only limit.
+- **Small assemblies** can produce empty output tables. V6-QU uses a 20,000 bp
+  merge floor even when the 200,000 bp output threshold is lowered. If a
+  core can be formed, calibration also requires measured half-contig depths
+  from eligible long contigs.
 - **BAM/depth contigs do not match:** check that the exact same assembly was
   used for mapping and that IDs match its first whitespace-delimited headers.
 - **Full tests are skipped:** the documented normal build uses `NO_TESTING=ON`;
@@ -168,6 +168,10 @@ locations. `CMAKE_PREFIX_PATH` also supports non-Conda prefixes;
   `RABBITBIN_USE_SYSTEM_LIBDEFLATE=OFF`: force a pinned dependency build.
 - `RABBITBIN_STATIC_BOOST=ON`: use static Boost libraries, if available.
 - `NO_TESTING=ON`: omit test targets; `OFF` enables test discovery.
+
+For exact membership comparisons, record the build settings along with the
+seed and ordered inputs. Changing the target instruction set can change
+floating-point rounding, bin numbering and assignments near a threshold.
 
 Git source archives have no `.git` directory. `git archive` substitutes the
 commit into `SOURCE_REVISION` via `.gitattributes`; CMake uses that value when

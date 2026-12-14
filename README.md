@@ -1,10 +1,11 @@
 # RabbitBin
 
 RabbitBin groups assembled metagenomic contigs into genome bins using sequence
-composition and coverage across samples. Start with a contig FASTA and BAM
-files mapped to that assembly, or with a precomputed coverage table. RabbitBin
-computes coverage internally when given BAM files; external `samtools` and
-Python are **not required for normal binning**.
+composition, coverage and single-copy marker genes. `rabbitbin bin` runs
+**V6-QU** on a FASTA and coordinate-sorted BAMs. It constructs one graph,
+clusters it once, merges compatible clusters and recruits unassigned contigs
+in a single pass. The installed program works offline without Python or
+external `samtools`.
 
 [Install](#installation) · [Prepare inputs](#input-requirements) ·
 [Run](#quick-start) · [Outputs](#outputs) · [Troubleshooting](INSTALL.md#troubleshooting)
@@ -13,9 +14,9 @@ Python are **not required for normal binning**.
 
 Choose **one** of the following routes. Linux is the tested platform.
 
-For automatic marker binning, build this revision from source or use a binary
-whose `rabbitbin bin --help` lists `--no-marker`. Previously published binaries
-retain their original behavior.
+Build from this checkout for V6-QU. Check that `rabbitbin bin --help`
+identifies V6-QU before reproducing a run. Previously published archives
+retain the behavior of their original revisions.
 
 ### Option A: precompiled binary (no compilation)
 
@@ -87,9 +88,7 @@ FASTA), not raw FASTQ reads. Contig IDs must be unique. By default, RabbitBin
 uses the first whitespace-delimited word of each FASTA header as the ID:
 `>contig_1 description` is identified as `contig_1`.
 
-### Coverage: choose BAM files or a depth table
-
-**BAM files (recommended when already available):**
+### Coordinate-sorted BAMs
 
 - Map each sample's reads to the **same assembly** supplied to RabbitBin.
   BAM reference names and lengths must match that assembly.
@@ -97,9 +96,10 @@ uses the first whitespace-delimited word of each FASTA header as the ID:
   in the same sample BAM, not in two separate sample files.
 - A `.bai` index is not required. RabbitBin reads BAMs directly; no external
   `samtools` is needed when the sorted BAMs already exist.
-- Mapping and sorting are upstream preparation steps; `rabbitbin bin` does
-  not perform them. CRAM input additionally requires `--reference contigs.fa`
-  with the matching reference.
+- Map and sort reads before running `rabbitbin bin`. The native reader
+  computes both depth channels and the measured half-contig depths needed
+  to calibrate recruitment. A whole-contig depth table lacks these measurements.
+  The standalone `rabbitbin depth` command remains available for TSV export.
 
 For several samples, `bams.txt` is a plain-text file with one path per line:
 
@@ -113,63 +113,27 @@ paths are easiest to reuse; relative paths are resolved from the directory
 where you run RabbitBin, **not** the directory containing `bams.txt`.
 Alternatively, pass paths directly with `--bam sample1.bam sample2.bam`.
 
-**Precomputed depth table:**
-
-Use a tab-separated MetaBAT/JGI-style table with a header: three leading
-columns (`contigName`, `contigLen`, `totalAvgDepth`), followed by a mean-depth
-column and a variance column for each sample. Contig IDs must match the FASTA.
-For example, a two-sample table is:
-
-```text
-contigName	contigLen	totalAvgDepth	sample1.bam	sample1.bam-var	sample2.bam	sample2.bam-var
-contig_1	5000	18	10	2	8	1.5
-contig_2	3200	11	6	1	5	0.8
-```
-
-Columns are separated by **tabs**, not spaces or commas. RabbitBin can generate
-a compatible table without external `samtools`:
-
-```bash
-rabbitbin depth --bam-list bams.txt --out depth.tsv --threads 8
-```
-
-Use either `--bam`/`--bam-list` **or** `--depth` in one binning command, not both.
-Direct BAM input also uses MAPQ-filtered coverage by default, so it is not
-identical to supplying an ordinary mean-depth table; see
-[coverage modes](docs/usage.md#coverage-modes).
-
 ## Quick start
 
-A standard sorted-BAM run uses the [native marker ensemble](scripts/marker/README.md)
-by default. The two [reference files](data/marker/README.md) ship with the source
-and are installed automatically. Binning works offline, without Python or a
-separate marker command.
+The [two reference files](data/marker/README.md) are bundled and installed
+automatically. No separate marker command or version selector is needed.
+The default seed is 42. The minimum output size is 200,000 bp, inclusive.
 
-```bash
-rabbitbin bin --assembly contigs.fa --bam-list bams.txt \
-  --output results/out
-```
-
-Add `--no-marker` to use a single partition. Both modes write the usual
-`.members.tsv` and `.bins.tsv` and keep bins of at least 200,000 bp by default.
-For the same assembly, RabbitBin can reuse verified marker hits. It recomputes
-depth, the graph and bin assignments on every fresh BAM run. Depth tables,
-sequence-only runs, graph caches, custom size thresholds and incompatible
-graph options keep the single-partition workflow. The log explains the choice.
-Use `--marker` to require a compatible input mode.
+RabbitBin can reuse verified marker hits for the same assembly. Use
+`--no-marker-cache` to recompute hits without reading or writing the cache.
+Each run computes depth, the graph and assignments from the specified inputs.
 
 Omit `--threads` or use `--threads 0` to use all available logical CPUs.
 On Linux, RabbitBin accounts for CPU affinity and cgroup CPU quotas, rounding
 fractional quotas up to a whole worker. It also respects `OMP_THREAD_LIMIT`.
-Use `--threads 8` to request a smaller team. The examples use `--seed 1` for
-reproducibility.
+Use `--threads 8` to request a smaller team.
 
 ### From one BAM
 
 ```bash
 mkdir -p results
 rabbitbin bin --assembly contigs.fa --bam sample1.sorted.bam \
-  --output results/out --threads 8 --seed 1 --bin-fasta
+  --output results/out --threads 8 --seed 42 --bin-fasta
 ```
 
 ### From several BAMs
@@ -177,31 +141,8 @@ rabbitbin bin --assembly contigs.fa --bam sample1.sorted.bam \
 ```bash
 mkdir -p results
 rabbitbin bin --assembly contigs.fa --bam-list bams.txt \
-  --output results/out --threads 8 --seed 1 --bin-fasta
+  --output results/out --threads 8 --seed 42 --bin-fasta
 ```
-
-### From a precomputed depth table
-
-```bash
-mkdir -p results
-rabbitbin bin --assembly contigs.fa --depth depth.tsv \
-  --output results/out --threads 8 --seed 1 --bin-fasta
-```
-
-Default length rules are the same for all three commands:
-
-- Contigs **at least 2,500 bp** form the initial bins.
-- Contigs **1,000–2,499 bp** can be recruited into those bins using coverage;
-  contigs shorter than 1,000 bp are discarded.
-- Only bins with a total length of **at least 200,000 bp** are emitted.
-
-These limits are controlled by `--min-contig`, `--min-small-contig`, and
-`--min-bin-size`, respectively. `--bin-fasta` only requests extra output files;
-it does not change the binning.
-
-Assembly-only binning is possible by omitting coverage flags, but disables
-coverage-based splitting and recruitment. It is **not** the mode used for the
-reported coverage-based benchmarks.
 
 ## Outputs
 
@@ -215,13 +156,11 @@ reported coverage-based benchmarks.
 | `results/out.unbinned.fa` | Unbinned contigs, only with `--unbinned` |
 
 Without `--bin-fasta`, the membership and statistics tables are still written.
-If no bins are emitted for a tiny input, check the 200 kb minimum bin size;
-the smoke tests lower this limit **only for their tiny test fixture**.
+A tiny assembly may produce header-only tables. The internal 20,000 bp
+threshold for forming merge cores is independent of `--min-bin-size`.
 
-For a reproducible record, save the full command, `rabbitbin --version`, input
-files, and console output (for example, append `> run.log 2>&1`). The ensemble
-defaults to seed 42. Other modes use a time-based seed by default. Specify the
-same nonzero `--seed` in both arms of a comparison.
+For reproducibility, save the command, `rabbitbin --version`, compiler and
+build options, ordered BAM list, input checksums and console output.
 
 ## Further documentation
 
@@ -231,11 +170,11 @@ same nonzero `--seed` in both arms of a comparison.
   markers, and the convenience wrapper
 - [Default pipeline and PMH validation](docs/pipeline.md)
 - [Performance diagnostics and optimization checks](docs/performance.md)
-- [Marker accuracy and cold-input benchmarks](docs/marker-performance.md)
+- [Historical marker benchmarks before V6-QU](docs/marker-performance.md)
 
-Run `rabbitbin bin --help` or `rabbitbin <command> --help` for all options.
-The separate `--markers FILE` interface for QC and purification takes an
-existing contig map. The default ensemble creates its own marker features.
+Run `rabbitbin bin --help` or `rabbitbin <command> --help` for the full options.
+`--markers FILE` supplies a contig map for optional QC annotations only.
+V6-QU extracts its own marker features from the assembly.
 RabbitBin uses [RabbitBAM](https://github.com/RabbitBio/RabbitBAM/tree/sortedbam)
 for parallel BAM I/O.
 

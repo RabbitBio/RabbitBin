@@ -4,11 +4,8 @@
 #include "rb_winner_bytes.h"
 #include "rb_vnni.h"
 
-// ═══════════════════════════════════════════════════════════════════════════
-// build_similarity_graph  –  build edge list using KmerSketch Jaccard
-// ═══════════════════════════════════════════════════════════════════════════
-// Reference all-pairs graph build (O(N^2) Jaccard); used when inverted index is off.
-static void build_graph_allpairs(Graph &g) {
+// Small assemblies use a direct scan of PMH neighbours.
+void build_similarity_graph(Graph &g) {
   ProgressTracker progress(nobs);
   std::vector<GraphNodeId> &from = g.from;
   std::vector<GraphNodeId> &to   = g.to;
@@ -35,13 +32,10 @@ static void build_graph_allpairs(Graph &g) {
     auto i_stop = std::min(ii + TILE, nobs);
     for (size_t jj = 0; jj < nobs; jj += TILE) {
       auto j_stop = std::min(jj + TILE, nobs);
-      const size_t stride = (size_t)g_sig_nw * g_sig_np;
       for (size_t i = ii; i < i_stop; ++i) {
         auto &edges = tmp_iedges[i - ii];
-        const uint64_t* sig_i = g_sig_flat.data() + i * stride;
-        (void)sig_i;
         for (size_t j = jj; j < j_stop; ++j) {
-          if (i == j || !is_nz(i, j)) continue;
+          if (i == j) continue;
           StoredDistance sv = (StoredDistance)graph_sim(i, j);
           if (sv > 0.0f &&
               (edges.size() < maxEdges ||
@@ -75,199 +69,10 @@ static void build_graph_allpairs(Graph &g) {
   g.sComp.shrink_to_fit(); g.to.shrink_to_fit(); g.from.shrink_to_fit();
 }
 
-void build_similarity_graph(Graph &g) {
-  std::vector<GraphNodeId> &from = g.from;
-  std::vector<GraphNodeId> &to   = g.to;
-  auto &sComp = g.sComp;
-
-  if (nobs == 0) return;
-
-  // Default to the all-pairs b-bit popcount build: the OPH signature is so
-  // compact (m/8 bytes, cache-resident) that the all-pairs SIMD popcount kernel
-  // is faster than inverted-index candidate generation at these contig counts,
-  // where skewed posting lists (popular (bucket,min) keys) cause a sum-of-L^2
-  // traversal blow-up. Set RABBIT_GRAPH_INDEX=1 to use the inverted-index build
-  // (wins when N is much larger and/or the per-pair metric is expensive).
-  bool use_index = false;
-  if (const char *e = rb_getenv("RABBIT_GRAPH_INDEX"))
-    use_index = (e[0] == '1');
-  if (!use_index) { build_graph_allpairs(g); return; }
-
-  // The optional inverted-index path considers pairs sharing at least one
-  // sketch bucket. RABBIT_MINCOMMON can request a stricter experimental
-  // prefilter without changing the production default.
-  const uint32_t M = g_sketches[0]->getK();
-  size_t minCommon = 1;
-  if (const char *e = rb_getenv("RABBIT_MINCOMMON")) {
-    long v = std::atol(e);
-    if (v >= 1) minCommon = (size_t)v;
-  }
-
-  // ── Use the index that was built inline during sketch construction ────────
-  if (!g_inv_idx) {
-    verbose_message("WARN: inverted index not ready, falling back to all-pairs\n");
-    build_graph_allpairs(g); return;
-  }
-  const rabbit_invidx::InvertedIndex& idx = *g_inv_idx;
-
-  verbose_message("Starting Building Similarity Graph (inverted index). "
-                  "nobs=%d maxEdges=%d buckets=%d minCommon=%d "
-                  "postings=%zu keys=%zu\n",
-                  nobs, maxEdges, M, minCommon,
-                  idx.totalPostings, idx.postIdx.size());
-
-  // ── Posting-list traversal: count collisions per candidate, keep the
-  //    top-maxEdges neighbours per node, emit i<j edges.
-  //    Per-sketch keys are generated on-the-fly (getKeys) – no global skKeys.
-  const uint32_t* csrPtr = idx.csrPosts.data();
-
-  std::vector<std::vector<GraphNodeId>>    tl_from(numThreads);
-  std::vector<std::vector<GraphNodeId>>    tl_to(numThreads);
-  std::vector<std::vector<StoredDistance>> tl_sComp(numThreads);
-
-  ProgressTracker progress(nobs);
-
-#pragma omp parallel num_threads(numThreads)
-  {
-    const int tid = omp_get_thread_num();
-    // stamp/isect: per-thread scratch indexed by candidate node id. isect is
-    // the collision count, bounded by m (<= sketch size) so uint16_t suffices.
-    std::vector<int>      stamp(nobs, 0);
-    std::vector<uint16_t> isect(nobs, 0);
-    int ep = 0;
-    std::vector<size_t> cand;
-    cand.reserve(4096);
-    std::priority_queue<Edge, std::vector<Edge>, CompareEdge> heap;
-
-    auto &lfrom = tl_from[tid];
-    auto &lto   = tl_to[tid];
-    auto &lsComp = tl_sComp[tid];
-    // Per-thread scratch key buffer: keys are generated on-the-fly so we never
-    // need the global N×m skKeys array.
-    std::vector<uint64_t> keys;
-
-#pragma omp for schedule(dynamic, 16)
-    for (size_t i = 0; i < nobs; ++i) {
-      cand.clear();
-      ++ep;
-      if (__builtin_expect(ep == INT_MAX, 0)) {
-        std::fill(stamp.begin(), stamp.end(), 0);
-        ep = 1;
-      }
-
-      // Generate this sketch's keys on-the-fly (O(m), no global storage).
-      g_sketches[i]->getKeys(keys);
-      const size_t ksz = keys.size();
-      // Cap posting-list traversal: low-complexity 21-mer buckets can have
-      // enormous lists (all N contigs), turning candidate-gen into O(N^2).
-      // Skip any key whose list is larger than this fraction of N — those keys
-      // carry no discriminating power for proximity anyway.
-      const uint32_t plCap = (uint32_t)std::max((size_t)256, nobs / 8);
-      for (size_t ki = 0; ki < ksz; ++ki) {
-        auto it = idx.postIdx.find(keys[ki]);
-        if (it == idx.postIdx.end()) continue;
-        const uint32_t  plSz = it->second.cnt;
-        if (plSz > plCap) continue;             // skip near-universal keys
-        const uint32_t* pl   = csrPtr + it->second.off;
-        for (uint32_t pi = 0; pi < plSz; ++pi) {
-          size_t j = (size_t)pl[pi];
-          if (j == i) continue;
-          if (stamp[j] != ep) {
-            stamp[j]  = ep;
-            isect[j]  = 1;
-            cand.push_back(j);
-          } else {
-            ++isect[j];
-          }
-        }
-      }
-
-      // Keep the top-maxEdges neighbours by similarity.
-      // In PMH mode: score every candidate with the k=6 PMH winner-match
-      // (graph_sim), not OPH Jaccard — the OPH index is used only as a
-      // sparse prefilter to generate candidates, not to score them.
-      while (!heap.empty()) heap.pop();
-      for (size_t j : cand) {
-        const size_t common = isect[j];
-        if (common < minCommon) continue;
-        if (!is_nz(i, j)) continue;
-        StoredDistance sim = (StoredDistance)graph_sim(i, j);
-        if (sim > 0.0f &&
-            (heap.size() < maxEdges ||
-             (heap.size() == maxEdges && sim > heap.top().second))) {
-          if (heap.size() == maxEdges) heap.pop();
-          heap.push(std::make_pair(j, sim));
-        }
-      }
-
-      while (!heap.empty()) {
-        Edge edge = heap.top();
-        if (i < edge.first) {
-          lsComp.push_back(edge.second);
-          lfrom.push_back(i);
-          lto.push_back(edge.first);
-        }
-        heap.pop();
-      }
-
-      if (verbose && tid == 0) {
-        progress.track(numThreads);
-        if (progress.isStepMarker())
-          verbose_message("Building Similarity Graph %s [%.1fGb / %.1fGb]    "
-                          "                \r",
-                          progress.getProgress(),
-                          getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
-      }
-    }
-  }
-
-  // ── 4. Concatenate the per-thread edge lists into the graph. ─────────────
-  size_t total = 0;
-  for (size_t t = 0; t < numThreads; ++t) total += tl_from[t].size();
-  from.reserve(total);
-  to.reserve(total);
-  sComp.reserve(total);
-  for (size_t t = 0; t < numThreads; ++t) {
-    from.insert(from.end(), tl_from[t].begin(), tl_from[t].end());
-    to.insert(to.end(),     tl_to[t].begin(),   tl_to[t].end());
-    sComp.insert(sComp.end(), tl_sComp[t].begin(), tl_sComp[t].end());
-  }
-
-  verbose_message("Finished Building Similarity Graph (%d edges) "
-                  "[%.1fGb / %.1fGb]                                      \n",
-                  g.getEdgeCount(),
-                  getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
-
-  g.sComp.shrink_to_fit();
-  g.to.shrink_to_fit();
-  g.from.shrink_to_fit();
-}
-
 // ── Fused top-k graph build ─────────────────────────────────────────────
 // A tiled N²/2 pass accumulates the top-maxEdges PMH neighbours for every
 // contig. Candidate pairs must pass the coverage feasibility checks below;
 // graph emission subsequently applies the mutual-neighbour rule.
-// ── Winner-banding LSH candidate generation (RABBIT_LSH=1) ─────────────────
-// The O(N²/2) all-pairs scan is compute-bound and scales out to the core count,
-// so the only way to go faster is to evaluate fewer pairs.  Kept graph edges
-// have a raw winner-match fraction ≳0.90 while random pairs sit at the PMH
-// baseline (~0.76); banding the m winners into B bands of R rows turns that gap
-// into a strong candidate filter: two contigs are candidates iff some band's R
-// winners match exactly (prob s^R per band).  With R=20 a same-genome pair
-// (s≈0.9) is a candidate w.h.p. while a random pair (s≈0.76) is pruned ~10×.
-// Default OFF — the all-pairs path stays the reference.
-static bool     rb_lsh_on() { const char *e = getenv("RABBIT_LSH"); return e && e[0]=='1'; }
-static uint32_t rb_lsh_R()  { const char *e = getenv("RABBIT_LSH_R");
-                              uint32_t v = e ? (uint32_t)atoi(e) : 20; return v ? v : 20; }
-static size_t   rb_lsh_maxbucket() { const char *e = getenv("RABBIT_LSH_MAXBUCKET");
-                              return e ? (size_t)atoll(e) : 6000; }
-
-static inline uint64_t lsh_band_hash(const uint32_t *w, uint32_t r) {
-  uint64_t h = 1469598103934665603ULL;
-  for (uint32_t k = 0; k < r; ++k) { h ^= w[k]; h *= 1099511628211ULL; }
-  return h;
-}
-
 // Every transposed group occupies exactly one cache line. Alignment matters
 // here because each block is streamed once per four query rows.
 struct alignas(64) Rank8Block {
@@ -442,7 +247,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
 
   // Per-contig neighbor heap (min-heap of size ≤ maxEdges; top = weakest kept).
   const bool win16 = (g_win_bits == 16);
-  const bool comp_ee = g_pmh_mode && !g_exact_cos_cmp && g_pmh_m >= 16 &&
+  const bool comp_ee = g_pmh_m >= 16 &&
                        (!g_win8.empty() || (win16 ? !g_win16.empty() : !g_win_flat.empty())) &&
                        (getenv("RABBIT_NO_COMP_EE") == nullptr);
 
@@ -734,23 +539,11 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   std::chrono::steady_clock::time_point _t_pass0;
   if (rb_timing) _t_pass0 = std::chrono::steady_clock::now();
 
-  // ── Abundance-first exact upper-bound prune (RABBIT_ABDFIRST=1) ───────────
+  // Abundance-first filter on multi-sample inputs.
   // The default coverage weight is w = min(max(corr,0), Jcov), so a pair
   // with corr < min_edge_weight cannot pass the final cutoff.  Skip its PMH
   // kernel before it can consume a bounded candidate-neighbour slot.
-  // This bound also holds for corr-only and product fusion, but not for
-  // weighted Jaccard alone, geometric-mean fusion, or dual-channel correlation.
-  // Adaptive cutoffs are unknown here and must not use the fixed-cutoff bound.
-  // Abundance-first prune is ON by default for multi-sample data (it is exact
-  // w.r.t. the fused-edge filter and substantially improves multi-sample
-  // binning by stopping high-composition / low-abundance pairs from starving
-  // the composition top-k). RABBIT_NO_ABDFIRST=1 disables this pruning.
-  const bool corr_bounds_weight = !g_dual_conj &&
-      (g_depth_sim == 0 ||
-       (g_depth_sim == 2 && (g_depth_fuse == 1 || g_depth_fuse == 2)));
-  const bool abdfirst = (getenv("RABBIT_NO_ABDFIRST") == nullptr) &&
-                        g_coverage_samples >= 3 && corr_bounds_weight &&
-                        rb_env_edge_cut_mode() == 0;
+  const bool abdfirst = g_coverage_samples >= 3;
   const double abd_corr_min = abdfirst ? (double)min_edge_weight : -2.0;
   // Precompute per-contig unit rank vectors u_i so the abundance correlation
   // corr(i,j) = Σ_k u_i[k]·u_j[k] is a single length-S dot product — bit-equal
@@ -802,7 +595,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   std::vector<Rank8Block> r8_blk;        // nblocks × G × 64 bytes (transposed)
   std::vector<uint32_t> r8_row_u8;    // nobs × G packed (r8+128) bytes, broadcast source
   std::vector<float>   r8_invn;       // nobs: 1/sqrt(Σ r8²), 0 for constant rows
-  std::vector<uint16_t> r8_nzmask;    // nblocks: lane l set iff g_anynz[16b+l]
+  std::vector<uint16_t> r8_nzmask;    // nblocks: mask the last partial block
   if (abdfirst) {
     if (!g_depth_unit.empty() && g_depth_unit.size() == (size_t)nobs * ABD_S) {
       abd_u = g_depth_unit.data();
@@ -835,8 +628,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     {
       const char *r8Env = getenv("RABBIT_ABD_RANK8");
       const bool r8Requested = r8Env ? atoi(r8Env) != 0 : true;
-      const bool anynz_ok = depth_file.empty() || g_anynz.size() == nobs;
-      if (r8Requested && rb_has_rank8() && ABD_S >= 3 && ABD_S <= 128 && anynz_ok) {
+      if (r8Requested && rb_has_rank8() && ABD_S >= 3 && ABD_S <= 128) {
         r8_G = ((size_t)ABD_S + 3u) / 4u;
         const size_t nblk = (nobs + 15u) / 16u;
         r8_blk.resize(nblk * r8_G);
@@ -852,7 +644,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
           for (size_t l = 0; l < 16; ++l) {
             const size_t r = b * 16u + l;
             if (r >= nobs) break;
-            if (depth_file.empty() || g_anynz[r]) nzm |= (uint16_t)(1u << l);
+            nzm |= (uint16_t)(1u << l);
             double mean = 0.0;
             for (uint32_t k = 0; k < ABD_S; ++k) mean += depth_matrix(r, k);
             mean /= (double)ABD_S;
@@ -1031,43 +823,11 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
                            g_win_flat.size() * sizeof(uint32_t));
   }
 
-  // ── Optional LSH candidate generation ───────────────────────────────────
-  // Build B band buckets: for each band, contig ids sorted by the band's
-  // R-winner hash so equal-hash contigs (candidates) form contiguous ranges.
-  const bool     use_lsh = rb_lsh_on() && g_pmh_mode && !g_win_flat.empty();
-  const uint32_t LSH_R   = rb_lsh_R();
-  const uint32_t LSH_B   = use_lsh ? (g_pmh_m / LSH_R) : 0;
-  const size_t   LSH_MAXB= rb_lsh_maxbucket();
-  std::vector<std::vector<uint64_t>> band_sorted_key;  // [B][nobs] ascending
-  std::vector<std::vector<uint32_t>> band_order;       // [B][nobs] contig ids by key
-  std::vector<std::vector<uint64_t>> band_key_of;      // [B][nobs] key per contig
-  if (use_lsh) {
-    band_sorted_key.assign(LSH_B, std::vector<uint64_t>(nobs));
-    band_order.assign(LSH_B, std::vector<uint32_t>(nobs));
-    band_key_of.assign(LSH_B, std::vector<uint64_t>(nobs));
-    const uint32_t *winbase = g_win_flat.data();
-#pragma omp parallel for num_threads(numThreads) schedule(dynamic, 1)
-    for (uint32_t b = 0; b < LSH_B; ++b) {
-      auto &ord = band_order[b]; auto &skey = band_sorted_key[b];
-      auto &kof = band_key_of[b];
-      const uint32_t off = b * LSH_R;
-      for (size_t c = 0; c < nobs; ++c) {
-        kof[c] = lsh_band_hash(winbase + c * g_pmh_m + off, LSH_R);
-        ord[c] = (uint32_t)c;
-      }
-      std::sort(ord.begin(), ord.end(),
-                [&](uint32_t a, uint32_t c) { return kof[a] < kof[c]; });
-      for (size_t p = 0; p < nobs; ++p) skey[p] = kof[ord[p]];
-    }
-    verbose_message("LSH candidate gen: B=%u bands × R=%u rows, maxbucket=%zu\n",
-                    LSH_B, LSH_R, LSH_MAXB);
-  }
-
   rb_winners::PackedTopK compact_top;
 #ifdef RB_RANK8_TARGET
   // Reuse bounded row scratch across all tiles assigned to a worker.
   const auto batch_count = rb_winners::dense_batch(blocks, complete && !packed.empty());
-  if (batch_count && use_rank8 && !use_lsh && g_mutual_knn)
+  if (batch_count && use_rank8)
     compact_top.init(nobs, maxEdges, pmh_count_scores);
 
   struct RankScratch {
@@ -1094,9 +854,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     }
     const auto r8_fn = rank8_filters(r8_G);
 #endif
-    std::vector<uint32_t> visited;       // LSH per-i dedup stamp
-    uint32_t visit_gen = 0;
-    if (use_lsh) visited.assign(nobs, 0u);
 
     // Heap keys and atomic thresholds use the same total order. The weakest
     // kept key only increases, so a stale relaxed load cannot reject a winner.
@@ -1283,9 +1040,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
           // survivors (clearly >= threshold) go to PMH in ascending j order;
           // the +-R8_BAND sliver is decided by unit_dot_f (bit-identical).
           const float lo = abd_corr_min_eps - R8_BAND, hi = abd_corr_min_eps + R8_BAND;
-          if (i >= batch_end && rectangular && i + 4 <= std::min(i_stop, jj) &&
-              (depth_file.empty() ||
-               (g_anynz[i] && g_anynz[i + 1] && g_anynz[i + 2] && g_anynz[i + 3]))) {
+          if (i >= batch_end && rectangular && i + 4 <= std::min(i_stop, jj)) {
             r8_fn.four(r8_blk.data(), r8_row_u8.data(), r8_invn.data(),
                        i, jj, j_stop, lo, hi, matches);
             batch_end = i + 4;
@@ -1299,7 +1054,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
             pruned = j_stop - j_begin - npass - nband;
           } else {
             const Rank8Row R{r8_blk.data(), r8_row_u8.data() + i * r8_G, r8_invn.data(),
-                             r8_nzmask.data(), r8_invn[i], lo, hi, depth_file.empty() || g_anynz[i]};
+                             r8_nzmask.data(), r8_invn[i], lo, hi, true};
             pruned = r8_fn.single(R, j_begin, j_stop, r8_pass.data(), npass, r8_band.data(), nband);
           }
           if (graphProfileOn) {
@@ -1385,7 +1140,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
         if (use_abd_q8) {
           const int8_t *qi = abd_q8.data() + i * abd_q8_stride;
           for (size_t j = j_begin; j < j_stop; ++j) {
-            if (!is_nz(i, j)) continue;
             const int32_t qdot = unit_dot_q8_vnni(
                 qi, abd_q8.data() + j * abd_q8_stride,
                 abd_q8_stride, abd_q8_sum[j]);
@@ -1419,7 +1173,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
             while (pass) {
               const size_t j = j0 + (unsigned)__builtin_ctz(pass);
               pass &= pass - 1;
-              if (!is_nz(i, j)) continue;
               // Preserve the exact previous prune decision, including the
               // floating-point boundary and the order of surviving j values.
               if (unit_dot_f(left, abd_u + j * ABD_S, ABD_S) < abd_corr_min_eps)
@@ -1436,18 +1189,15 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
           static constexpr size_t DOT_BATCH = 8;
           for (size_t jb = j_begin; jb < j_stop; jb += DOT_BATCH) {
             const size_t nb = std::min(DOT_BATCH, j_stop - jb);
-            uint8_t nz[DOT_BATCH];
             float corr[DOT_BATCH];
             for (size_t q = 0; q < nb; ++q) {
               const size_t j = jb + q;
-              nz[q] = (uint8_t)is_nz(i, j);
-              if (nz[q])
-                corr[q] = unit_dot_f_left64(left, abd_u + j * ABD_S);
+              corr[q] = unit_dot_f_left64(left, abd_u + j * ABD_S);
             }
             // Keep PMH/heap processing in the original j order.  Only the
             // independent abundance tests are computed ahead within a batch.
             for (size_t q = 0; q < nb; ++q) {
-              if (!nz[q] || corr[q] < abd_corr_min_eps) continue;
+              if (corr[q] < abd_corr_min_eps) continue;
               process_pair(i, jb + q);
             }
           }
@@ -1455,7 +1205,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
         }
 #endif
         for (size_t j = j_begin; j < j_stop; ++j) {
-          if (!is_nz(i, j)) continue;
           // Abundance-first exact upper-bound prune: skip the PMH kernel for
           // pairs whose best-case fused score is already below the cutoff.
           if (abdfirst) {
@@ -1468,43 +1217,14 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       if (verbose && tid == 0 && (p & 0x3FFu) == 0)
         verbose_message("Fusion D %zu/%zu\r", p, tilepairs.size());
     };
-    if (!use_lsh) {
-      if (pool) {
-        process_tile(tile);
-      } else {
-#pragma omp for schedule(dynamic, 1)
-        for (size_t p = 0; p < tilepairs.size(); ++p) process_tile(p);
-      }
+    if (pool) {
+      process_tile(tile);
     } else {
-      // ── LSH path: evaluate only co-banded candidate pairs ────────────────
-#pragma omp for schedule(dynamic, 16)
-      for (size_t i = 0; i < nobs; ++i) {
-        ++visit_gen;
-        visited[i] = visit_gen;                 // exclude self
-        for (uint32_t b = 0; b < LSH_B; ++b) {
-          const uint64_t key   = band_key_of[b][i];
-          const auto    &skey  = band_sorted_key[b];
-          const auto    &ord   = band_order[b];
-          const size_t lo = (size_t)(std::lower_bound(skey.begin(), skey.end(), key) - skey.begin());
-          const size_t hi = (size_t)(std::upper_bound(skey.begin(), skey.end(), key) - skey.begin());
-          if (hi - lo > LSH_MAXB) continue;     // skip non-discriminative (repeat) buckets
-          for (size_t p = lo; p < hi; ++p) {
-            const uint32_t j = ord[p];
-            if (visited[j] == visit_gen) continue;  // dedup across bands
-            visited[j] = visit_gen;
-            if ((size_t)j <= i) continue;           // each unordered pair once (i<j)
-            if (!is_nz(i, j)) continue;
-            StoredDistance sv = (StoredDistance)graph_sim(i, j);
-            update_row(i, j, sv, std::numeric_limits<float>::lowest());
-            update_row(j, i, sv, std::numeric_limits<float>::lowest());
-          }
-        }
-        if (verbose && tid == 0 && (i & 0xFFFu) == 0)
-          verbose_message("LSH cand %zu/%zu\r", i, nobs);
-      }
+#pragma omp for schedule(dynamic, 1)
+      for (size_t p = 0; p < tilepairs.size(); ++p) process_tile(p);
     }
   };
-  if (pool && !use_lsh) {
+  if (pool) {
     pool->submit(rb_tasks::InputPool::graph, tilepairs.size(), pass).get();
   } else {
 #pragma omp parallel num_threads(numThreads)
@@ -1541,12 +1261,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     }
     if (minPairs == std::numeric_limits<uint64_t>::max()) minPairs = 0;
     uint64_t nzPairs = total.geometricPairs;
-    if (g_anynz.size() == nobs) {
-      const uint64_t nzRows = (uint64_t)std::count(
-          g_anynz.begin(), g_anynz.end(), (uint8_t)1);
-      const uint64_t zeroRows = (uint64_t)nobs - nzRows;
-      nzPairs -= zeroRows * (zeroRows - 1) / 2;
-    }
     fprintf(stderr,
             "[RB_GRAPH_PROF] tiles=%llu geometric_pairs=%llu nz_pairs=%llu "
             "similarity_pairs=%llu upper_pruned=%llu partial_full=%llu byte_full=%llu "
@@ -1605,25 +1319,8 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   std::vector<GraphNodeId>    &to    = g.to;
   std::vector<StoredDistance> &sComp  = g.sComp;
 
-  if (!g_mutual_knn) {
-    // Union k-NN (original): emit edge (i,j) if j ∈ top-k(i) OR i ∈ top-k(j)
-    for (size_t i = 0; i < nobs; ++i) {
-      auto &heap = rowsync[i].heap;
-      if (heap.size() < (size_t)maxEdges)
-        std::make_heap(heap.v.begin(), heap.v.end(), CompareEdge32{});
-      while (!heap.empty()) {
-        auto e = heap.top(); heap.pop();
-        size_t j   = e.id();
-        StoredDistance sv = e.sv();
-        if (sv <= 0.0f) continue;
-        if (i < j) {
-          from.push_back(i); to.push_back(j); sComp.push_back(sv);
-        }
-        // i > j edges emitted by the j iteration
-      }
-    }
-  } else {
-    // Mutual k-NN (RABBIT_MUTUAL_KNN=1): keep edge (i,j) only if both
+  {
+    // Mutual k-NN keeps an edge only if both
     // j ∈ top-k(i) AND i ∈ top-k(j).
     //
     // Each heap already owns a contiguous array of all its neighbours. Filter

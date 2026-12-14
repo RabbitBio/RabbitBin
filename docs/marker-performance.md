@@ -1,8 +1,12 @@
 # Marker performance and accuracy
 
+> **Historical results.** This page covers earlier implementations.
+> Its commands and measurements predate V6-QU. See the
+> [current instructions](../README.md#quick-start) for the supported pipeline.
+
 ## Length-dependent ungapped screen
 
-We compared the [description length screen](../scripts/marker/README.md#ungapped-marker-screening)
+We compared the [description length screen](https://github.com/RabbitBio/RabbitBin/blob/f46695201803138950725b8471128588e25ea00b/scripts/marker/README.md#ungapped-marker-screening)
 with the fixed per-profile screen in `46981d8`. All six assemblies used the
 same rule, 72 CPU threads and fresh marker extraction. A third run bypassed
 only the ungapped score check, keeping seed search, window selection, HMM
@@ -208,7 +212,7 @@ and one changed bins. The native fitting and projection use different
 floating-point implementations. HQ counts stayed the same in all three cases.
 
 These are regression measurements on datasets used during development.
-The [marker method](../scripts/marker/README.md) explains the limits of
+The [marker method](https://github.com/RabbitBio/RabbitBin/blob/f46695201803138950725b8471128588e25ea00b/scripts/marker/README.md) explains the limits of
 the fixed bacterial and archaeal panels.
 
 ## Earlier Python-coordinated build at `5bb9c7c`
@@ -285,7 +289,7 @@ retain subnormal numbers during verification.
 ## Reproducing the native comparison
 
 The machine had 64 online CPUs (Intel Xeon Platinum 8375C). We used GCC 8.5,
-Python 3.12.9, the [pinned dependencies](../scripts/marker/requirements.txt)
+Python 3.12.9, the [pinned dependencies](https://github.com/RabbitBio/RabbitBin/blob/f46695201803138950725b8471128588e25ea00b/scripts/marker/requirements.txt)
 and a Release build with `RABBITBIN_NATIVE_ARCH=OFF`. Neither marker build
 used host-specific compiler tuning. The scanner selects a supported instruction
 set at runtime. These are measurements on one host. Wider hardware coverage

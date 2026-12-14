@@ -1,5 +1,4 @@
 #pragma once
-#include <atomic>
 #include <cstdint>
 #include <future>
 #include <memory>
@@ -39,8 +38,7 @@ public:
   ~Pipeline();
   rb_tasks::InputPool &pool();
   void prepare(Inputs input);
-  void submit(const std::string &name, Labels labels);
-  Labels select(Labels baseline);
+  Labels refine(Labels split);
   std::vector<std::string> fragment_names;
   std::vector<float> fragment_depth;
 
