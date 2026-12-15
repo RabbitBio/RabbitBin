@@ -31,7 +31,7 @@ void Pipeline::prepare(Inputs input) {
   s->depth = async(launch::async, prepare_depth, std::move(input), ref(s->pool));
 }
 
-Labels Pipeline::refine(Labels split) {
+Labels Pipeline::refine(SplitBins split) {
   auto depth = s->depth.get();
   auto hits = s->hits.get();
   s->pool.finish();

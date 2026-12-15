@@ -79,7 +79,7 @@ static void check_depth() {
 
 // One sample, all MAPQ features zero. Nonnegative first coordinates are
 // already square-root transformed. Every row is 2500 bp.
-static void check_partition(const char *name, const std::vector<float> &x, const Labels &split,
+static void check_partition(const char *name, const std::vector<float> &x, const SplitBins &split,
                             size_t minimum, const Labels &expected, const std::string &hits = {}) {
   std::vector<std::string> names;
   DepthFeatures depth;
@@ -101,8 +101,7 @@ static void check_scale_and_markers() {
   const std::string names[] = {"a", "b", "c", "d"};
   const DepthFeatures depth{2, {names, nullptr, 4}, {2500, 10000, 2500, 2500},
                             {0, 0, 2, 0, 3.5f, 0, 3.6f, 0}};
-  const Labels split{0, 0, -1, -1};
-  if (refine_partition(depth, split, 12500, 2) != Labels{0, 0, 0, -1})
+  if (refine_partition(depth, {{0, 1}}, 12500, 2) != Labels{0, 0, 0, -1})
     throw std::runtime_error("pooled inverse-length scale");
   const float a[] = {0, 4, 3, 1}, b[] = {2, 2, 7, 1};
   if (depth_distance(a, b, {1, 2, 4, 1}) != 1.25f)
@@ -115,7 +114,7 @@ static void check_scale_and_markers() {
   if (bins[0].markers.count() != 2 || !bins[0].markers[2] || !bins[0].markers[119] ||
       bins[1].markers.count() != 1 || !bins[1].markers[0])
     throw std::runtime_error("repeated marker groups or names");
-  try { assign_markers(bins, depth.names, split, "a 120\n"); }
+  try { assign_markers(bins, depth.names, {0, 0, -1, -1}, "a 120\n"); }
   catch (const std::runtime_error &) { return; }
   throw std::runtime_error("accepted invalid marker ID");
 }
@@ -126,15 +125,16 @@ static void check_block_boundaries() {
   // makes the last one the unique nearest neighbour.
   const int n = 67;
   std::vector<float> x(n + 2, 100);
-  Labels split(n + 2, -1);
+  SplitBins split(n);
+  Labels expected(n + 2, -1);
   std::string hits;
   for (int i = 0; i < n; ++i) {
-    split[i] = i;
+    split[i].push_back(i);
+    expected[i] = i;
     hits += std::to_string(i) + " 0\n";
   }
   x[0] = x[n - 1] = x[n] = 0;
   x[31] = x[n + 1] = 1;
-  Labels expected = split;
   expected[n + 1] = 31;
   check_partition("cross-block tie", x, split, 0, expected, hits);
   x[0] = 2;
@@ -160,7 +160,7 @@ static void check_radius_rounding() {
   const DepthFeatures depth{2, {names, nullptr, 4}, {2500, 4244, 2500, 2500},
                             {0, 0, 2, 0, std::nextafter(outside, 0.f), 0, outside, 0}};
   for (int workers : {1, 4})
-    if (refine_partition(depth, {0, 0, -1, -1}, 6744, workers) != Labels{0, 0, 0, -1})
+    if (refine_partition(depth, {{0, 1}}, 6744, workers) != Labels{0, 0, 0, -1})
       throw std::runtime_error("recruitment radius rounding");
 }
 
@@ -172,23 +172,27 @@ int main() {
   check_block_boundaries();
   check_radius_rounding();
   check_partition("empty", {}, {}, 0, {});
-  check_partition("no seeds", {1, 2}, {-1, -1}, 0, {-1, -1});
-  check_partition("no core", {0, 0}, {0, 1}, 5001, {-1, -1});
-  check_partition("singletons", {0, 0, 0, 1}, {0, 1, -1, -1}, 5000, {0, 0, 0, -1});
-  check_partition("zero scatter", {0, 0, .0001f, .001f}, {0, 0, -1, -1}, 5000, {0, 0, 0, -1});
-  check_partition("marker recheck", {0, 0, 0, 0}, {0, 1, 2, -1}, 0, {0, 0, 1, -1},
+  check_partition("no seeds", {1, 2}, {}, 0, {-1, -1});
+  check_partition("no core", {0, 0}, {{0}, {1}}, 5001, {-1, -1});
+  check_partition("singletons", {0, 0, 0, 1}, {{0}, {1}}, 5000, {0, 0, 0, -1});
+  check_partition("zero scatter", {0, 0, .0001f, .001f}, {{0, 1}}, 5000, {0, 0, 0, -1});
+  check_partition("marker recheck", {0, 0, 0, 0}, {{0}, {1}, {2}}, 0, {0, 0, 1, -1},
                   "0 119 119\n2 119\n");
-  check_partition("small bin released", {0, 0, 0}, {0, 0, 1}, 5000, {0, 0, 0}, "0 1\n2 1\n");
+  check_partition("small bin released", {0, 0, 0}, {{0, 1}, {2}}, 5000, {0, 0, 0}, "0 1\n2 1\n");
+  // Nonconsecutive rows, a small component and two queries. Core IDs follow
+  // split traversal order, independent of the first row in each core.
+  check_partition("split order", {9, 1, 7, 9, 1, 1, 9}, {{1, 4}, {2}, {0, 3}}, 5000,
+                  {1, 0, -1, 1, 0, 0, 1});
   // Rows 0 and 2 in the same bin have centre 1 and scale 1. Singletons
   // cannot dilute that scale. Both edges have distance 1 before the first
   // join. The new centre then rules out the second join.
-  check_partition("ID tie and distance recheck", {0, 5, 2, 3}, {0, 5, 0, 3}, 0, {0, 1, 0, 0});
+  check_partition("ID tie and distance recheck", {0, 5, 2, 3}, {{0, 2}, {3}, {1}}, 0, {0, 1, 0, 0});
   // A two-row centre at 1 joins a singleton at 3. The new centre is 5/3,
   // so 3.8 is out of range. Equal weighting of the two bins would accept it.
-  check_partition("member-weighted join", {0, 2, 3, 3.8f}, {0, 0, 1, -1}, 0, {0, 0, 0, -1});
-  check_partition("frozen centre", {0, 2, 3, 3.1f}, {0, 0, -1, -1}, 5000, {0, 0, 0, -1});
+  check_partition("member-weighted join", {0, 2, 3, 3.8f}, {{0, 1}, {2}}, 0, {0, 0, 0, -1});
+  check_partition("frozen centre", {0, 2, 3, 3.1f}, {{0, 1}}, 5000, {0, 0, 0, -1});
   // Centres 1 and 3, gap factor 2. A near tie must stay unassigned.
-  check_partition("relative gap", {0, 2, 3, 2, 1.9f, 1.5f, 3}, {0, 0, 1, -1, -1, -1, -1},
+  check_partition("relative gap", {0, 2, 3, 2, 1.9f, 1.5f, 3}, {{0, 1}, {2}},
                   0, {0, 0, 1, -1, -1, 0, 1}, "0 0\n2 0\n");
   std::cout << "Marker, depth, merge and recruitment checks passed\n";
 }

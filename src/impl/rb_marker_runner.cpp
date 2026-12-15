@@ -44,17 +44,15 @@ static rb_marker::Inputs rb_marker_inputs() {
   return in;
 }
 
-// Keep the split traversal order when assigning dense model IDs. This order
-// also breaks equal-distance ties during the merge and recruitment steps.
-static rb_marker::Labels rb_split_labels(BinMap &bins) {
-  rb_marker::Labels labels(nobs + nobs1, -1);
-  int32_t id = 0;
-  for (const auto &bin : bins) {
-    for (size_t row : bin.second) labels[row] = id;
-    ++id;
-  }
+// Map traversal order breaks equal-distance ties. The split already emits
+// each bin's rows in input order, so transfer the lists intact.
+static rb_marker::SplitBins rb_take_split_bins(BinMap &bins) {
+  rb_marker::SplitBins split;
+  split.reserve(bins.size());
+  for (auto &bin : bins)
+    if (!bin.second.empty()) split.push_back(std::move(bin.second));
   bins.clear();
-  return labels;
+  return split;
 }
 
 static void rb_assign_bins(BinMap &bins, const std::vector<int32_t> &labels) {

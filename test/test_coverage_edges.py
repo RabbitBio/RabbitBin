@@ -165,6 +165,16 @@ def main():
         else:
             assert rows == []
 
+    # The confidence report needs the original graph after refinement.
+    subprocess.run([str(binary), "bin", "-a", str(fasta), "--bam", str(bam),
+                    "-t", "2", "--confidence", "-o", str(work / "scored")],
+                   env=env, check=True, timeout=60)
+    with (work / "scored.confidence.tsv").open() as stream:
+        scores = list(csv.DictReader(stream, delimiter="\t"))
+    assert [(r["ContigName"], r["BinNum"]) for r in scores] == [
+        ("left", "1"), ("right", "1")]
+    assert all(float(r["Confidence"]) > 0 for r in scores)
+
 
 if __name__ == "__main__":
     main()

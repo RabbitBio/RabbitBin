@@ -7,6 +7,9 @@
 
 namespace rb_marker {
 using Labels = std::vector<int32_t>;
+// Nonempty, disjoint bins in split traversal order. Each bin keeps its
+// original ascending contig row IDs for reproducible depth accumulation.
+using SplitBins = std::vector<std::vector<size_t>>;
 
 // Frozen after the FASTA/depth join. The pipeline joins its tasks before
 // the caller releases the row-major dual depths and contig names.
@@ -36,7 +39,7 @@ public:
   ~Pipeline();
   rb_tasks::InputPool &pool();
   void prepare(Inputs input);
-  Labels refine(Labels split);
+  Labels refine(SplitBins split);
 private:
   struct State;
   std::unique_ptr<State> s;

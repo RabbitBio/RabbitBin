@@ -97,7 +97,10 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
 
 5. **Depth splitting.** K-means uses log-transformed raw depth. Keep the
    best split when its silhouette is at least 0.70. Preserve every nonempty
-   child and long singleton in the split partition.
+   child and long singleton in the split partition. Transfer the member
+   lists directly to the depth model. Split traversal order determines
+   the initial cluster IDs, and input row order within each cluster fixes
+   the floating-point accumulation order.
 
 ## Post-clustering
 
@@ -154,10 +157,14 @@ $$
 D_1\le1,\qquad D_1<D_2,\qquad D_1(1+\sqrt{2/d})\le D_2.
 $$
 
-The radius limits absolute mismatch, and the gap rejects ambiguous matches.
-These are decision rules without a formal significance guarantee. Equal
-best distances fail. A single core has $D_2=+\infty$. Without any core,
-all contigs remain unassigned. Recruitment runs once and keeps centres fixed.
+The radius limits absolute mismatch. The closest core must be unique,
+including when the best distance is zero.
+Since $d=2m$, the required relative gap is $1/\sqrt{m}$ for a positive
+best distance. The implementation uses the product above to preserve the
+rounding of the comparison. This gap is a heuristic without a formal
+significance guarantee. A single core has $D_2=+\infty$. Without any
+core, all contigs remain unassigned. Recruitment runs once and keeps
+centres fixed.
 
 ### Exact batched search
 

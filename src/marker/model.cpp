@@ -5,7 +5,6 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
-#include <stdexcept>
 #include <tuple>
 #include <utility>
 
@@ -35,19 +34,9 @@ float depth_distance(const float *x, const float *y, const vector<float> &scale)
 }
 
 namespace {
-// Keep input order within bins and split ID order across bins. Both the
-// floating-point reductions and the tie break for equal distances depend on it.
-vector<Bin> fit_bins(const DepthFeatures &m, Labels &labels, int threads, vector<float> &scale) {
-  vector<Labels> members;
-  for (size_t i = 0; i < labels.size(); ++i) {
-    const int b = labels[i];
-    if (b < 0) continue;
-    if (size_t(b) >= members.size()) members.resize(size_t(b) + 1);
-    members[b].push_back(i);
-  }
-  members.erase(remove_if(members.begin(), members.end(),
-                          [](const Labels &rows) { return rows.empty(); }), members.end());
-
+// Consume the split lists here so their storage is freed before merging.
+vector<Bin> fit_bins(const DepthFeatures &m, SplitBins members, Labels &labels,
+                     int threads, vector<float> &scale) {
   // Singletons supply a centre for merging but no within-bin information.
   struct Within {
     vector<float> variance;
@@ -60,7 +49,7 @@ vector<Bin> fit_bins(const DepthFeatures &m, Labels &labels, int threads, vector
     auto &w = within[b];
     bin.count = float(members[b].size());
     if (members[b].size() == 1) {
-      const int i = members[b].front();
+      const size_t i = members[b].front();
       labels[i] = b;
       bin.bp = m.lengths[i];
       bin.mean.assign(m.row(i), m.row(i) + m.d);
@@ -70,7 +59,7 @@ vector<Bin> fit_bins(const DepthFeatures &m, Labels &labels, int threads, vector
     constexpr double reference_bp = 2500.;
     bin.mean.resize(m.d);
     w.variance.resize(m.d);
-    for (int i : members[b]) {
+    for (size_t i : members[b]) {
       labels[i] = b;
       bin.bp += m.lengths[i];
       w.exposure += reference_bp / m.lengths[i];
@@ -112,6 +101,8 @@ public:
 
   DepthBlocks(int n, const vector<float> &pooled)
       : count(n), d(pooled.size()), columns(size_t((n + width - 1) / width) * d), scale(pooled) {}
+
+  int size() const { return count; }
 
   void set(int i, const float *x) {
     auto *block = columns.data() + size_t(i / width) * d;
@@ -194,9 +185,8 @@ vector<Edge> merge_edges(const vector<Bin> &bins, const vector<float> &scale, in
   return edges;
 }
 
-using Centers = vector<vector<float>>;
-Centers merge_bins(vector<Bin> bins, const vector<float> &scale, Labels &labels,
-                   size_t minimum, int threads) {
+DepthBlocks merge_bins(vector<Bin> bins, const vector<float> &scale, Labels &labels,
+                       size_t minimum, int threads) {
   Labels parent(bins.size());
   iota(parent.begin(), parent.end(), 0);
   auto root = [&](int i) {
@@ -217,31 +207,31 @@ Centers merge_bins(vector<Bin> bins, const vector<float> &scale, Labels &labels,
   }
 
   // A small component releases its members for the single recruitment pass.
-  Centers cores;
+  int count = 0;
   Labels ids(bins.size(), -1);
-  for (int i = 0; i < int(bins.size()); ++i) {
-    if (parent[i] != i || bins[i].bp < minimum) continue;
-    ids[i] = cores.size();
-    cores.push_back(std::move(bins[i].mean));
+  for (int i = 0; i < int(bins.size()); ++i)
+    if (parent[i] == i && bins[i].bp >= minimum) ids[i] = count++;
+
+  // Pack the frozen roots directly in their final ID order.
+  DepthBlocks cores(count, scale);
+  for (int i = 0; i < int(ids.size()); ++i) {
+    if (ids[i] >= 0) cores.set(ids[i], bins[i].mean.data());
+    else ids[i] = ids[root(i)];
   }
-  for (int i = 0; i < int(ids.size()); ++i) ids[i] = ids[root(i)];
   for (int &b : labels)
     if (b >= 0) b = ids[b];
   return cores;
 }
 
-void recruit(const DepthFeatures &m, Labels &labels, const Centers &cores,
-             const vector<float> &scale, int threads) {
-  DepthBlocks index(cores.size(), scale);
-  for (int i = 0; i < int(cores.size()); ++i) index.set(i, cores[i].data());
+void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &cores, int threads) {
   const double factor = 1. + sqrt(2. / m.d);
   rb_tasks::each(labels.size(), threads, [&](size_t i) {
     if (labels[i] >= 0) return;
     // Include ties in the runner-up distance so an ambiguous query is rejected.
     float best = numeric_limits<float>::infinity(), second = best;
     int winner = -1;
-    for (int k = 0; k < int(cores.size()); k += DepthBlocks::width) {
-      index.visit(m.row(i), k, second, [&](int b, float v) {
+    for (int k = 0; k < cores.size(); k += DepthBlocks::width) {
+      cores.visit(m.row(i), k, second, [&](int b, float v) {
         if (v < best) {
           second = best;
           best = v;
@@ -257,16 +247,15 @@ void recruit(const DepthFeatures &m, Labels &labels, const Centers &cores,
 }
 } // namespace
 
-Labels refine_partition(const DepthFeatures &m, Labels labels, size_t minimum, int threads,
+Labels refine_partition(const DepthFeatures &m, SplitBins split, size_t minimum, int threads,
                         const string &hits) {
-  if (labels.size() != m.lengths.size())
-    throw runtime_error("inconsistent depth and split rows");
+  Labels labels(m.lengths.size(), -1);
+  if (split.empty()) return labels;
   vector<float> scale;
-  auto bins = fit_bins(m, labels, threads, scale);
-  if (bins.empty()) return labels;
+  auto bins = fit_bins(m, std::move(split), labels, threads, scale);
   assign_markers(bins, m.names, labels, hits);
   const auto cores = merge_bins(std::move(bins), scale, labels, minimum, threads);
-  if (!cores.empty()) recruit(m, labels, cores, scale, threads);
+  if (cores.size()) recruit(m, labels, cores, threads);
   return labels;
 }
 } // namespace rb_marker

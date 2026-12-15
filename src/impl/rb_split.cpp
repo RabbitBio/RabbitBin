@@ -22,11 +22,11 @@ static void abundance_guided_split_current(BinMap &cls) {
     return (double)small_depth_matrix(s, i);
   };
   auto split_bin = [&](const ContigVector &items, size_t bi,
-                       std::vector<ContigVector> &sub) -> bool {
+                       std::vector<ContigVector> &sub) {
     const size_t n = items.size();
     // No legal k in [2, n-1]. Do not allocate a feature matrix or seed a
     // generator for the many singletons retained for marker merging.
-    if (n < 3) return false;
+    if (n < 3) return;
 
     int best_k = 1;
     double best_sil = -1.;
@@ -61,15 +61,14 @@ static void abundance_guided_split_current(BinMap &cls) {
     }
 
     const bool passed = best_k > 1 && best_sil >= g_split_sil;
-    if (!passed) return false;
+    if (!passed) return;
 
-    sub.assign((size_t)best_k, ContigVector());
+    sub.resize(best_k);
     for (size_t r = 0; r < n; ++r)
       sub[(size_t)best_labels[r]].push_back(items[r]);
-    return true;
   };
 
-  std::vector<const ContigVector *> bins;
+  std::vector<ContigVector *> bins;
   bins.reserve(cls.size());
   for (auto &kv : cls) bins.push_back(&kv.second);
   const size_t nbins = bins.size();
@@ -80,33 +79,24 @@ static void abundance_guided_split_current(BinMap &cls) {
     return bins[a]->size() > bins[b]->size();
   });
 
-  struct BinResult {
-    std::vector<ContigVector> emit;
-    bool split = false;
-  };
-  std::vector<BinResult> results(nbins);
-
+  // Only accepted splits allocate child lists. Unsplit bins keep their rows.
+  std::vector<std::vector<ContigVector>> children(nbins);
   rb_tasks::dynamic(nbins, numThreads, [&](size_t oi) {
     const size_t bi = order[oi];
-    const ContigVector &contigs = *bins[bi];
-
-    std::vector<ContigVector> children;
-    auto &result = results[bi];
-    if (split_bin(contigs, bi, children)) {
-      for (auto &child : children)
-        if (!child.empty()) result.emit.push_back(std::move(child));
-      result.split = !result.emit.empty();
-    }
-    if (!result.split) result.emit.push_back(contigs);
+    split_bin(*bins[bi], bi, children[bi]);
   });
 
   BinMap refined;
   int next = 0;
   size_t split = 0;
-  for (auto &result : results) {
-    if (result.split) ++split;
-    for (auto &piece : result.emit)
-      refined[next++] = std::move(piece);
+  for (size_t bi = 0; bi < nbins; ++bi) {
+    if (children[bi].empty()) {
+      refined[next++] = std::move(*bins[bi]);
+      continue;
+    }
+    ++split;
+    for (auto &piece : children[bi])
+      if (!piece.empty()) refined[next++] = std::move(piece);
   }
   cls.swap(refined);
   verbose_message("Abundance split (sil>=%.2f): %zu split -> %d bins\n",

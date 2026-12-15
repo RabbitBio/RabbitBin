@@ -3427,6 +3427,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
     std::vector<StoredDistance>().swap(g.sComp);
     std::vector<double>().swap(g_depth_wjac_tot);
+    std::vector<float>().swap(g_depth_unit);
 
     // ── 4. Build incidence list ────────────────────────────────────────
     // Clamp edgeScore to (0, 1-eps): Boost 1.66 cdf(chi_squared, x) throws when
@@ -3476,11 +3477,18 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     for (size_t i = 0; i < nobs; ++i)
       if (!g.incs[i].empty()) cls[membership[i]].push_back(i);
 
+    // Only the optional final confidence report needs the graph again.
+    std::vector<size_t>().swap(node_order);
+    if (!g_emit_confidence) {
+      g = Graph(0);
+      std::vector<size_t>().swap(membership);
+    }
+
     // Keep every nonempty split child until the marker merge. The output
     // floor applies to merged cores before the one recruitment pass.
     promote_singleton_bins(cls, 1);
     abundance_guided_split_current(cls);
-    auto labels = marker.refine(rb_split_labels(cls));
+    auto labels = marker.refine(rb_take_split_bins(cls));
     rb_assign_bins(cls, labels);
     if (g_emit_confidence) {
       // Final IDs differ from the original propagation labels.

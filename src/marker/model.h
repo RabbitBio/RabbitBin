@@ -24,6 +24,6 @@ DepthFeatures prepare_depth(Inputs in, rb_tasks::InputPool &pool);
 void assign_markers(std::vector<Bin> &bins, const Names &names, const Labels &labels,
                     const std::string &hits);
 float depth_distance(const float *x, const float *y, const std::vector<float> &scale);
-Labels refine_partition(const DepthFeatures &m, Labels labels, size_t minimum, int threads,
+Labels refine_partition(const DepthFeatures &m, SplitBins split, size_t minimum, int threads,
                         const std::string &hits = {});
 } // namespace rb_marker
