@@ -6,8 +6,8 @@
 
 RabbitBin estimates dual-channel depth from the sorted BAMs and sketches the
 assembly. It constructs a single sparse graph and runs Fisher-style label
-propagation once. Depth splitting, marker-constrained merging and one
-selective recruitment pass operate on that partition. The [native marker
+propagation once. After depth splitting, the same abundance distance and
+marker compatibility rule guide merging and recruitment. The [native marker
 scanner](../scripts/marker/README.md) can run concurrently with the graph
 work. No reference genome labels are needed.
 
@@ -102,9 +102,11 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    the initial cluster IDs, and input row order within each cluster fixes
    the floating-point accumulation order.
 
-## Post-clustering
+<a id="post-clustering"></a>
 
-### Shared depth statistics
+## Marker-constrained refinement
+
+### Shared abundance distance
 
 For each contig, let $A$ and $U$ be its all-read and MAPQ-filtered mean
 depths across $m$ samples. Use the raw measurements before rank conversion.
@@ -136,7 +138,13 @@ negative roundoff in each variance to zero. If the pooled estimate is
 nonpositive or there are no eligible clusters, use $10^{-8}$ for that
 coordinate. Positive estimates below this value remain unchanged.
 
-### Marker-constrained merging
+Let $M_X$ be the set of detected single-copy marker groups in a contig
+or cluster $X$. Repeated hits in one group count as one presence. A
+cluster carries the union of its members' sets. For both operations,
+objects are compatible if their distance is at most one and their
+marker sets are disjoint. A contig without hits passes the marker check.
+
+### Marker-constrained cluster merging
 
 Generate each pair of nonempty initial clusters once, including singletons.
 Keep pairs with $D(\mu_A,\mu_B)\le1$ and disjoint marker group sets. Sort
@@ -146,31 +154,31 @@ and distance conditions before joining. Update the centre as
 $(n_A\mu_A+n_B\mu_B)/(n_A+n_B)$ and combine member counts, lengths and
 marker sets. The candidate list and scale stay fixed throughout.
 
-### Selective recruitment
+### Marker-constrained contig recruitment
 
-Freeze the centres of merged clusters reaching `--min-bin-size` (default
-200,000 bp). Query every remaining eligible contig, including short contigs
-and members of smaller clusters. Find the two smallest distances $D_1,D_2$
-over all frozen centres. Assign the contig to the closest core exactly when
+Clusters reaching `--min-bin-size` (default 200,000 bp) become cores.
+Freeze their centres and marker sets. For each unassigned long contig,
+eligible short contig or member of a smaller cluster, find the nearest
+core $B^*$ by depth alone. The minimum must be unique, even at zero.
+Recruit contig $i$ only when
 
 $$
-D_1\le1,\qquad D_1<D_2,\qquad D_1(1+\sqrt{2/d})\le D_2.
+D(x_i,\mu_{B^*})\le1\quad\text{and}\quad M_i\cap M_{B^*}=\varnothing.
 $$
 
-The radius limits absolute mismatch. The closest core must be unique,
-including when the best distance is zero.
-Since $d=2m$, the required relative gap is $1/\sqrt{m}$ for a positive
-best distance. The implementation uses the product above to preserve the
-rounding of the comparison. This gap is a heuristic without a formal
-significance guarantee. A single core has $D_2=+\infty$. Without any
-core, all contigs remain unassigned. Recruitment runs once and keeps
-centres fixed.
+A tie or marker conflict leaves the contig unassigned. RabbitBin never
+tries a different core. A single core still has to pass both checks.
+With no core, all contigs remain unassigned.
+
+Recruitment runs once. Each query is checked independently against the
+original core, so two recruits can share a marker absent from that core.
+Marker compatibility alone cannot guarantee bin purity.
 
 ### Exact batched search
 
 The shared distance is the squared Euclidean distance in coordinates
-$z_j(x)=x_j/\sqrt{2d\,s_j}$. In this space merging uses a unit radius
-and recruitment compares the two nearest centres.
+$z_j(x)=x_j/\sqrt{2d\,s_j}$. Both operations use a unit radius in this
+space. Recruitment also requires a unique nearest centre.
 
 To preserve rounding at the radius and at ties, the implementation
 subtracts coordinates before scaling, divides each squared difference

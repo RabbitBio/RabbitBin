@@ -8,7 +8,7 @@
  * Composition similarity uses weighted ProbMinHash4 on canonical 4-mers.
  *
  * Pipeline: FASTA + sorted BAM → sketch → graph → label propagation →
- *           abundance split → marker merge → selective recruitment → output bins.
+ *           depth split → marker-constrained merging and recruitment → output bins.
  */
 
 #ifdef RABBITBIN_FUSE
@@ -3674,7 +3674,7 @@ int main(int ac, char *av[]) {
 #endif
     if (sub == "--help" || sub == "-h") {
       cout << "RabbitBin " << version << " (commit " << RabbitBin_GIT_COMMIT << ")\n\n"
-           << "Sketch-based metagenome binning with marker-constrained merging.\n\n"
+           << "Sketch-based metagenome binning with marker-constrained refinement.\n\n"
            << "Usage: rabbitbin <command> [options]\n"
            << "       rabbitbin -a contigs.fa --bam sample.bam -o out\n\n"
            << "Commands:\n"

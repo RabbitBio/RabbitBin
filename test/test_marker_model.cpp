@@ -109,14 +109,40 @@ static void check_scale_and_markers() {
 
   std::vector<Bin> bins(2);
   const std::string repeated[] = {"r", "r", "a", "b"};
-  assign_markers(bins, {repeated, nullptr, 4}, {-1, 0, 0, 1},
-                 "r 7\na 2 2\na 119\nb 0\n");
+  const auto hits = assign_markers(bins, {repeated, nullptr, 4}, {-1, 0, 0, 1},
+                                   "r 7\na 2 2\na 119\nb 0\n");
   if (bins[0].markers.count() != 2 || !bins[0].markers[2] || !bins[0].markers[119] ||
-      bins[1].markers.count() != 1 || !bins[1].markers[0])
+      bins[1].markers.count() != 1 || !bins[1].markers[0] ||
+      hits.size() != 3 || !hits.at(0)[7] || hits.count(1) || hits.at(2) != bins[0].markers)
     throw std::runtime_error("repeated marker groups or names");
   try { assign_markers(bins, depth.names, {0, 0, -1, -1}, "a 120\n"); }
   catch (const std::runtime_error &) { return; }
   throw std::runtime_error("accepted invalid marker ID");
+}
+
+static void check_recruitment() {
+  // Centres 1 and 3 share marker 0. Only the first carries marker 7.
+  // At 1.9 the closest wins even by a small margin, unless it conflicts.
+  // At 2 the tie stands even if only one core is compatible.
+  check_partition("depth before markers", {0, 2, 3, 2, 1.9f, 1.9f, 2.1f, 2}, {{0, 1}, {2}},
+                  0, {0, 0, 1, -1, 0, -1, 1, -1}, "0 0 7\n2 0\n5 7\n6 7\n7 7\n");
+  check_partition("released rows keep individual markers", {0, 0, 0, 0, 0},
+                  {{0, 1, 2}, {3, 4}}, 7500, {0, 0, 0, -1, 0}, "0 1\n3 1\n4 8\n");
+  check_partition("inclusive unit radius", {0, 2, 3, std::nextafter(3.f, 4.f)},
+                  {{0, 1}}, 5000, {0, 0, 0, -1});
+
+  // Both original core members contribute markers. The unassigned long
+  // row and the first short row conflict. The next two rows can share a
+  // marker absent from the frozen core. The final row carries no marker.
+  const std::string large[] = {"a", "b", "c"}, small[] = {"d", "e", "f", "g"};
+  const DepthFeatures depth{2, {large, small, 3}, {2500, 2500, 2500, 1000, 1000, 1000, 1000},
+                            std::vector<float>(14, 0)};
+  for (int workers : {1, 4}) {
+    auto labels = refine_partition(depth, {{0}, {1}}, 5000, workers,
+                                   "a 1\nb 2\nc 1\nd 2\ne 7\nf 7\n");
+    if (labels != Labels{0, 0, -1, -1, 0, 0, 0})
+      throw std::runtime_error("frozen merged markers");
+  }
 }
 
 static void check_block_boundaries() {
@@ -140,6 +166,8 @@ static void check_block_boundaries() {
   x[0] = 2;
   expected[n] = n - 1;
   check_partition("last-block nearest", x, split, 0, expected, hits);
+  x[0] = x[32] = .0001f;
+  check_partition("closer centre clears an earlier tie", x, split, 0, expected, hits);
 
   // The only in-radius pair crosses two block boundaries. All other
   // components are too short to become cores or too far to join the core.
@@ -169,6 +197,7 @@ int main() {
   check_shared_workers();
   check_depth();
   check_scale_and_markers();
+  check_recruitment();
   check_block_boundaries();
   check_radius_rounding();
   check_partition("empty", {}, {}, 0, {});
@@ -178,7 +207,7 @@ int main() {
   check_partition("zero scatter", {0, 0, .0001f, .001f}, {{0, 1}}, 5000, {0, 0, 0, -1});
   check_partition("marker recheck", {0, 0, 0, 0}, {{0}, {1}, {2}}, 0, {0, 0, 1, -1},
                   "0 119 119\n2 119\n");
-  check_partition("small bin released", {0, 0, 0}, {{0, 1}, {2}}, 5000, {0, 0, 0}, "0 1\n2 1\n");
+  check_partition("small bin conflict", {0, 0, 0}, {{0, 1}, {2}}, 5000, {0, 0, -1}, "0 1\n2 1\n");
   // Nonconsecutive rows, a small component and two queries. Core IDs follow
   // split traversal order, independent of the first row in each core.
   check_partition("split order", {9, 1, 7, 9, 1, 1, 9}, {{1, 4}, {2}, {0, 3}}, 5000,
@@ -191,8 +220,5 @@ int main() {
   // so 3.8 is out of range. Equal weighting of the two bins would accept it.
   check_partition("member-weighted join", {0, 2, 3, 3.8f}, {{0, 1}, {2}}, 0, {0, 0, 0, -1});
   check_partition("frozen centre", {0, 2, 3, 3.1f}, {{0, 1}}, 5000, {0, 0, 0, -1});
-  // Centres 1 and 3, gap factor 2. A near tie must stay unassigned.
-  check_partition("relative gap", {0, 2, 3, 2, 1.9f, 1.5f, 3}, {{0, 1}, {2}},
-                  0, {0, 0, 1, -1, -1, 0, 1}, "0 0\n2 0\n");
   std::cout << "Marker, depth, merge and recruitment checks passed\n";
 }

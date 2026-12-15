@@ -20,7 +20,10 @@ configured with `-DRABBITBIN_ENABLE_MAP=ON`.
 ## Dual-channel coverage
 
 Each sample contributes an all-read channel and a MAPQ-filtered channel.
-Merging and recruitment use whole-contig measurements. Binning requires
+During [marker-constrained refinement](pipeline.md#marker-constrained-refinement),
+merging and recruitment use whole-contig measurements and the same
+marker conflict check. A contig can join only its unique nearest core
+within the shared radius. Binning requires
 sorted BAMs, including when marker hits are cached. A depth TSV can still
 be exported for use by other tools.
 
