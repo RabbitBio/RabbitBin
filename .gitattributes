@@ -1,2 +1,4 @@
 # Embed provenance in git archive / GitHub source archives without .git.
 SOURCE_REVISION export-subst
+# Unified diff context includes a leading space, even on empty lines.
+src/checkm2_helpers/*.patch -text -whitespace

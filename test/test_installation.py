@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -39,7 +40,7 @@ def main():
     bindir, data = args.prefix.resolve() / "bin", args.source.resolve() / "test"
     binary = bindir / "rabbitbin"
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("RABBIT_", "RB_", "OMP_"))
+           if not k.startswith(("RABBIT_", "RABBITBIN_CHECKM2_", "RB_", "OMP_"))
            and k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "DYLD_LIBRARY_PATH",
                          "BADMAP", "PCTID", "MINDEPTH")}
 
@@ -58,6 +59,10 @@ def main():
         if not version.startswith("RabbitBin ") or "(commit " not in version:
             raise AssertionError("missing version metadata: " + version)
         run([binary, "--help"])
+        if not (args.prefix.resolve() / "share/rabbitbin/rabbitbin_checkm2.py").is_file():
+            raise AssertionError("missing installed CheckM2 driver")
+        if "--diamond-jobs" not in run([binary, "checkm2", "--python", sys.executable, "--help"]):
+            raise AssertionError("missing installed CheckM2 command")
         # Separate executables are part of the public installation too.
         run([bindir / "rabbit_depth"])
         for filename in ("rabbit_overlap", "run_rabbitbin.sh"):

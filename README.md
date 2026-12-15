@@ -5,8 +5,8 @@ composition, coverage and single-copy marker genes. `rabbitbin bin` reads
 an assembly FASTA and coordinate-sorted BAMs. It builds one sparse graph
 from ProbMinHash sketches and dual-channel depth, runs Fisher label
 propagation and splits clusters by depth. A [shared depth distance](docs/pipeline.md#post-clustering)
-guides marker-constrained merging and one pass of selective recruitment. The installed program
-works offline without Python or external `samtools`.
+guides marker-constrained merging and one pass of selective recruitment.
+Binning works offline without Python or external `samtools`.
 
 [Install](#installation) · [Prepare inputs](#input-requirements) ·
 [Run](#quick-start) · [Outputs](#outputs) · [Troubleshooting](INSTALL.md#troubleshooting)
@@ -163,6 +163,20 @@ If none does, both tables contain only their headers.
 
 For reproducibility, save the command, `rabbitbin --version`, compiler and
 build options, ordered BAM list, input checksums and console output.
+
+## Optional CheckM2 quality estimates
+
+With a CheckM2 1.1.0 environment and its database available, score the FASTAs
+from `--bin-fasta` in a separate step. The glob selects only the bins.
+
+```bash
+rabbitbin checkm2 --python /path/to/checkm2/env/bin/python \
+  -i results/out_bin_*.fa -o results/quality -t 8
+```
+
+Read `results/quality/quality_report.tsv` for completeness and contamination.
+See [CheckM2 setup and acceleration](docs/checkm2.md) for the optional
+optimized Prodigal and DIAMOND builds, runtime selection and verification.
 
 ## Further documentation
 

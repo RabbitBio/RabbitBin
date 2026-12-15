@@ -3781,6 +3781,8 @@ static int rb_cmd_depth(int ac, char *av[]) {
 #include "impl/rb_amber.cpp"
 // ── qc subcommand (reference-free SCG completeness/contamination) ───────────
 #include "impl/rb_qc.cpp"
+int rb_cmd_checkm2(int argc, char** argv);
+int rb_cmd_checkm2_native(int argc, char** argv);
 
 // main: subcommand dispatch (bin / depth / amber). A bare `rabbitbin -a ... -o`
 // (no recognised subcommand) is treated as the legacy bin invocation so all
@@ -3798,6 +3800,8 @@ int main(int ac, char *av[]) {
     if (sub == "depth") return rb_cmd_depth(ac - 1, av + 1);
     if (sub == "amber") return rb_cmd_amber(ac - 1, av + 1);
     if (sub == "qc")    return rb_cmd_qc(ac - 1, av + 1);
+    if (sub == "checkm2" || sub == "--checkm2") return rb_cmd_checkm2(ac - 1, av + 1);
+    if (sub == "--checkm2-native") return rb_cmd_checkm2_native(ac - 1, av + 1);
 #ifdef RABBITBIN_ENABLE_MAP
     if (sub == "bwa")     return rb_cmd_bwa(ac - 1, av + 1);
     if (sub == "sortbam") return rb_cmd_sortbam(ac - 1, av + 1);
@@ -3813,6 +3817,7 @@ int main(int ac, char *av[]) {
            << "  bin     Binning from FASTA and coordinate-sorted BAMs\n"
            << "  depth   BAM/CRAM -> MetaBAT/JGI depth TSV (supports --long-read, --reference)\n"
            << "  qc      Score a binning by SCG completeness/contamination (no gold standard)\n"
+           << "  checkm2 Predict bin quality with CheckM2 1.1.0 models (alias: --checkm2)\n"
            << "  amber   Fast AMBER-compatible genome-binning evaluation (HQ/MQ/LQ)\n"
 #ifdef RABBITBIN_ENABLE_MAP
            << "  map     reads -> sorted+indexed BAM in one pass (align|sort|index fused)\n"

@@ -39,7 +39,7 @@ endif()
 # RabbitBin: sketch-based metagenome binning.
 # Binning computes dual depths from BAM. The
 # standalone rabbit_depth binary also exposes the depth table writer.
-set(RABBITBIN_SRC rabbitbin.cpp probmh.cpp)
+set(RABBITBIN_SRC rabbitbin.cpp probmh.cpp rb_checkm2.cpp)
 list(APPEND RABBITBIN_SRC rabbit_depth.cpp)
 if(RABBITBIN_USE_VENDORED_BAM)
   list(APPEND RABBITBIN_SRC ${RABBITBAM_SRC})
@@ -105,6 +105,14 @@ if(RABBITBIN_ENABLE_MAP AND HTSlib_FOUND)
 endif()
 
 add_executable(rabbitbin ${RABBITBIN_SRC})
+# Use the same executable-relative driver path in the build and install trees.
+# Only the checkm2 subcommand launches Python. The optional optimized tools are
+# built separately by scripts/build_checkm2_helpers.py.
+set(checkm2_driver "${PROJECT_SOURCE_DIR}/scripts/rabbitbin_checkm2.py")
+configure_file("${checkm2_driver}" "${CMAKE_BINARY_DIR}/share/rabbitbin/rabbitbin_checkm2.py" COPYONLY)
+install(FILES "${checkm2_driver}" DESTINATION share/rabbitbin)
+install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/checkm2_helpers/"
+        DESTINATION libexec/rabbitbin/checkm2 OPTIONAL USE_SOURCE_PERMISSIONS)
 if(NOT NO_TESTING)
   target_compile_definitions(rabbitbin PRIVATE RB_TEST_HOOKS)
 endif()

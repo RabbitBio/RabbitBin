@@ -10,6 +10,7 @@ The [pipeline description](pipeline.md) covers the graph and marker rules.
 | `rabbitbin bin`    | Bin contigs into genomes (the main pipeline) |
 | `rabbitbin depth`  | Turn sorted BAM(s)/CRAM into a MetaBAT/JGI depth TSV |
 | `rabbitbin qc`     | Score a binning by SCG completeness/contamination (no gold standard) |
+| [`rabbitbin checkm2`](checkm2.md) | Predict completeness and contamination using CheckM2 1.1.0 models |
 | `rabbitbin amber`  | Fast, multithreaded AMBER-compatible binning evaluation |
 
 Use `rabbitbin bin -a contigs.fa --bam sample.bam -o out` for a single BAM.

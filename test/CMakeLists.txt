@@ -22,6 +22,12 @@ add_test(NAME test_bam_aux COMMAND test_bam_aux)
 
 find_package(Python3 3.6 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+  add_test(NAME rabbitbin_checkm2_help
+           COMMAND rabbitbin --checkm2 --python=${Python3_EXECUTABLE} --help)
+  set_tests_properties(rabbitbin_checkm2_help PROPERTIES PASS_REGULAR_EXPRESSION "diamond-jobs")
+  add_test(NAME rabbitbin_checkm2_features
+           COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/checkm2_features_test.py"
+                   $<TARGET_FILE:rabbitbin>)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME test_cpu_affinity COMMAND ${Python3_EXECUTABLE}
              ${CMAKE_CURRENT_SOURCE_DIR}/test_cpu_affinity.py $<TARGET_FILE:rabbitbin>)
@@ -61,6 +67,17 @@ if(Python3_Interpreter_FOUND)
                    ${CMAKE_BINARY_DIR}/test-wrapper-paths)
 else()
   message(STATUS "Python 3.6+ unavailable; Python integration tests not registered")
+endif()
+
+set(RABBITBIN_CHECKM2_TEST_PYTHON "" CACHE FILEPATH
+    "CheckM2 1.1.0 environment Python for optional compatibility tests")
+if(RABBITBIN_CHECKM2_TEST_PYTHON)
+  foreach(suite cli native)
+    add_test(NAME rabbitbin_checkm2_${suite}
+             COMMAND "${RABBITBIN_CHECKM2_TEST_PYTHON}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/checkm2_${suite}_test.py"
+                     $<TARGET_FILE:rabbitbin>)
+  endforeach()
 endif()
 
 file(MAKE_DIRECTORY  ${CMAKE_BINARY_DIR}/test-each)

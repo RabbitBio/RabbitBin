@@ -1,0 +1,116 @@
+--- a/dprog.c
++++ b/dprog.c
+@@ -19,6 +19,7 @@
+ *******************************************************************************/
+ 
+ #include "dprog.h"
++#include "prodigal_predecessors.h"
+ 
+ /*******************************************************************************
+   Basic dynamic programming routine for predicting genes.  The 'flag' variable
+@@ -33,6 +34,8 @@
+   double max_sc = -1.0;
+ 
+   if(nn == 0) return -1;
++  struct rb_predecessors *blocks = nn >= 48 ? calloc(((size_t)nn+63)/64, sizeof(*blocks)) : NULL;
++  double far_delta = flag == 0 ? 0.0 : -(0.15 * tinf->st_wt);
+   for(i = 0; i < nn; i++) {
+     nod[i].score = 0;
+     nod[i].traceb = -1;
+@@ -51,10 +54,13 @@
+       while(min >= 0 && nod[i].ndx != nod[i].stop_val) min--;
+     if(min < MAX_NODE_DIST) min = 0;
+     else min = min-MAX_NODE_DIST;
+-    for(j = min; j < i; j++) {
+-      score_connection(nod, j, i, tinf, flag);
+-    }
++    if (blocks) {
++      rb_score_predecessors(nod, min, i, tinf, flag, blocks);
++      rb_insert(&blocks[i/64], &nod[i], i, far_delta);
++    } else
++      for (j = min; j < i; ++j) score_connection(nod, j, i, tinf, flag);
+   }
++  free(blocks);
+   for(i = nn-1; i >= 0; i--) {
+     if(nod[i].strand == 1 && nod[i].type != STOP) continue;
+     if(nod[i].strand == -1 && nod[i].type == STOP) continue;
+--- a/node.c
++++ b/node.c
+@@ -19,6 +19,7 @@
+ *******************************************************************************/
+ 
+ #include "node.h"
++#include "prodigal_motifs.h"
+ 
+ /*******************************************************************************
+   Adds nodes to the node list.  Genes must be >=90bp in length, unless they
+@@ -701,6 +702,8 @@
+                *nod, int nn, struct _training *tinf) {
+   int i, j;
+   int cur_sc[2];
++  static _Thread_local struct rb_motif_table motifs;
++  rb_motif_weights(&motifs, tinf->rbs_wt);
+ 
+   /* Scan all starts looking for RBS's */
+   for(i = 0; i < nn; i++) {
+@@ -710,8 +713,7 @@
+     if(nod[i].strand == 1) {
+       for(j = nod[i].ndx - 20; j <= nod[i].ndx - 6; j++) {
+         if(j < 0) continue;
+-        cur_sc[0] = shine_dalgarno_exact(seq, j, nod[i].ndx, tinf->rbs_wt);
+-        cur_sc[1] = shine_dalgarno_mm(seq, j, nod[i].ndx, tinf->rbs_wt);
++        rb_motif_scores(&motifs, seq, j, nod[i].ndx, tinf->rbs_wt, cur_sc);
+         if(cur_sc[0] > nod[i].rbs[0]) nod[i].rbs[0] = cur_sc[0];
+         if(cur_sc[1] > nod[i].rbs[1]) nod[i].rbs[1] = cur_sc[1];
+       }
+@@ -719,10 +721,7 @@
+     else if(nod[i].strand == -1) {
+       for(j = slen - nod[i].ndx - 21; j <= slen - nod[i].ndx - 7; j++) {
+         if(j > slen-1) continue;
+-        cur_sc[0] = shine_dalgarno_exact(rseq, j, slen-1-nod[i].ndx,
+-                                         tinf->rbs_wt);
+-        cur_sc[1] = shine_dalgarno_mm(rseq, j, slen-1-nod[i].ndx,
+-                                      tinf->rbs_wt);
++        rb_motif_scores(&motifs, rseq, j, slen-1-nod[i].ndx, tinf->rbs_wt, cur_sc);
+         if(cur_sc[0] > nod[i].rbs[0]) nod[i].rbs[0] = cur_sc[0];
+         if(cur_sc[1] > nod[i].rbs[1]) nod[i].rbs[1] = cur_sc[1];
+       }
+--- a/sequence.c
++++ b/sequence.c
+@@ -286,6 +286,10 @@
+ }
+ 
+ int is_stop(unsigned char *seq, int n, struct _training *tinf) {
++  if (n >= 0 && (tinf->trans_table == 4 || tinf->trans_table == 11)) {
++    int codon = mer_ndx(3, seq, n);
++    return codon == 3 || codon == 19 || (codon == 7 && tinf->trans_table == 11);
++  }
+ 
+   /* TAG */
+   if(is_t(seq, n) == 1 && is_a(seq, n+1) == 1 && is_g(seq, n+2) == 1) {
+@@ -327,6 +331,10 @@
+ }
+ 
+ int is_start(unsigned char *seq, int n, struct _training *tinf) {
++  if (n >= 0 && (tinf->trans_table == 4 || tinf->trans_table == 11)) {
++    int codon = mer_ndx(3, seq, n);
++    return codon == 28 || codon == 29 || codon == 31;
++  }
+ 
+   /* ATG */
+   if(is_a(seq, n) == 1 && is_t(seq, n+1) == 1 && is_g(seq, n+2) == 1) return 1;
+@@ -606,6 +614,14 @@
+ /* Converts a word of size len to a number */
+ int mer_ndx(int len, unsigned char *seq, int pos) {
+   int i, ndx = 0;
++  if (pos >= 0 && len >= 1 && len <= 6) {
++    unsigned offset = 2u * (pos & 3), end = offset + 2u * len;
++    const unsigned char *p = seq + (pos >> 2);
++    unsigned packed = p[0];
++    if (end > 8) packed |= (unsigned)p[1] << 8;
++    if (end > 16) packed |= (unsigned)p[2] << 16;
++    return (packed >> offset) & ((1u << (2*len)) - 1);
++  }
+   for(i = 0; i < 2*len; i++) ndx |= (test(seq, pos*2+i)<<i);
+   return ndx;
+ }
