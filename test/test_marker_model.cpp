@@ -151,12 +151,26 @@ static void check_block_boundaries() {
   check_partition("cross-block merge", x, split, 5000, expected);
 }
 
+static void check_radius_rounding() {
+  // The first two rows give centre 1 and scale 2 / (1 + 2500/4244).
+  // For the outer query direct division rounds just above 1, while
+  // multiplication by a rounded reciprocal would round down to 1.
+  const float outside = 3.2437472f;
+  const std::string names[] = {"a", "b", "inside", "outside"};
+  const DepthFeatures depth{2, {names, nullptr, 4}, {2500, 4244, 2500, 2500},
+                            {0, 0, 2, 0, std::nextafter(outside, 0.f), 0, outside, 0}};
+  for (int workers : {1, 4})
+    if (refine_partition(depth, {0, 0, -1, -1}, 6744, workers) != Labels{0, 0, 0, -1})
+      throw std::runtime_error("recruitment radius rounding");
+}
+
 int main() {
   check_ungapped_match_bits();
   check_shared_workers();
   check_depth();
   check_scale_and_markers();
   check_block_boundaries();
+  check_radius_rounding();
   check_partition("empty", {}, {}, 0, {});
   check_partition("no seeds", {1, 2}, {-1, -1}, 0, {-1, -1});
   check_partition("no core", {0, 0}, {0, 1}, 5001, {-1, -1});

@@ -2,11 +2,14 @@
 
 [Back to the README](../README.md)
 
-Set `RB_TIMING=1` to report wall-clock phase timestamps and
-`RB_GRAPH_PROF=1` to count candidate pairs, exact early exits and heap updates.
-`RB_DEPTH_PROF=1` reports depth preparation, scanning and matrix merge phases.
-FASTA/sketch construction overlaps in-process BAM depth calculation; these
-times must not be added when computing the total runtime.
+Measure wall-clock time and peak memory for the whole process, for example
+with `/usr/bin/time -v rabbitbin bin ...` on Linux. Record the thread count
+and input and marker cache state. FASTA parsing, sketch construction, BAM
+processing and marker extraction can overlap.
+
+Build with `-DNO_TESTING=OFF` and run `ctest --test-dir build` for the
+edge and depth regression checks. Only the uninstalled test driver exports
+the internal edge scores and depth matrices used by these tests.
 
 The fused graph's portable abundance filter batches dot products over a
 transposed copy of the rank vectors. It rejects a pair only outside a

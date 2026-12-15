@@ -113,8 +113,9 @@ For a separate-version BAM comparison:
 
 ```bash
 python3 test/test_bam_depth_equivalence.py \
-    build/src/rabbitbin build/depth-comparison samtools /path/to/old/rabbitbin
+    build/src/rabbitbin_test_driver build/depth-comparison samtools /path/to/old/test-driver
 ```
 
-Enable phase reporting with `RB_TIMING=1 RB_DEPTH_PROF=1`; use a fixed seed and
-record cache state, physical input bytes and thread count for timing comparisons.
+Both comparison binaries must support the test matrix export. Use the
+installed CLI for timing comparisons. Fix the seed and record cache state,
+physical input bytes and thread count.

@@ -2,7 +2,6 @@
 
 #include <cassert>
 #include <charconv>
-#include <chrono>
 #include <climits>
 #include <condition_variable>
 #include <cstdio>
@@ -478,18 +477,6 @@ struct DepthShard {
   int      bgzfThreads = 0;
 };
 
-// Optional per-shard diagnostics for the fused BAM path.  A profile object is
-// owned by exactly one OpenMP iteration, so the hot read loop only performs
-// thread-local increments and never adds profiling atomics or locks.
-struct DepthShardProfile {
-  double openSeekMs = 0.0;
-  double scanMs = 0.0;
-  uint64_t records = 0;
-  uint64_t accepted = 0;
-  bool openOk = false;
-  bool seekOk = false;
-};
-
 // ── SNV pileup helpers (feature #5) ─────────────────────────────────────────
 // Accumulate one already-filtered read's aligned bases into a per-position
 // 4-allele counter (A,C,G,T at index 0..3) for the current contig.  Walks the
@@ -622,21 +609,11 @@ static void process_depth_shard(const DepthShard &sh,
                                 std::vector<SnvSite> *snvSitesBam = nullptr,
                                 int snvMaxSites = 0,
                                 const int32_t *tid2compact = nullptr,
-                                CountType *contigDepthsU = nullptr, int dualQ = 0,
-                                DepthShardProfile *profile = nullptr) {
-  using ProfileClock = std::chrono::steady_clock;
-  const auto openStart = profile ? ProfileClock::now()
-                                 : ProfileClock::time_point{};
+                                CountType *contigDepthsU = nullptr, int dualQ = 0) {
   if (!sh.hasData)
     return;
   htsFile *fp = open_depth_bam(bamPath);
-  if (!fp) {
-    if (profile)
-      profile->openSeekMs = std::chrono::duration<double, std::milli>(
-          ProfileClock::now() - openStart).count();
-    return;
-  }
-  if (profile) profile->openOk = true;
+  if (!fp) return;
   BGZF *bgzf = fp->fp.bgzf;
   // BAM-only route A: parallel-decompress this whole-file shard. Decode is the
   // bottleneck; record parsing below stays serial, so per-contig depth is
@@ -644,19 +621,9 @@ static void process_depth_shard(const DepthShard &sh,
   if (sh.bgzfThreads > 0)
     bgzf_mt(bgzf, sh.bgzfThreads, 256);
   if (bgzf_seek(bgzf, (int64_t)sh.startVoff, SEEK_SET) < 0) {
-    if (profile)
-      profile->openSeekMs = std::chrono::duration<double, std::milli>(
-          ProfileClock::now() - openStart).count();
     hts_close(fp);
     return;
   }
-  if (profile) {
-    profile->seekOk = true;
-    profile->openSeekMs = std::chrono::duration<double, std::milli>(
-        ProfileClock::now() - openStart).count();
-  }
-  const auto scanStart = profile ? ProfileClock::now()
-                                 : ProfileClock::time_point{};
   bam1_t *b = bam_init1();
   DepthCounts none{};
   const int32_t n_targets = header->n_targets;
@@ -676,7 +643,6 @@ static void process_depth_shard(const DepthShard &sh,
   };
 
   while (bam_read1(bgzf, b) >= 0) {
-    if (profile) ++profile->records;
     int32_t tid = b->core.tid;
     // Coordinate-sorted BAMs place records without a reference/position
     // (tid == -1) after every mapped record. Depth and SNV ignore those
@@ -721,7 +687,6 @@ static void process_depth_shard(const DepthShard &sh,
     CountType ov =
         caldepth(b, none, header->target_len[tid], NULL, edge, &rs, &alignEnd);
     if (rs.isValid() && rs.getPctId() >= percentIdentity) {
-      if (profile) ++profile->accepted;
       // Compact mode (tid2compact != null): write to the dense index of kept
       // contigs (len >= minContigLength), skipping filtered ones — shrinks the
       // per-bam depth array from n_targets to n_kept (huge with millions of tiny
@@ -739,9 +704,6 @@ static void process_depth_shard(const DepthShard &sh,
         snv_accumulate_read(b, snvCnt.data(), snvCurLen, snvMinBaseQ);
     }
   }
-  if (profile)
-    profile->scanMs = std::chrono::duration<double, std::milli>(
-        ProfileClock::now() - scanStart).count();
   snvFlush();   // finalize the last contig of this shard
   bam_destroy1(b);
   hts_close(fp);
@@ -1213,23 +1175,6 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
                                     bool intraDepthVariance, int numThreads,
                                     SnvResult *snv, DepthMatrixOut *outCols,
                                     int minMapQualArg, int dualMapQual) {
-  using DepthProfileClock = std::chrono::steady_clock;
-  const bool depthProfileOn = getenv("RB_DEPTH_PROF") != nullptr;
-  const auto depthProfileStart = depthProfileOn ? DepthProfileClock::now()
-                                                : DepthProfileClock::time_point{};
-  auto depthProfileLast = depthProfileStart;
-  auto depthProfileMark = [&](const char *stage) {
-    if (!depthProfileOn) return;
-    const auto now = DepthProfileClock::now();
-    const double deltaMs = std::chrono::duration<double, std::milli>(
-                               now - depthProfileLast).count();
-    const double totalMs = std::chrono::duration<double, std::milli>(
-                               now - depthProfileStart).count();
-    fprintf(stderr,
-            "[RB_DEPTH_PROF] stage=%s delta_ms=%.1f total_ms=%.1f\n",
-            stage, deltaMs, totalMs);
-    depthProfileLast = now;
-  };
   const int num_bams = (int)bamFilePaths.size();
   if (num_bams < 1)
     throw std::runtime_error("compute_depth_tsv_inmem: no BAM files");
@@ -1300,7 +1245,6 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
       throw std::runtime_error("compute_depth_tsv_inmem: invalid reference length");
     contigLengthPass[i] = ((int)header->target_len[i] >= minContigLength);
   }
-  depthProfileMark("header_and_filter");
 
   const char *b2env = getenv("RABBIT_DEPTH_B2");
   const bool useB2 = (snv == nullptr) && (!b2env || atoi(b2env) != 0);
@@ -1378,12 +1322,6 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
             "(%d BAMs, %zu shards, ~%d/BAM)\n",
             num_bams, b2shards.size(), sper);
   }
-  if (depthProfileOn)
-    fprintf(stderr,
-            "[RB_DEPTH_PROF] bam_only=1 shards=%zu shards_per_bam_target=%d "
-            "shard_mult=%.3f\n",
-            shards.size() + b2shards.size(), shards_per_bam, shard_mult);
-  depthProfileMark("bam_only_shard_prep");
 
   // Compact-index mode: when emitting the structured matrix without SNV, keep
   // depth only for contigs that pass the length filter (the only ones ever
@@ -1459,16 +1397,6 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
       snv->sites.assign((size_t)num_bams * header->n_targets,
                         std::vector<SnvSite>{});
   }
-  if (depthProfileOn)
-    fprintf(stderr,
-            "[RB_DEPTH_PROF] depth_rows=%d kept_rows=%d samples=%d compact=%d "
-            "dual=%d\n",
-            header->n_targets, depthN, num_bams, compactMode ? 1 : 0,
-            dualOn ? 1 : 0);
-  depthProfileMark("depth_storage_alloc");
-
-  std::vector<DepthShardProfile> shardProfile(
-      depthProfileOn ? shards.size() : 0);
   omp_set_num_threads(g_full_threads);
 #pragma omp parallel for schedule(dynamic, 1)
   for (int s = 0; s < (int)shards.size(); s++) {
@@ -1485,49 +1413,8 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
                         snvOn ? snv->minAf : 0.05,
                         snvOn ? snv->minBaseQ : 0, snvSitesBam,
                         snvSitesOn ? snv->maxSites : 0, t2c,
-                        dualOn ? bamContigDepthsU[bi].get() : nullptr, dualMapQual,
-                        depthProfileOn ? &shardProfile[s] : nullptr);
+                        dualOn ? bamContigDepthsU[bi].get() : nullptr, dualMapQual);
   }
-  if (depthProfileOn) {
-    double openSeekMs = 0.0, scanMs = 0.0, maxScanMs = 0.0;
-    uint64_t records = 0, accepted = 0;
-    size_t openOk = 0, seekOk = 0;
-    for (const auto &p : shardProfile) {
-      openSeekMs += p.openSeekMs;
-      scanMs += p.scanMs;
-      maxScanMs = std::max(maxScanMs, p.scanMs);
-      records += p.records;
-      accepted += p.accepted;
-      openOk += p.openOk ? 1 : 0;
-      seekOk += p.seekOk ? 1 : 0;
-    }
-    fprintf(stderr,
-            "[RB_DEPTH_PROF] shard_scan shards=%zu open_ok=%zu seek_ok=%zu "
-            "records=%llu accepted=%llu worker_open_seek_ms=%.1f "
-            "worker_scan_ms=%.1f max_shard_scan_ms=%.1f\n",
-            shardProfile.size(), openOk, seekOk,
-            (unsigned long long)records, (unsigned long long)accepted,
-            openSeekMs, scanMs, maxScanMs);
-    std::vector<size_t> slowShard(shardProfile.size());
-    for (size_t i = 0; i < slowShard.size(); ++i) slowShard[i] = i;
-    const size_t nSlow = std::min((size_t)8, slowShard.size());
-    std::partial_sort(
-        slowShard.begin(), slowShard.begin() + nSlow, slowShard.end(),
-        [&](size_t a, size_t b) {
-          return shardProfile[a].scanMs > shardProfile[b].scanMs;
-        });
-    for (size_t rank = 0; rank < nSlow; ++rank) {
-      const size_t s = slowShard[rank];
-      const DepthShard &sh = shards[s];
-      const DepthShardProfile &p = shardProfile[s];
-      fprintf(stderr,
-              "[RB_DEPTH_PROF] slow_shard rank=%zu shard=%zu bam=%d lo=%d hi=%d "
-              "records=%llu scan_ms=%.1f open_seek_ms=%.1f\n",
-              rank + 1, s, sh.bamIdx, sh.lo, sh.hi,
-              (unsigned long long)p.records, p.scanMs, p.openSeekMs);
-    }
-  }
-  depthProfileMark("bam_whole_file_scan");
 
   // Route B2: write exclusively owned interior contigs directly into each
   // BAM's dense depth column; keep only shard-boundary sums for the merge.
@@ -1650,7 +1537,6 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
         throw std::runtime_error("fragment depth whole-file fallback failed");
     }
   }
-  if (!b2shards.empty()) depthProfileMark("bam_byte_range_scan_and_merge");
   if (intraDepthVariance) {
 #pragma omp parallel for schedule(static)
     for (int bi = 0; bi < num_bams; bi++) {
@@ -1665,7 +1551,6 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
         vars[t].variance = 0.0f;
       }
     }
-    depthProfileMark("variance_fill");
   }
 
   // Structured (means-only) output: skip the TSV format+parse round-trip for the
@@ -1723,7 +1608,6 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
         }
       }
     }
-    depthProfileMark("matrix_materialize");
     if (fragmentsOn) {
       const std::string prefix = outCols->fragment_output_prefix;
       std::ofstream nodes(prefix + ".depth.nodes.tsv");
@@ -1743,23 +1627,7 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
                    fragmentMeans.size() * sizeof(float));
       nodes.flush(); samples.flush(); binary.flush();
       if (!nodes || !samples || !binary) throw std::runtime_error("fragment depth write failed");
-      depthProfileMark("fragment_depth_output");
     }
-#ifdef RB_TEST_HOOKS
-    // Compare the structured matrix across shard counts in regression tests.
-    if (const char *dp = getenv("RABBIT_FUSE_DUMP_DEPTH")) {
-      std::ofstream f(dp);
-      f.precision(9);
-      for (size_t i = 0; i < outCols->names.size(); ++i) {
-        f << outCols->names[i] << '\t' << outCols->lens[i];
-        const float *mv = outCols->row(i);
-        for (size_t j = 0; j < outCols->num_samples; ++j)
-          f << '\t' << mv[j];
-        f << '\n';
-      }
-    }
-#endif
-    depthProfileMark("structured_output_done");
     return std::string();
   }
 
@@ -1770,7 +1638,6 @@ std::string compute_depth_tsv_inmem(const StringVector &bamFilePaths,
                   minContigDepth, includeEdgeBases,
                   std::min(maxEdgeBases, minAvgRead / 3));
   std::string tsv = out.str();
-  depthProfileMark("tsv_materialize");
   return tsv;
 }
 

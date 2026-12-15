@@ -113,9 +113,6 @@ configure_file("${checkm2_driver}" "${CMAKE_BINARY_DIR}/share/rabbitbin/rabbitbi
 install(FILES "${checkm2_driver}" DESTINATION share/rabbitbin)
 install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/checkm2_helpers/"
         DESTINATION libexec/rabbitbin/checkm2 OPTIONAL USE_SOURCE_PERMISSIONS)
-if(NOT NO_TESTING)
-  target_compile_definitions(rabbitbin PRIVATE RB_TEST_HOOKS)
-endif()
 # Keep a portable binary. Compile the existing vector kernels separately
 # only when the compiler can isolate them and check support at runtime.
 include(CheckCXXSourceCompiles)
@@ -303,3 +300,20 @@ if(DEFINED RABBITBIN_ENABLE_MARKER AND NOT RABBITBIN_ENABLE_MARKER)
   message(FATAL_ERROR "RabbitBin bin requires native marker support. Remove -DRABBITBIN_ENABLE_MARKER=OFF.")
 endif()
 add_subdirectory(marker)
+
+# Only the integration test driver can export intermediate edges and depths.
+# Never enable these probes in the installed CLI, even in a test build.
+if(NOT NO_TESTING)
+  add_executable(rabbitbin_test_driver rabbitbin.cpp rabbit_depth.cpp probmh.cpp
+                 rb_checkm2.cpp ${RABBITBAM_SRC})
+  target_compile_definitions(rabbitbin_test_driver PRIVATE
+    RB_TEST_HOOKS RABBITBIN_FUSE RABBIT_DEPTH_NO_MAIN
+    $<$<BOOL:${RABBITBIN_USE_VENDORED_BAM}>:USE_RABBITBAM>
+    $<$<BOOL:${RB_GRAPH_DISPATCH}>:RB_GRAPH_DISPATCH>)
+  target_include_directories(rabbitbin_test_driver PRIVATE $<TARGET_PROPERTY:rabbitbin,INCLUDE_DIRECTORIES>)
+  target_compile_options(rabbitbin_test_driver PRIVATE $<TARGET_PROPERTY:rabbitbin,COMPILE_OPTIONS>)
+  target_link_options(rabbitbin_test_driver PRIVATE $<TARGET_PROPERTY:rabbitbin,LINK_OPTIONS>)
+  target_link_libraries(rabbitbin_test_driver PRIVATE rb_marker RabbitBin_VERSION_LIB
+    OpenMP::OpenMP_CXX ${HTSlib_LIBRARIES} ${ZLIB_LIBRARIES} ${LIBDEFLATE_LIBRARY}
+    ${Boost_LIBRARIES} ${EXTRALIBS})
+endif()

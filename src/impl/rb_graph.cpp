@@ -88,7 +88,7 @@ struct alignas(64) Rank8Block {
 // kept out of the giant OpenMP body so the compiler does not spill its state.
 // Writes j's whose exact correlation is clearly ≥ the threshold to `pass`, and
 // j's inside the ±band sliver (decided by the caller with unit_dot_f) to
-// `band`.  Returns the number of pruned lanes (profiling only).
+// `band`.
 struct Rank8Row {
   const Rank8Block *blk_base;     // r8_blk.data()
   const uint32_t *rowu;       // (r8+128) packed groups of contig i
@@ -100,16 +100,15 @@ struct Rank8Row {
 
 template <int G>
 RB_RANK8_TARGET
-static uint64_t rank8_row_filter(const Rank8Row &R, size_t j_begin,
-                                 size_t j_stop, uint32_t *__restrict__ pass,
-                                 size_t &npass, uint32_t *__restrict__ band,
-                                 size_t &nband) {
+static void rank8_row_filter(const Rank8Row &R, size_t j_begin,
+                             size_t j_stop, uint32_t *__restrict__ pass,
+                             size_t &npass, uint32_t *__restrict__ band,
+                             size_t &nband) {
   __m512i bc[G];
   for (int g = 0; g < G; ++g) bc[g] = _mm512_set1_epi32((int)R.rowu[g]);
   const __m512 v_lo = _mm512_set1_ps(R.lo);
   const __m512 v_hi = _mm512_set1_ps(R.hi);
   const __m512 v_ii = _mm512_set1_ps(R.invn_i);
-  uint64_t pruned = 0;
   npass = 0;
   nband = 0;
   const size_t b_begin = j_begin >> 4, b_end = (j_stop + 15u) >> 4;
@@ -138,12 +137,8 @@ static uint64_t rank8_row_filter(const Rank8Row &R, size_t j_begin,
         _mm512_mul_ps(_mm512_cvtepi32_ps(acc), _mm512_loadu_ps(R.invn + j0)),
         v_ii);
     const __mmask16 ge_lo = _mm512_mask_cmp_ps_mask(valid, rho, v_lo, _CMP_GE_OQ);
-    if (__builtin_expect(ge_lo == 0, 1)) {
-      pruned += (uint64_t)__builtin_popcount((unsigned)valid);
-      continue;
-    }
+    if (__builtin_expect(ge_lo == 0, 1)) continue;
     const __mmask16 ge_hi = _mm512_mask_cmp_ps_mask(ge_lo, rho, v_hi, _CMP_GE_OQ);
-    pruned += (uint64_t)__builtin_popcount((unsigned)(valid & ~ge_lo));
     __mmask16 p = ge_hi, q = (__mmask16)(ge_lo & ~ge_hi);
     while (p) {
       const unsigned l = (unsigned)__builtin_ctz((unsigned)p);
@@ -156,7 +151,6 @@ static uint64_t rank8_row_filter(const Rank8Row &R, size_t j_begin,
       band[nband++] = (uint32_t)(j0 + l);
     }
   }
-  return pruned;
 }
 
 struct Rank8Matches {
@@ -398,31 +392,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     rowsync[r].spin.store(0, std::memory_order_relaxed);
   }
 
-  // Optional hot-loop diagnostics.  Counters are strictly thread-local inside
-  // the parallel region; enabling RB_GRAPH_PROF therefore avoids introducing
-  // the very atomics/locks that this profile is intended to measure.
-  struct alignas(64) GraphPassProfile {
-    uint64_t tiles = 0;
-    uint64_t geometricPairs = 0;
-    uint64_t similarityPairs = 0;
-    uint64_t upperBoundPruned = 0;
-    uint64_t q8Pruned = 0;
-    uint64_t q8FloatChecked = 0;
-    uint64_t q8FloatRejected = 0;
-    uint64_t partialThenFull = 0, byteFull = 0;
-    uint64_t graphSimCalls = 0;
-    uint64_t rowUpdateCalls = 0;
-    uint64_t similarityRejects = 0;
-    uint64_t keyRejects = 0;
-    uint64_t lockAcquires = 0;
-    uint64_t lockContentions = 0;
-    uint64_t heapPushes = 0;
-    uint64_t heapReplacements = 0;
-    uint64_t eeStop[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // early exits per checkpoint
-  };
-  const bool graphProfileOn = getenv("RB_GRAPH_PROF") != nullptr;
-  std::vector<GraphPassProfile> graphProfile(numThreads);
-
   // Tile size: keep one tile-pair's *j-block* resident in a core's L2.  The loop
   // structure is `for i in i-tile: screen j-tile; process survivors`, so the data
   // reused across the whole i-loop is the j-tile's winner rows (and, on the
@@ -534,10 +503,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   verbose_message(
       "Fused graph (triangle): nobs=%zu I_TILE=%zu J_TILE=%zu tilepairs=%zu\n",
       nobs, I_TILE, J_TILE, tilepairs.size());
-
-  const bool rb_timing = (getenv("RB_TIMING") != nullptr);
-  std::chrono::steady_clock::time_point _t_pass0;
-  if (rb_timing) _t_pass0 = std::chrono::steady_clock::now();
 
   // Abundance-first filter on multi-sample inputs.
   // The default coverage weight is w = min(max(corr,0), Jcov), so a pair
@@ -841,7 +806,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   // tasks. Once the last such task finishes, every worker can take tiles.
   auto pass = [&](size_t tile) {
     const int tid = omp_get_thread_num();
-    GraphPassProfile &my_prof = graphProfile[tid];
 #ifdef RB_RANK8_TARGET
     auto &matches = scratch[tid].matches;
     auto &r8_merge = scratch[tid].merged;
@@ -865,7 +829,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     auto acquire_row = [&](RowSync &rs) {
       // ── acquire spinlock (test-and-test-and-set) ──
       if (rs.spin.exchange(1, std::memory_order_acquire)) {
-        if (graphProfileOn) ++my_prof.lockContentions;
         do {
         while (rs.spin.load(std::memory_order_relaxed))
 #if defined(__x86_64__) || defined(__i386__)
@@ -875,22 +838,14 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
 #endif
         } while (rs.spin.exchange(1, std::memory_order_acquire));
       }
-      if (graphProfileOn) ++my_prof.lockAcquires;
     };
 #ifdef RB_RANK8_TARGET
     auto offer_compact = [&](uint32_t r, uint32_t key) {
       auto &rs = rowsync[r];
-      if (graphProfileOn) ++my_prof.rowUpdateCalls;
       if (key <= rs.thresh_key.load(std::memory_order_relaxed)) {
-        if (graphProfileOn) ++my_prof.keyRejects;
         return;
       }
       acquire_row(rs);
-      if (graphProfileOn) {
-        if (rs.used < maxEdges) ++my_prof.heapPushes;
-        else if (key > rs.thresh_key.load(std::memory_order_relaxed))
-          ++my_prof.heapReplacements;
-      }
       // A concurrent update may have changed the root. offer() rechecks it.
       const uint32_t root = compact_top.offer(r, rs.used, key);
       if (root) rs.thresh_key.store(root, std::memory_order_relaxed);
@@ -903,19 +858,16 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     // case; the snapshot is refreshed only when the fast test does not reject.
     auto update_row = [&](size_t r, size_t other, StoredDistance sv,
                           float t_seen) {
-      if (graphProfileOn) ++my_prof.rowUpdateCalls;
       RowSync &rs = rowsync[r];
       // Common case: similarity strictly below the kept threshold — rejected with
       // one float compare, identical cost to the original sv-only fast path.
       if (sv < t_seen || sv < rs.thresh_sv.load(std::memory_order_relaxed)) {
-        if (graphProfileOn) ++my_prof.similarityRejects;
         return;
       }
       // Near/at threshold (rare): resolve the deterministic equal-similarity
       // smaller-id-wins tie-break lock-free via the packed key.
       const uint64_t ck = Edge32::pack(sv, (uint32_t)other);
       if (ck <= rs.thresh_key.load(std::memory_order_relaxed)) {
-        if (graphProfileOn) ++my_prof.keyRejects;
         return;
       }
       acquire_row(rs);
@@ -923,18 +875,15 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       const Edge32 cand{ck};
       if (h.size() < (size_t)maxEdges) {
         h.push(cand, (size_t)maxEdges);
-        if (graphProfileOn) ++my_prof.heapPushes;
         if (h.size() == (size_t)maxEdges) store_thresh(rs, h.top());
       } else if (cmp_edge(cand, h.top())) {  // cand kept-preferred over weakest
         h.replace_top(cand);
-        if (graphProfileOn) ++my_prof.heapReplacements;
         store_thresh(rs, h.top());
       }
       rs.spin.store(0, std::memory_order_release);  // release spinlock
     };
 
     auto process_pair = [&](size_t i, size_t j) {
-      if (graphProfileOn) ++my_prof.similarityPairs;
       StoredDistance sv;
       float t_i = std::numeric_limits<float>::lowest();
       float t_j = std::numeric_limits<float>::lowest();
@@ -942,7 +891,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
         // Partial winner match → exact upper bound on sv; prune if it cannot
         // beat either endpoint's heap threshold.  Result is bit-identical to
         // graph_sim(i,j) on the non-pruned path (same total match count).
-        uint32_t cP, cFull;
+        uint32_t cFull;
         if (!packed.empty()) {
           const auto *a = packed.data() + i * blocks;
           const auto *b = packed.data() + j * blocks;
@@ -966,47 +915,32 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
           uint32_t c = pmh_match_count16(aw, bw, EE_P);
           uint32_t p = EE_P;
           if (bound_below(c, p)) {
-            if (graphProfileOn) { ++my_prof.upperBoundPruned; ++my_prof.eeStop[0]; }
             return;  // exact: unkeepable
           }
-          uint32_t stage = 1;
           while (p < g_pmh_m) {
             const uint32_t step = std::min<uint32_t>(EE_STEP, g_pmh_m - p);
             c += pmh_match_count16(aw + p, bw + p, step);
             p += step;
             if (p < g_pmh_m && bound_below(c, p)) {
-              if (graphProfileOn) {
-                ++my_prof.upperBoundPruned;
-                ++my_prof.eeStop[stage < 7 ? stage : 7];
-              }
               return;  // exact: unkeepable
             }
-            ++stage;
           }
-          cP = c;
           cFull = c;
-          (void)cP;
         } else {
           const uint32_t *aw = g_win_flat.data() + i * (size_t)g_pmh_m;
           const uint32_t *bw = g_win_flat.data() + j * (size_t)g_pmh_m;
-          cP = pmh_match_count(aw, bw, EE_P);
+          const uint32_t cP = pmh_match_count(aw, bw, EE_P);
           const StoredDistance up = pmh_count_scores[cP + (g_pmh_m - EE_P)];
           const float ti = rowsync[i].thresh_sv.load(std::memory_order_relaxed);
           const float tj = rowsync[j].thresh_sv.load(std::memory_order_relaxed);
           t_i = ti; t_j = tj;
           if (up < (ti < tj ? ti : tj)) {
-            if (graphProfileOn) ++my_prof.upperBoundPruned;
             return;  // exact: unkeepable
           }
           cFull = cP + pmh_match_count(aw + EE_P, bw + EE_P, g_pmh_m - EE_P);
         }
-        if (graphProfileOn) {
-          if (!packed.empty()) ++my_prof.byteFull;
-          else ++my_prof.partialThenFull;
-        }
         sv = pmh_count_scores[cFull];
       } else {
-        if (graphProfileOn) ++my_prof.graphSimCalls;
         sv = (StoredDistance)graph_sim(i, j);
       }
       // The emission pass discards non-positive edges. Such an edge
@@ -1021,7 +955,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       const size_t jj = tilepairs[p].second;
       const size_t i_stop = std::min(ii + I_TILE, nobs);
       const size_t j_stop = std::min(jj + J_TILE, nobs);
-      if (graphProfileOn) ++my_prof.tiles;
 #ifdef RB_RANK8_TARGET
       size_t batch_end = ii;
       const bool rectangular = jj % 16 == 0 && (j_stop - jj) % 32 == 0;
@@ -1032,8 +965,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
         // rows may have no work.
         const size_t j_begin = jj > i + 1 ? jj : i + 1;
         if (j_begin >= j_stop) continue;
-        if (graphProfileOn)
-          my_prof.geometricPairs += (uint64_t)(j_stop - j_begin);
 #ifdef RB_RANK8_TARGET
         if (use_rank8) {
           // Exact int8 Spearman screen for row i over [j_begin, j_stop):
@@ -1049,17 +980,10 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
           auto &r8_pass = row.pass;
           auto &r8_band = row.band;
           size_t npass = row.passed, nband = row.uncertain;
-          uint64_t pruned;
-          if (i < batch_end) {
-            pruned = j_stop - j_begin - npass - nband;
-          } else {
+          if (i >= batch_end) {
             const Rank8Row R{r8_blk.data(), r8_row_u8.data() + i * r8_G, r8_invn.data(),
                              r8_nzmask.data(), r8_invn[i], lo, hi, true};
-            pruned = r8_fn.single(R, j_begin, j_stop, r8_pass.data(), npass, r8_band.data(), nband);
-          }
-          if (graphProfileOn) {
-            my_prof.q8Pruned += pruned;
-            my_prof.q8FloatChecked += nband;
+            r8_fn.single(R, j_begin, j_stop, r8_pass.data(), npass, r8_band.data(), nband);
           }
           if (nband) {
             // Merge band survivors (rare) into the pass list, keeping j order.
@@ -1067,11 +991,8 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
             for (size_t q = 0; q < nband; ++q) {
               const size_t j = r8_band[q];
               const float c = unit_dot_f(abd_u + i * ABD_S, abd_u + j * ABD_S, ABD_S);
-              if (c < abd_corr_min_eps) {
-                if (graphProfileOn) ++my_prof.q8FloatRejected;
-              } else {
-                r8_band[kept++] = (uint32_t)j;
-              }
+              if (c < abd_corr_min_eps) continue;
+              r8_band[kept++] = (uint32_t)j;
             }
             if (kept) {
               std::vector<uint32_t> &m = r8_merge;
@@ -1107,10 +1028,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
             if (batch_count) {
               auto *counts = scratch[tid].counts.data();
               batch_count(packed.data() + i * blocks, packed.data(), r8_pass.data(), npass, counts);
-              if (graphProfileOn) {
-                my_prof.similarityPairs += npass;
-                my_prof.byteFull += npass;
-              }
               if (compact_top) {
                 for (size_t q = 0; q < npass; ++q) {
                   const uint32_t code = compact_top.prefix[counts[q] - padding];
@@ -1144,14 +1061,11 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
                 qi, abd_q8.data() + j * abd_q8_stride,
                 abd_q8_stride, abd_q8_sum[j]);
             if (qdot <= abd_q8_prune_max) {
-              if (graphProfileOn) ++my_prof.q8Pruned;
               continue;
             }
-            if (graphProfileOn) ++my_prof.q8FloatChecked;
             const float c = unit_dot_f(
                 abd_u + i * ABD_S, abd_u + j * ABD_S, ABD_S);
             if (c < abd_corr_min_eps) {
-              if (graphProfileOn) ++my_prof.q8FloatRejected;
               continue;
             }
             process_pair(i, j);
@@ -1229,82 +1143,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   } else {
 #pragma omp parallel num_threads(numThreads)
     { pass(0); }
-  }
-
-  if (graphProfileOn) {
-    GraphPassProfile total{};
-    uint64_t minPairs = std::numeric_limits<uint64_t>::max();
-    uint64_t maxPairs = 0;
-    for (const auto &p : graphProfile) {
-      total.tiles += p.tiles;
-      total.geometricPairs += p.geometricPairs;
-      total.similarityPairs += p.similarityPairs;
-      total.upperBoundPruned += p.upperBoundPruned;
-      total.q8Pruned += p.q8Pruned;
-      total.q8FloatChecked += p.q8FloatChecked;
-      total.q8FloatRejected += p.q8FloatRejected;
-      total.partialThenFull += p.partialThenFull;
-      total.byteFull += p.byteFull;
-      total.graphSimCalls += p.graphSimCalls;
-      total.rowUpdateCalls += p.rowUpdateCalls;
-      total.similarityRejects += p.similarityRejects;
-      total.keyRejects += p.keyRejects;
-      total.lockAcquires += p.lockAcquires;
-      total.lockContentions += p.lockContentions;
-      total.heapPushes += p.heapPushes;
-      total.heapReplacements += p.heapReplacements;
-      for (int s = 0; s < 8; ++s) total.eeStop[s] += p.eeStop[s];
-      if (p.geometricPairs != 0) {
-        minPairs = std::min(minPairs, p.geometricPairs);
-        maxPairs = std::max(maxPairs, p.geometricPairs);
-      }
-    }
-    if (minPairs == std::numeric_limits<uint64_t>::max()) minPairs = 0;
-    uint64_t nzPairs = total.geometricPairs;
-    fprintf(stderr,
-            "[RB_GRAPH_PROF] tiles=%llu geometric_pairs=%llu nz_pairs=%llu "
-            "similarity_pairs=%llu upper_pruned=%llu partial_full=%llu byte_full=%llu "
-            "graph_sim=%llu q8_pruned=%llu q8_float_checked=%llu "
-            "q8_float_rejected=%llu thread_pair_min=%llu thread_pair_max=%llu\n",
-            (unsigned long long)total.tiles,
-            (unsigned long long)total.geometricPairs,
-            (unsigned long long)nzPairs,
-            (unsigned long long)total.similarityPairs,
-            (unsigned long long)total.upperBoundPruned,
-            (unsigned long long)total.partialThenFull,
-            (unsigned long long)total.byteFull,
-            (unsigned long long)total.graphSimCalls,
-            (unsigned long long)total.q8Pruned,
-            (unsigned long long)total.q8FloatChecked,
-            (unsigned long long)total.q8FloatRejected,
-            (unsigned long long)minPairs,
-            (unsigned long long)maxPairs);
-    fprintf(stderr,
-            "[RB_GRAPH_PROF] row_updates=%llu sim_rejects=%llu key_rejects=%llu "
-            "lock_acquires=%llu lock_contentions=%llu heap_pushes=%llu "
-            "heap_replacements=%llu\n",
-            (unsigned long long)total.rowUpdateCalls,
-            (unsigned long long)total.similarityRejects,
-            (unsigned long long)total.keyRejects,
-            (unsigned long long)total.lockAcquires,
-            (unsigned long long)total.lockContentions,
-            (unsigned long long)total.heapPushes,
-            (unsigned long long)total.heapReplacements);
-    fprintf(stderr,
-            "[RB_GRAPH_PROF] pmh_early_exit@checkpoint: p=%u:%llu",
-            EE_P, (unsigned long long)total.eeStop[0]);
-    for (int s = 1; s < 8; ++s)
-      if (total.eeStop[s])
-        fprintf(stderr, " p=%u:%llu",
-                (unsigned)std::min<uint64_t>(EE_P + (uint64_t)s * EE_STEP, g_pmh_m),
-                (unsigned long long)total.eeStop[s]);
-    fprintf(stderr, " full=%llu\n", (unsigned long long)total.partialThenFull);
-  }
-
-  if (rb_timing) {
-    double ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - _t_pass0).count();
-    fprintf(stderr, "[RB_TIMING] fusedD pair-pass: %.1f ms\n", ms);
   }
 
   std::vector<WinnerBlock>().swap(packed);

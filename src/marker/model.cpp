@@ -21,12 +21,16 @@ void Bin::join(const Bin &other) {
   markers |= other.markers;
 }
 
+// The block search and the scalar recheck of joined centres must round
+// identically at the unit radius. Keep the division in each coordinate.
+static inline float scaled_square(float diff, float scale) {
+  return diff * diff / (2.f * scale);
+}
+
 float depth_distance(const float *x, const float *y, const vector<float> &scale) {
   float sum = 0;
-  for (size_t j = 0; j < scale.size(); ++j) {
-    const float diff = x[j] - y[j];
-    sum += diff * diff / (2.f * scale[j]);
-  }
+  for (size_t j = 0; j < scale.size(); ++j)
+    sum += scaled_square(x[j] - y[j], scale[j]);
   return sum / scale.size();
 }
 
@@ -106,39 +110,33 @@ class DepthBlocks {
 public:
   static constexpr int width = numeric_limits<uint32_t>::digits;
 
-  DepthBlocks(int n, const vector<float> &scale)
-      : count(n), d(scale.size()), columns(size_t((n + width - 1) / width) * d), lower(d) {
-    // The rounded reciprocal can lie above the true reciprocal. Stepping
-    // toward zero makes every product a lower bound on the original division.
-    for (int j = 0; j < d; ++j)
-      lower[j] = nextafter(1.f / (2.f * scale[j]), 0.f);
-  }
+  DepthBlocks(int n, const vector<float> &pooled)
+      : count(n), d(pooled.size()), columns(size_t((n + width - 1) / width) * d), scale(pooled) {}
 
   void set(int i, const float *x) {
     auto *block = columns.data() + size_t(i / width) * d;
     for (int j = 0; j < d; ++j) block[j][i % width] = x[j];
   }
 
-  // Only rule out distances strictly above the current bound. All survivors
-  // use depth_distance, including exact ties and the radius boundary.
+  // Return complete distances in input order, retaining ties at the boundary.
   template<class Visit>
   void visit(const float *x, int start, float limit, Visit candidate) const {
     const auto *block = columns.data() + size_t(start / width) * d;
     Column sum{};
     for (int j = 0; j < d; ++j) {
 #pragma omp simd
-      for (int b = 0; b < width; ++b) {
-        const float diff = x[j] - block[j][b];
-        sum[b] += diff * diff * lower[j];
-      }
+      for (int b = 0; b < width; ++b)
+        sum[b] += scaled_square(x[j] - block[j][b], scale[j]);
     }
     uint32_t mask = 0;
 #pragma omp simd reduction(|:mask)
-    for (int b = 0; b < width; ++b)
-      if (!(sum[b] / d > limit)) mask |= uint32_t(1) << b;
+    for (int b = 0; b < width; ++b) {
+      sum[b] /= d;
+      if (sum[b] <= limit) mask |= uint32_t(1) << b;
+    }
     while (mask) {
-      const int i = start + __builtin_ctz(mask);
-      if (i < count) candidate(i);
+      const int b = __builtin_ctz(mask);
+      if (start + b < count) candidate(start + b, sum[b]);
       mask &= mask - 1;
     }
   }
@@ -147,7 +145,7 @@ private:
   using Column = array<float, width>;
   int count, d;
   vector<Column> columns;
-  vector<float> lower;
+  const vector<float> &scale;
 };
 
 using Edge = tuple<float, int, int>;
@@ -178,10 +176,8 @@ vector<Edge> merge_edges(const vector<Bin> &bins, const vector<float> &scale, in
     for (int k = r * width; k < n; k += width) {
       for (int i = r * width; i < min(n, (r + 1) * width); ++i) {
         const auto *x = bins[i].mean.data();
-        index.visit(x, k, 1.f, [&](int j) {
-          if (j <= i) return;
-          const float d = depth_distance(x, bins[j].mean.data(), scale);
-          if (d <= 1 && (bins[i].markers & bins[j].markers).none())
+        index.visit(x, k, 1.f, [&](int j, float d) {
+          if (j > i && (bins[i].markers & bins[j].markers).none())
             rows[r].emplace_back(d, i, j);
         });
       }
@@ -245,8 +241,7 @@ void recruit(const DepthFeatures &m, Labels &labels, const Centers &cores,
     float best = numeric_limits<float>::infinity(), second = best;
     int winner = -1;
     for (int k = 0; k < int(cores.size()); k += DepthBlocks::width) {
-      index.visit(m.row(i), k, second, [&](int b) {
-        const float v = depth_distance(m.row(i), cores[b].data(), scale);
+      index.visit(m.row(i), k, second, [&](int b, float v) {
         if (v < best) {
           second = best;
           best = v;

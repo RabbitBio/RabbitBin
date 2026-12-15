@@ -161,20 +161,20 @@ all contigs remain unassigned. Recruitment runs once and keeps centres fixed.
 
 ### Exact batched search
 
-The search covers all centres. A block holds one centre per bit in a
-32-bit mask. The width affects storage and loop scheduling only. Each
-coordinate is processed in input order, with independent centres in
-parallel. For $a_j=2s_j$, the implementation rounds $1/a_j$ to a float
-and steps one representable value toward zero. Multiplying a nonnegative
-squared difference by this reciprocal bounds the corresponding rounded
-division from below. Summing in the same order and disabling fused
-multiply-add contraction preserves the bound.
+The shared distance is the squared Euclidean distance in coordinates
+$z_j(x)=x_j/\sqrt{2d\,s_j}$. In this space merging uses a unit radius
+and recruitment compares the two nearest centres.
 
-Skip a pair only when the lower bound exceeds the merge radius or the
-current runner-up distance. Recompute surviving distances with the original
-divisions. Visit candidates in increasing ID order for recruitment. For
-merging, sort disjoint key ranges in parallel using the full distance and
-ID key, then process joins sequentially.
+To preserve rounding at the radius and at ties, the implementation
+subtracts coordinates before scaling, divides each squared difference
+by $2s_j$ and averages in input order. It evaluates 32 independent
+centres together, one per mask bit. The block width does not limit the
+search. Each block passes its computed distances directly to the merge
+candidate list or the recruitment search, including equality at the bound.
+
+Recruitment visits centres in increasing ID order. Merging sorts the full
+distance and ID keys and processes joins sequentially. Each join rechecks
+the current roots because earlier joins can change both centres and markers.
 
 ## PMH representation validation
 

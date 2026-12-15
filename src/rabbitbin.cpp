@@ -19,6 +19,7 @@
 #include "phmap.h"
 #include "probmh.h"
 #include "rabbit_pmh_table.h"
+#include "impl/rb_distance.h"
 #include "impl/rb_winner_bytes.h"
 #include <queue>
 #ifdef __GLIBC__
@@ -573,36 +574,7 @@ static inline StoredDistance depth_graph_edge_score(size_t i, size_t j,
 }
 
 #ifdef RB_TEST_HOOKS
-// Edge regression tests inspect weights before the LPA clamp.
-static void dump_coverage_edge_scores(const Graph &g) {
-  if (num_depth_samples == 0) return;
-  const char *path = rb_getenv("RB_PAIR_DUMP");
-  if (!path || !*path) return;
-  FILE *f = fopen(path, "w");
-  if (!f) {
-    cerr << "[Warn] RB_PAIR_DUMP: cannot open " << path << "\n";
-    return;
-  }
-  fprintf(f, "name_i\tname_j\tsComp\tdterm\tok\trho\tJcov\tweight\tAmean\n");
-  for (size_t e = 0; e < g.from.size(); ++e) {
-    if (edge_is_gfa(g.sComp[e])) continue;
-    const size_t i = g.from[e], j = g.to[e];
-    if (i >= contig_names.size() || j >= contig_names.size()) continue;
-    bool ok = true;
-    const double undefined = std::numeric_limits<double>::quiet_NaN();
-    const double d = depth_edge_term(i, j, ok);
-    fprintf(f, "%s\t%s\t%.9g\t%.9g\t%d\t%.9g\t%.9g\t%.9g\t%.9g\n",
-            contig_names[i].c_str(), contig_names[j].c_str(),
-            (double)g.sComp[e], d, ok ? 1 : 0,
-            low_sample_coverage() ? undefined : depth_corr_fast(i, j),
-            cal_depth_wjac(i, j), (double)g.edgeScore[e],
-            low_sample_coverage() ? cal_depth_mean_ratio(i, j) : undefined);
-  }
-  fclose(f);
-  verbose_message("RB_PAIR_DUMP: wrote %zu candidate pairs to %s\n",
-                  g.from.size(), path);
-}
-
+#include "test/bin_probes.h"
 #endif
 
 static bool rb_use_win16() {
@@ -616,27 +588,6 @@ static inline void rb_release_scratch_pages() {
   // at those boundaries, never from an inner loop or from every worker.
   malloc_trim(0);
 #endif
-}
-
-// Env-gated coarse phase timer.
-static inline void rb_phase(const char *label) {
-  static const bool on = (getenv("RB_TIMING") != nullptr);
-  if (!on) return;
-  static std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-  double ms = std::chrono::duration<double, std::milli>(
-                  std::chrono::steady_clock::now() - t0).count();
-  long rss_mb = 0, hwm_mb = 0;
-  if (FILE *f = fopen("/proc/self/status", "r")) {
-    char ln[256];
-    while (fgets(ln, sizeof(ln), f)) {
-      long kb;
-      if (sscanf(ln, "VmRSS: %ld kB", &kb) == 1) rss_mb = kb / 1024;
-      else if (sscanf(ln, "VmHWM: %ld kB", &kb) == 1) hwm_mb = kb / 1024;
-    }
-    fclose(f);
-  }
-  fprintf(stderr, "[RB_TIMING] %-28s %8.1f ms   RSS=%ldMB peak=%ldMB\n",
-          label, ms, rss_mb, hwm_mb);
 }
 
 static inline uint32_t pmh_match_count(const uint32_t *__restrict__ a,
@@ -1256,7 +1207,6 @@ static bool parse_fasta_mmap_parallel(
 
   // Advise the kernel we'll scan sequentially.
   madvise(mptr, fsz, MADV_SEQUENTIAL);
-  rb_phase("  mmap done");
 
   const char *buf = static_cast<const char *>(mptr);
   // Retain the mapping for the whole run: single-line sequences are stored as
@@ -1526,7 +1476,6 @@ static bool parse_fasta_mmap_parallel(
     }
   });
 
-  rb_phase("  parallel parse loop done");
   // NOTE: do NOT munmap(mptr, fsz) — zero-copy seq views point into it.
 
   // ── 4. Parallel merge in file order ─────────────────────────────────────
@@ -1555,7 +1504,6 @@ static bool parse_fasta_mmap_parallel(
     std::vector<SketchRec>().swap(tl_large[t]);
     std::vector<ContigRec>().swap(tl_small[t]);
   });
-  rb_phase("  parse serial merge done");
   return true;
 }
 
@@ -1934,7 +1882,6 @@ static bool parse_fasta_stream_parallel(
   producer.join();
   for (auto &w : workers) w.join();
   fgz.close();
-  rb_phase("  streaming parallel parse loop done");
 
   // ── Merge per-block results in file (block id) order ────────────────────
   num_seqs_out = 0;
@@ -1949,7 +1896,6 @@ static bool parse_fasta_stream_parallel(
     for (auto &r : b.small) small_out.push_back(std::move(r));
     for (auto &r : b.tiny)  tiny_out.push_back(std::move(r));
   }
-  rb_phase("  streaming parse merge done");
   return true;
 }
 
@@ -2108,48 +2054,12 @@ static bool libdeflate_read_gz(const std::string& path,
   }
 }
 
-// Lightweight dependency-free KMeans (k-means++ init, Lloyd iterations, a few
-// restarts, best inertia). Features are small (n ≤ few hundred, dim = num_depth_samples,
-// k ≤ splitMaxK) so this is microseconds per bin.
-// X is a flat row-major n*d matrix.  It used to be a vector<vector<float>>, i.e.
-// one 80-byte heap block per contig scattered across memory, which put a pointer
-// chase in front of every distance evaluation and stopped the d-loop from
-// vectorising -- and this is the pipeline's second-hottest loop after BGZF
-// inflate.  The per-iteration scratch (centroid sums / counts) is hoisted out of
-// the Lloyd loop for the same reason: it used to be k+1 fresh allocations per
-// iteration, times 10 restarts, times every k in the sweep.  Arithmetic, RNG
-// draw order and convergence tests are untouched, so labels are bit-identical.
-// Squared Euclidean distance, the innermost operation of the whole split stage.
-// The obvious single-accumulator loop is a floating-point reduction, so without
-// -ffast-math the compiler must keep it strictly sequential: d dependent double
-// adds at ~4 cycles each, latency-bound and unvectorised. Four independent
-// partial sums break that chain and let the d-loop vectorise. This reassociates
-// the sum, so distances can differ from the sequential version in the last bit;
-// see RB_KM_STRICT below for the exact-order fallback.
-static const bool g_km_strict = getenv("RB_KM_STRICT") != nullptr;
-// Explicit AVX-512 double-accumulation is the production path after passing the
-// cross-dataset output/accuracy gate. RABBIT_KM_SCALAR restores the previous
-// four-accumulator scalar kernel; RB_KM_STRICT retains the still older exact-order
-// single accumulator and always takes precedence below.
-static const bool g_km_simd = getenv("RABBIT_KM_SCALAR") == nullptr;
-// A megabin is already one outer OpenMP iteration, so its independent K-means
-// restarts become tasks that idle outer workers can steal.  Seeding remains serial
-// in the established RNG order.  RABBIT_KM_NO_TASKS restores the serial restarts.
-static const bool g_km_tasks = getenv("RABBIT_KM_NO_TASKS") == nullptr;
-#include "impl/rb_distance.h"
-
 static inline double rb_sqdist(const float *a, const float *b, size_t d) {
-  if (__builtin_expect(g_km_strict, 0)) {
-    double s = 0;
-    for (size_t i = 0; i < d; ++i) { double t = a[i] - b[i]; s += t * t; }
-    return s;
-  }
 #if defined(__AVX512F__)
-  if (__builtin_expect(g_km_simd, 1) && d >= 16) {
+  if (d >= 16) {
     // Inputs subtract in float exactly as in the established scalar expression,
     // then widen to double before squaring/accumulating.  Two independent vectors
-    // hide FMA latency.  Only the final reduction is reassociated; the scalar
-    // and strict fallbacks above remain available for portability/A-B checks.
+    // hide FMA latency.
     __m512d acc0 = _mm512_setzero_pd();
     __m512d acc1 = _mm512_setzero_pd();
     size_t i = 0;
@@ -2182,7 +2092,7 @@ static inline double rb_sqdist(const float *a, const float *b, size_t d) {
 static inline bool rb_assign_clusters(const float *x, size_t n, size_t d,
                                       const float *centers, int k, int *labels) {
 #ifdef RB_DISTANCE_DISPATCH
-  if (g_km_simd && !g_km_strict && d >= 4 && __builtin_cpu_supports("avx2"))
+  if (d >= 4 && __builtin_cpu_supports("avx2"))
     return rb_distance::assign(x, n, d, centers, k, labels);
 #endif
   bool changed = false;
@@ -2209,7 +2119,7 @@ static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
   // serially and in the exact historical RNG order.  The independent Lloyd runs
   // can then execute as tasks; selecting their inertias in restart order keeps
   // the same strict-< tie-break and therefore the same final labels.
-  const bool use_tasks = g_km_tasks && splitKmeansRestarts > 1 && n >= 1024 &&
+  const bool use_tasks = splitKmeansRestarts > 1 && n >= 1024 &&
                          omp_in_parallel() && omp_get_num_threads() > 1;
   if (use_tasks) {
     const int nr = splitKmeansRestarts;
@@ -2593,11 +2503,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       const auto fragment_output = vm.count("export-fragment-depth")
           ? vm["export-fragment-depth"].as<std::string>() : std::string{};
       depth_future = std::async(std::launch::async, [=] {
-        using DepthProfileClock = std::chrono::steady_clock;
-        const bool depthProfileOn = getenv("RB_DEPTH_PROF") != nullptr;
-        const auto depthProfileStart = depthProfileOn
-                                           ? DepthProfileClock::now()
-                                           : DepthProfileClock::time_point{};
         auto cols = std::make_unique<DepthMatrixOut>();
         cols->fragment_output_prefix = fragment_output;
         cols->fragment_min_length = 2500;
@@ -2614,26 +2519,18 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                                 /*intraDepthVariance=*/false, nt,
                                 nullptr, cols.get(),
                                 /*minMapQual=*/0, /*dualMapQual=*/g_dual_q);
+#ifdef RB_TEST_HOOKS
+        dump_depth_matrix(*cols);
+#endif
         // Apply exactly the same FASTA-label normalization as the file parser.
         // Duplicate normalized labels are resolved later by first-row emplace,
         // matching the existing name-map semantics.
         if (!fH)
           for (std::string &name : cols->names) trim_fasta_label(name);
-        if (depthProfileOn) {
-          const auto now = DepthProfileClock::now();
-          const double totalMs = std::chrono::duration<double, std::milli>(
-                                     now - depthProfileStart).count();
-          fprintf(stderr,
-                  "[RB_DEPTH_PROF] stage=depth_matrix_ready rows=%zu "
-                  "samples=%zu total_ms=%.1f\n",
-                  cols->names.size(), cols->num_samples,
-                  totalMs);
-        }
         return cols;
       });
     }
 
-    rb_phase("parse start");
     verbose_message("Parsing assembly file [%.1fGb / %.1fGb]\n",
                     getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
     size_t num_seqs = 0;
@@ -3129,15 +3026,9 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         decltype(small_contigs)().swap(small_contigs);
       }
       rb_release_scratch_pages();
-      rb_phase("fasta parse+sketch done");
       verbose_message("Merging abundance data [%.1fGb / %.1fGb]\n",
                       getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
 
-      using DepthMergeClock = std::chrono::steady_clock;
-      const bool depthProfileOn = getenv("RB_DEPTH_PROF") != nullptr;
-      const auto depthWaitStart = depthProfileOn
-                                      ? DepthMergeClock::now()
-                                      : DepthMergeClock::time_point{};
       auto depth_cols = depth_future.get();
       using DepthRowMap = phmap::flat_hash_map<std::string_view, size_t>;
       DepthRowMap depth_rows;
@@ -3198,26 +3089,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
           }
         }
       }
-      const size_t depth_result_rows = depth_cols->names.size();
-      auto depthMergeLast = depthProfileOn ? DepthMergeClock::now()
-                                           : DepthMergeClock::time_point{};
-      if (depthProfileOn) {
-        const double waitMs = std::chrono::duration<double, std::milli>(
-                                  depthMergeLast - depthWaitStart).count();
-        fprintf(stderr,
-                "[RB_DEPTH_PROF] stage=depth_future_wait rows=%zu delta_ms=%.1f\n",
-                depth_result_rows, waitMs);
-      }
-      auto depthMergeMark = [&](const char *stage, size_t rows) {
-        if (!depthProfileOn) return;
-        const auto now = DepthMergeClock::now();
-        const double deltaMs = std::chrono::duration<double, std::milli>(
-                                   now - depthMergeLast).count();
-        fprintf(stderr,
-                "[RB_DEPTH_PROF] stage=%s rows=%zu delta_ms=%.1f\n",
-                stage, rows, deltaMs);
-        depthMergeLast = now;
-      };
 
       size_t r = 0, r1 = 0;
       size_t num = 0, nskip = 0;
@@ -3226,7 +3097,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
       depth_matrix.resize(nobs, num_depth_samples, false);
       small_depth_matrix.resize(nobs1, num_depth_samples, false);
-      depthMergeMark("depth_matrix_alloc", nobs + nobs1);
 
       auto find_depth_means = [&](const std::string &name, size_t ordinal,
                                    bool small) -> const float * {
@@ -3268,7 +3138,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
           std::memcpy(&depth_matrix(row, 0), means, mean_bytes);
         r++;  num++;  totalSize += seq_lens[idx];
       }
-      depthMergeMark("depth_large_copy", r);
 
       // Iterate small contigs (same fast path as the large-contig loop above)
 #pragma omp parallel for if(!had_dup_names) num_threads(numThreads) schedule(static) \
@@ -3293,7 +3162,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
           std::memcpy(&small_depth_matrix(row, 0), means, mean_bytes);
         r1++;  num1++;  totalSize1 += small_seq_lens[idx];
       }
-      depthMergeMark("depth_small_copy", r1);
 
       // Release the contiguous matrix before allocating rank and depth
       // features. Only per-name destruction benefits from asynchronous cleanup.
@@ -3330,7 +3198,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
     }
   }
-  rb_phase("depth merge done");
 
   verbose_message("Number of target contigs: %d of large (>= %d) and %d of "
                   "small ones (>=%d & <%d). \n",
@@ -3413,14 +3280,11 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     }
   }
 
-  rb_phase("comp sketch loop done");
   verbose_message("Composition sketches ready%s. [%.1fGb / %.1fGb]"
                   "                          \n",
                   (g_coverage_samples >= 3 ? " + Spearman" : ""),
                   getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
   if (g_coverage_samples >= 3) verbose_message("Calculated spearman for large contigs\n");
-
-  rb_phase("parse+sketch done");
 
   // MGE circular/DTR detection (feature #2) MUST run here while the contig
   // sequences are still resident — they are released later to cap peak RSS.
@@ -3431,12 +3295,10 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     mge_detect_circular();
   }
 
-
   // Pack the 32-bit folded winners to 16 bits for the all-pairs kernel.  Must
   // run BEFORE baseline estimation so b0 is measured on the same representation
   // the graph kernel uses.  Default ON; RABBIT_WIN_BITS=32 keeps the exact
-  // 32-bit path.  LSH (reads 32-bit winner bands) and exact-cosine paths keep
-  // the 32-bit array.
+  // 32-bit path.
   {
     if (rb_use_win16() && !g_win_flat.empty()) {
       g_win16.resize(g_win_flat.size());
@@ -3526,7 +3388,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       size_t ne = g.getEdgeCount();
       g.edgeScore.resize(ne);
       prepare_coverage_edge_scoring();
-      rb_phase("edgescore start");
 
       uint64_t wjac_skipped = 0;
 #pragma omp parallel for schedule(runtime) reduction(+:wjac_skipped)
@@ -3555,7 +3416,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 #endif
     }
 
-    rb_phase("graph+edgescore done");
 
     if (!g_audit_graph_gold.empty()) {
       const std::string report = g_audit_graph_out.empty()
@@ -3613,7 +3473,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     std::shuffle(node_order.begin(), node_order.end(), std::default_random_engine(seed));
 
     cluster_by_propagation(g, membership, node_order);
-    rb_phase("label propagation done");
     for (size_t i = 0; i < nobs; ++i)
       if (!g.incs[i].empty()) cls[membership[i]].push_back(i);
 
@@ -3621,10 +3480,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     // floor applies to merged cores before the one recruitment pass.
     promote_singleton_bins(cls, 1);
     abundance_guided_split_current(cls);
-    rb_phase("depth split done");
     auto labels = marker.refine(rb_split_labels(cls));
     rb_assign_bins(cls, labels);
-    rb_phase("marker merge and selective recruitment done");
     if (g_emit_confidence) {
       // Final IDs differ from the original propagation labels.
       for (size_t i = 0; i < nobs; ++i)
@@ -3651,7 +3508,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
   verbose_message("Outputting bins\n");
   output_bins(cls);
-  rb_phase("output done");
 
   verbose_message("Finished\n");
   return 0;

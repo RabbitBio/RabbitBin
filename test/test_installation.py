@@ -76,8 +76,16 @@ def main():
         with assembly.open("rb") as source, gzip.open(str(compressed), "wb") as dest:
             shutil.copyfileobj(source, dest)
         common = ["--threads", "2", "--unbinned", "--seed", "42"]
+        # Building with integration tests must not expose their probes to users.
+        if (bindir / "rabbitbin_test_driver").exists():
+            raise AssertionError("test driver was installed")
+        env["RABBIT_FUSE_DUMP_DEPTH"] = str(work / "depth-probe.tsv")
+        env["RB_PAIR_DUMP"] = str(work / "edge-probe.tsv")
         run([binary, "bin", "--assembly", assembly, "--bam", bam,
              "--output", "bam-out"] + common)
+        for key in ("RABBIT_FUSE_DUMP_DEPTH", "RB_PAIR_DUMP"):
+            if Path(env.pop(key)).exists():
+                raise AssertionError("installed binary exposes " + key)
         run([binary, "bin", "--assembly", compressed,
              "--bam", bam, "--output", "gz-out"] + common)
         env["RB_LABEL"] = "installed test"

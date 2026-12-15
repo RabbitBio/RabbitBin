@@ -35,25 +35,25 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME test_coverage_edges
            COMMAND ${Python3_EXECUTABLE}
                    ${CMAKE_CURRENT_SOURCE_DIR}/test_coverage_edges.py
-                   ${CMAKE_BINARY_DIR}/src/rabbitbin
+                   $<TARGET_FILE:rabbitbin_test_driver>
                    ${CMAKE_BINARY_DIR}/test-coverage-edges)
   add_test(NAME test_abundance_filter_graph
            COMMAND ${Python3_EXECUTABLE}
                    ${CMAKE_CURRENT_SOURCE_DIR}/test_abundance_filter_graph.py
-                   ${CMAKE_BINARY_DIR}/src/rabbitbin
+                   $<TARGET_FILE:rabbitbin_test_driver>
                    ${CMAKE_BINARY_DIR}/test-abundance-filter-graph)
   find_program(SAMTOOLS_EXECUTABLE samtools)
   if(SAMTOOLS_EXECUTABLE AND DEFLATE_LIB)
     add_test(NAME test_fragment_depth
              COMMAND ${Python3_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/test_fragment_depth.py
-                     ${CMAKE_BINARY_DIR}/src/rabbitbin
+                     $<TARGET_FILE:rabbitbin_test_driver>
                      ${CMAKE_BINARY_DIR}/test-fragment-depth
                      ${SAMTOOLS_EXECUTABLE})
     add_test(NAME test_bam_depth_equivalence
              COMMAND ${Python3_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/test_bam_depth_equivalence.py
-                     ${CMAKE_BINARY_DIR}/src/rabbitbin
+                     $<TARGET_FILE:rabbitbin_test_driver>
                      ${CMAKE_BINARY_DIR}/test-bam-depth-equivalence
                      ${SAMTOOLS_EXECUTABLE})
   else()
