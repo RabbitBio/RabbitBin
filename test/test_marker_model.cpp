@@ -109,11 +109,9 @@ static void check_scale_and_markers() {
 
   std::vector<Bin> bins(2);
   const std::string repeated[] = {"r", "r", "a", "b"};
-  const auto hits = assign_markers(bins, {repeated, nullptr, 4}, {-1, 0, 0, 1},
-                                   "r 7\na 2 2\na 119\nb 0\n");
+  assign_markers(bins, {repeated, nullptr, 4}, {-1, 0, 0, 1}, "r 7\na 2 2\na 119\nb 0\n");
   if (bins[0].markers.count() != 2 || !bins[0].markers[2] || !bins[0].markers[119] ||
-      bins[1].markers.count() != 1 || !bins[1].markers[0] ||
-      hits.size() != 3 || !hits.at(0)[7] || hits.count(1) || hits.at(2) != bins[0].markers)
+      bins[1].markers.count() != 1 || !bins[1].markers[0])
     throw std::runtime_error("repeated marker groups or names");
   try { assign_markers(bins, depth.names, {0, 0, -1, -1}, "a 120\n"); }
   catch (const std::runtime_error &) { return; }
@@ -121,27 +119,22 @@ static void check_scale_and_markers() {
 }
 
 static void check_recruitment() {
-  // Centres 1 and 3 share marker 0. Only the first carries marker 7.
-  // At 1.9 the closest wins even by a small margin, unless it conflicts.
-  // At 2 the tie stands even if only one core is compatible.
-  check_partition("depth before markers", {0, 2, 3, 2, 1.9f, 1.9f, 2.1f, 2}, {{0, 1}, {2}},
-                  0, {0, 0, 1, -1, 0, -1, 1, -1}, "0 0 7\n2 0\n5 7\n6 7\n7 7\n");
-  check_partition("released rows keep individual markers", {0, 0, 0, 0, 0},
-                  {{0, 1, 2}, {3, 4}}, 7500, {0, 0, 0, -1, 0}, "0 1\n3 1\n4 8\n");
+  // Marker 0 prevents a merge. Sharing marker 7 with the first core
+  // neither vetoes a unique nearest match nor breaks a tie.
+  check_partition("depth-only recruitment", {0, 2, 3, 2, 1.9f, 1.9f, 2.1f, 2}, {{0, 1}, {2}},
+                  0, {0, 0, 1, -1, 0, 0, 1, -1}, "0 0 7\n2 0\n5 7\n6 7\n7 7\n");
   check_partition("inclusive unit radius", {0, 2, 3, std::nextafter(3.f, 4.f)},
                   {{0, 1}}, 5000, {0, 0, 0, -1});
 
-  // Both original core members contribute markers. The unassigned long
-  // row and the first short row conflict. The next two rows can share a
-  // marker absent from the frozen core. The final row carries no marker.
+  // Both long and short queries can share markers with the merged core.
   const std::string large[] = {"a", "b", "c"}, small[] = {"d", "e", "f", "g"};
   const DepthFeatures depth{2, {large, small, 3}, {2500, 2500, 2500, 1000, 1000, 1000, 1000},
                             std::vector<float>(14, 0)};
   for (int workers : {1, 4}) {
     auto labels = refine_partition(depth, {{0}, {1}}, 5000, workers,
                                    "a 1\nb 2\nc 1\nd 2\ne 7\nf 7\n");
-    if (labels != Labels{0, 0, -1, -1, 0, 0, 0})
-      throw std::runtime_error("frozen merged markers");
+    if (labels != Labels{0, 0, 0, 0, 0, 0, 0})
+      throw std::runtime_error("long and short recruitment");
   }
 }
 
@@ -207,7 +200,8 @@ int main() {
   check_partition("zero scatter", {0, 0, .0001f, .001f}, {{0, 1}}, 5000, {0, 0, 0, -1});
   check_partition("marker recheck", {0, 0, 0, 0}, {{0}, {1}, {2}}, 0, {0, 0, 1, -1},
                   "0 119 119\n2 119\n");
-  check_partition("small bin conflict", {0, 0, 0}, {{0, 1}, {2}}, 5000, {0, 0, -1}, "0 1\n2 1\n");
+  check_partition("released singleton shares core marker", {0, 0, 0}, {{0, 1}, {2}},
+                  5000, {0, 0, 0}, "0 1\n2 1\n");
   // Nonconsecutive rows, a small component and two queries. Core IDs follow
   // split traversal order, independent of the first row in each core.
   check_partition("split order", {9, 1, 7, 9, 1, 1, 9}, {{1, 4}, {2}, {0, 3}}, 5000,

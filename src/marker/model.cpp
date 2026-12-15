@@ -190,12 +190,7 @@ vector<Edge> merge_edges(const vector<Bin> &bins, const vector<float> &scale, in
   return edges;
 }
 
-struct FrozenCores {
-  DepthBlocks centres;
-  vector<MarkerSet> markers;
-};
-
-FrozenCores merge_bins(vector<Bin> bins, const vector<float> &scale, Labels &labels,
+DepthBlocks merge_bins(vector<Bin> bins, const vector<float> &scale, Labels &labels,
                        size_t minimum, int threads) {
   Labels parent(bins.size());
   iota(parent.begin(), parent.end(), 0);
@@ -223,23 +218,17 @@ FrozenCores merge_bins(vector<Bin> bins, const vector<float> &scale, Labels &lab
     if (parent[i] == i && bins[i].bp >= minimum) ids[i] = count++;
 
   // Pack the frozen roots directly in their final ID order.
-  FrozenCores cores{DepthBlocks(count, scale), vector<MarkerSet>(count)};
+  DepthBlocks centres(count, scale);
   for (int i = 0; i < int(ids.size()); ++i) {
-    if (ids[i] >= 0) {
-      cores.centres.set(ids[i], bins[i].mean.data());
-      cores.markers[ids[i]] = bins[i].markers;
-    } else {
-      ids[i] = ids[root(i)];
-    }
+    if (ids[i] >= 0) centres.set(ids[i], bins[i].mean.data());
+    else ids[i] = ids[root(i)];
   }
   for (int &b : labels)
     if (b >= 0) b = ids[b];
-  return cores;
+  return centres;
 }
 
-void recruit(const DepthFeatures &m, Labels &labels, const FrozenCores &cores,
-             const ContigMarkers &markers, int threads) {
-  const auto &centres = cores.centres;
+void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres, int threads) {
   if (centres.size() == 0) return;
   rb_tasks::each(labels.size(), threads, [&](size_t i) {
     if (labels[i] >= 0) return;
@@ -257,11 +246,7 @@ void recruit(const DepthFeatures &m, Labels &labels, const FrozenCores &cores,
         }
       });
     }
-    // Markers can veto the nearest core, never redirect a contig to another.
-    if (winner < 0 || tied || best > max_distance) return;
-    const auto hit = markers.find(i);
-    if (hit != markers.end() && !compatible(hit->second, cores.markers[winner])) return;
-    labels[i] = winner;
+    if (winner >= 0 && !tied && best <= max_distance) labels[i] = winner;
   });
 }
 } // namespace
@@ -272,9 +257,9 @@ Labels refine_partition(const DepthFeatures &m, SplitBins split, size_t minimum,
   if (split.empty()) return labels;
   vector<float> scale;
   auto bins = fit_bins(m, std::move(split), labels, threads, scale);
-  const auto markers = assign_markers(bins, m.names, labels, hits);
-  const auto cores = merge_bins(std::move(bins), scale, labels, minimum, threads);
-  recruit(m, labels, cores, markers, threads);
+  assign_markers(bins, m.names, labels, hits);
+  const auto centres = merge_bins(std::move(bins), scale, labels, minimum, threads);
+  recruit(m, labels, centres, threads);
   return labels;
 }
 } // namespace rb_marker

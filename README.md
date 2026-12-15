@@ -4,10 +4,10 @@ RabbitBin groups assembled metagenomic contigs into genome bins using sequence
 composition, coverage and single-copy marker genes. `rabbitbin bin` reads
 an assembly FASTA and coordinate-sorted BAMs. It builds one sparse graph
 from ProbMinHash sketches and dual-channel depth, runs Fisher label
-propagation and splits clusters by depth. [Marker-constrained refinement](docs/pipeline.md#marker-constrained-refinement)
-uses the same abundance distance and marker compatibility rule to merge
-clusters and recruit contigs. Each unassigned contig gets one chance to
-join its unique nearest core. A marker conflict leaves it unassigned.
+propagation and splits clusters by depth. [Post-clustering](docs/pipeline.md#post-clustering)
+uses a shared abundance distance for merging and recruitment. Clusters
+can merge only if they share no marker groups. Each remaining eligible
+contig can join its unique nearest core within the same radius by depth alone.
 Binning works offline without Python or external `samtools`.
 
 [Install](#installation) · [Prepare inputs](#input-requirements) ·

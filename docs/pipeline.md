@@ -6,8 +6,8 @@
 
 RabbitBin estimates dual-channel depth from the sorted BAMs and sketches the
 assembly. It constructs a single sparse graph and runs Fisher-style label
-propagation once. After depth splitting, the same abundance distance and
-marker compatibility rule guide merging and recruitment. The [native marker
+propagation once. After depth splitting, merging and recruitment share
+an abundance distance. Marker conflicts constrain merging. The [native marker
 scanner](../scripts/marker/README.md) can run concurrently with the graph
 work. No reference genome labels are needed.
 
@@ -102,9 +102,9 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    the initial cluster IDs, and input row order within each cluster fixes
    the floating-point accumulation order.
 
-<a id="post-clustering"></a>
+<a id="marker-constrained-refinement"></a>
 
-## Marker-constrained refinement
+## Post-clustering
 
 ### Shared abundance distance
 
@@ -138,13 +138,10 @@ negative roundoff in each variance to zero. If the pooled estimate is
 nonpositive or there are no eligible clusters, use $10^{-8}$ for that
 coordinate. Positive estimates below this value remain unchanged.
 
-Let $M_X$ be the set of detected single-copy marker groups in a contig
-or cluster $X$. Repeated hits in one group count as one presence. A
-cluster carries the union of its members' sets. For both operations,
-objects are compatible if their distance is at most one and their
-marker sets are disjoint. A contig without hits passes the marker check.
-
 ### Marker-constrained cluster merging
+
+Each cluster carries the union of the single-copy marker groups detected
+in its members. Repeated hits in one group count as one presence.
 
 Generate each pair of nonempty initial clusters once, including singletons.
 Keep pairs with $D(\mu_A,\mu_B)\le1$ and disjoint marker group sets. Sort
@@ -154,25 +151,21 @@ and distance conditions before joining. Update the centre as
 $(n_A\mu_A+n_B\mu_B)/(n_A+n_B)$ and combine member counts, lengths and
 marker sets. The candidate list and scale stay fixed throughout.
 
-### Marker-constrained contig recruitment
+### Nearest-centre recruitment
 
 Clusters reaching `--min-bin-size` (default 200,000 bp) become cores.
-Freeze their centres and marker sets. For each unassigned long contig,
-eligible short contig or member of a smaller cluster, find the nearest
-core $B^*$ by depth alone. The minimum must be unique, even at zero.
-Recruit contig $i$ only when
+Freeze their centres. For each unassigned long contig, eligible short
+contig or member of a smaller cluster, find the nearest core by depth.
+Recruit contig $i$ only when the minimum is unique and within the merge radius.
 
 $$
-D(x_i,\mu_{B^*})\le1\quad\text{and}\quad M_i\cap M_{B^*}=\varnothing.
+B^*=\arg\min_B D(x_i,\mu_B),\qquad D(x_i,\mu_{B^*})\le1.
 $$
 
-A tie or marker conflict leaves the contig unassigned. RabbitBin never
-tries a different core. A single core still has to pass both checks.
-With no core, all contigs remain unassigned.
-
-Recruitment runs once. Each query is checked independently against the
-original core, so two recruits can share a marker absent from that core.
-Marker compatibility alone cannot guarantee bin purity.
+Ties leave the contig unassigned, even when the minimum is zero. A single
+core still has to pass the radius check. With no core, all contigs remain
+unassigned. Recruitment runs once and ignores marker hits, so recruits
+can introduce duplicate marker groups into a bin.
 
 ### Exact batched search
 

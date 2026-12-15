@@ -1,4 +1,5 @@
 #include "model.h"
+#include "../phmap.h"
 #include <algorithm>
 #include <cmath>
 #include <sstream>
@@ -48,9 +49,9 @@ DepthFeatures prepare_depth(Inputs in, rb_tasks::InputPool &pool) {
   return m;
 }
 
-ContigMarkers assign_markers(vector<Bin> &bins, const Names &names, const Labels &labels,
-                             const string &hits) {
-  if (hits.empty()) return {};
+void assign_markers(vector<Bin> &bins, const Names &names, const Labels &labels,
+                    const string &hits) {
+  if (hits.empty()) return;
   // Repeated hits in a group are one presence. Consume each name on its
   // first input row, including rows that have no initial bin.
   phmap::flat_hash_map<string, MarkerSet> by_name;
@@ -67,17 +68,11 @@ ContigMarkers assign_markers(vector<Bin> &bins, const Names &names, const Labels
       mask.set(group);
     }
   }
-  // Keep individual hits even for assigned rows. A small component can
-  // release its members for recruitment after merging.
-  ContigMarkers markers;
-  markers.reserve(by_name.size());
   for (size_t i = 0; i < labels.size() && !by_name.empty(); ++i) {
     auto found = by_name.find(names[i]);
     if (found == by_name.end()) continue;
-    markers.emplace(i, found->second);
     if (labels[i] >= 0) bins[labels[i]].markers |= found->second;
     by_name.erase(found);
   }
-  return markers;
 }
 } // namespace rb_marker
