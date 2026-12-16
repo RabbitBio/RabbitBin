@@ -9,26 +9,29 @@
 namespace rb_marker {
 using namespace std;
 
-// Retain absolute coverage in the first channel. The second channel
-// represents MAPQ-supported sample proportions. Dampen the influence
-// of a profile supported by very little unique coverage.
+// The graph and refinement share these features. Keep raw MAPQ depths
+// for ratios with one or two samples. Otherwise damp weakly supported
+// profiles before averaging them into bin centres.
 DepthFeatures prepare_depth(Inputs in, rb_tasks::InputPool &pool) {
   const size_t n = in.lengths.size(), samples = in.samples;
   const size_t nlong = in.names.nlong;
   // Keep the signed row limit and check dimensions before multiplying.
-  if (!samples || !nlong || nlong > n || !in.large || (n > nlong && !in.small) ||
+  if (!samples || in.factors.size() != samples || !nlong || nlong > n || !in.large || (n > nlong && !in.small) ||
       n > INT32_MAX / 13 || samples > INT32_MAX / 2 || 2 * samples > SIZE_MAX / n)
     throw runtime_error("invalid marker input dimensions");
   const size_t d = 2 * samples;
   DepthFeatures m{};
   m.d = d;
   m.names = in.names;
+  m.factors = std::move(in.factors);
   m.lengths = std::move(in.lengths);
   m.x.resize(n * d);
   double prior = 0.;
-  for (size_t i = 0; i < nlong; ++i)
-    for (size_t j = samples; j < d; ++j)
-      prior += in.depth_row(i)[j];
+  if (samples >= 3) {
+    for (size_t i = 0; i < nlong; ++i)
+      for (size_t j = samples; j < d; ++j)
+        prior += in.depth_row(i)[j];
+  }
   prior /= nlong;
   prior /= samples;
   pool.each(rb_tasks::InputPool::post_depth, n, [&](size_t i) {
@@ -43,7 +46,8 @@ DepthFeatures prepare_depth(Inputs in, rb_tasks::InputPool &pool) {
       out[j] = sqrt(a);
       total += u;
     }
-    if (total > 0.)
+    if (samples <= 2) std::copy(row + samples, row + d, out + samples);
+    else if (total > 0.)
       for (size_t j = samples; j < d; ++j) out[j] = sqrt(row[j] / total);
   });
   return m;

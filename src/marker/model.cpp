@@ -1,10 +1,12 @@
 #include "model.h"
+#include "../impl/rb_coverage.h"
 #include "../impl/rb_tasks.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 #include <tuple>
 #include <utility>
 
@@ -19,19 +21,6 @@ void Bin::join(const Bin &other) {
   markers |= other.markers;
 }
 
-// The block search and the scalar recheck of joined centres must round
-// identically at the unit radius. Keep the division in each coordinate.
-static inline float scaled_square(float diff, float scale) {
-  return diff * diff / (2.f * scale);
-}
-
-float depth_distance(const float *x, const float *y, const vector<float> &scale) {
-  float sum = 0;
-  for (size_t j = 0; j < scale.size(); ++j)
-    sum += scaled_square(x[j] - y[j], scale[j]);
-  return sum / scale.size();
-}
-
 namespace {
 constexpr float max_distance = 1.f;
 
@@ -39,46 +28,32 @@ bool compatible(const MarkerSet &a, const MarkerSet &b) {
   return (a & b).none();
 }
 
-constexpr double reference_bp = 2500.;
-
 bool observed(const float *row, int d) {
   return any_of(row, row + d, [](float x) { return x > 0; });
 }
 
-// Reuse the merge distance for overall depth. Each contig counts once.
-bool depth_differs(const DepthFeatures &m, const vector<size_t> &members,
-                   const vector<float> &mean, const vector<float> &scale) {
-  double total = 0.;
-  for (size_t i : members) total += depth_distance(m.row(i), mean.data(), scale);
-  return 2. * total > members.size() - 1;
-}
-
-// Without a marker conflict both coverage channels must show a trend.
-// With a conflict use their average, as in the original pooled score.
-bool profiles_differ(const DepthFeatures &m, const vector<size_t> &members,
-                     const vector<float> &mean, const vector<double> &sigma, bool conflict) {
+// Both channels use the same member-to-centre distances as merging.
+// A repeated marker supports the mean score. Otherwise require both.
+bool should_split(const DepthFeatures &m, const vector<size_t> &members,
+                  const vector<float> &mean, bool conflict) {
   const int samples = m.d / 2;
-  if (samples < (conflict ? 2 : 3)) return false;
-  double trend[2] = {};
+  if (members.size() < 2 || (!conflict && samples < 3)) return false;
+  vector<float> x(m.d), centre(m.d);
+  rb_coverage::project(mean.data(), centre.data(), samples);
+  double absolute = 0., relative = 0.;
   for (size_t i : members) {
-    for (int c = 0; c < 2; ++c) {
-      const int base = c * samples;
-      double sum = 0., squares = 0.;
-      for (int j = base; j < base + samples; ++j) {
-        const double z = (double(m.row(i)[j]) - mean[j]) / sigma[j];
-        sum += z;
-        squares += z * z;
-      }
-      trend[c] += (m.lengths[i] / reference_bp) * (squares - sum * sum / samples);
-    }
+    rb_coverage::project(m.row(i), x.data(), samples);
+    const auto sim = rb_coverage::compare(x.data(), centre.data(), m.factors);
+    absolute += 2. * rb_coverage::distance(sim.absolute);
+    relative += 2. * rb_coverage::distance(sim.relative);
   }
-  const double score = conflict ? (trend[0] + trend[1]) / 2. : min(trend[0], trend[1]);
-  return score > samples * double(members.size() - 1);
+  const double score = conflict ? (absolute + relative) / 2. : min(absolute, relative);
+  return score > members.size() - 1;
 }
 
 // Consume the input lists here so their storage is freed before merging.
 vector<Bin> fit_bins(const DepthFeatures &m, SplitBins members, Labels &labels,
-                     int threads, vector<float> &scale, const vector<MarkerSet> &markers) {
+                     int threads, const vector<MarkerSet> &markers) {
   // Weight each observation by its sequence length. The merged centre uses
   // exactly the same weights regardless of how the initial bin was split.
   vector<Bin> bins(members.size());
@@ -100,31 +75,6 @@ vector<Bin> fit_bins(const DepthFeatures &m, SplitBins members, Labels &labels,
     for (int j = 0; j < m.d; ++j) bin.mean[j] = float(sum[j] / bin.bp);
   });
 
-  // Residuals describe individual contigs. Include each one once and
-  // retain the reference-length exposure in the denominator.
-  double total = 0.;
-  vector<double> scatter(m.d);
-  for (size_t b = 0; b < bins.size(); ++b) {
-    if (members[b].size() < 2) continue;
-    double exposure = 0.;
-    for (size_t i : members[b]) {
-      exposure += reference_bp / m.lengths[i];
-      const auto *x = m.row(i);
-      for (int j = 0; j < m.d; ++j) {
-        const double delta = double(x[j]) - bins[b].mean[j];
-        scatter[j] += delta * delta;
-      }
-    }
-    total += exposure;
-  }
-  scale.resize(m.d);
-  vector<double> sigma(m.d);
-  for (int j = 0; j < m.d; ++j) {
-    const float v = total > 0 ? float(scatter[j] / total) : 0.f;
-    scale[j] = v > 0 ? v : 1e-8f;
-    sigma[j] = sqrt(double(scale[j]));
-  }
-
   // Reopen only supported splits. Preserve the order of bins and of
   // their members, including ties in the subsequent merge schedule.
   vector<Bin> units;
@@ -137,9 +87,7 @@ vector<Bin> fit_bins(const DepthFeatures &m, SplitBins members, Labels &labels,
       conflict |= !compatible(bin.markers, markers[i]);
       bin.markers |= markers[i];
     }
-    if (group.size() > 1 &&
-        ((conflict && depth_differs(m, group, bin.mean, scale)) ||
-         profiles_differ(m, group, bin.mean, sigma, conflict))) {
+    if (should_split(m, group, bin.mean, conflict)) {
       for (size_t i : group) {
         labels[i] = units.size();
         units.push_back({m.lengths[i], markers[i], vector<float>(m.row(i), m.row(i) + m.d)});
@@ -158,16 +106,13 @@ class DepthBlocks {
 public:
   static constexpr int width = numeric_limits<uint32_t>::digits;
 
-  DepthBlocks(int n, const vector<float> &pooled)
-      : count(n), d(pooled.size()), columns(size_t((n + width - 1) / width) * d),
-        valid((n + width - 1) / width), scale(pooled) {}
+  DepthBlocks(int n, const vector<double> &weights)
+      : count(n), d(2 * weights.size()), columns(size_t((n + width - 1) / width) * d),
+        valid((n + width - 1) / width), factors(weights) {}
 
   int size() const { return count; }
 
   void set(int i, const float *x) {
-    // Keep existing all-zero cores but never infer new membership
-    // from an unobserved centre.
-    if (!observed(x, d)) return;
     valid[i / width] |= uint32_t(1) << (i % width);
     auto *block = columns.data() + size_t(i / width) * d;
     for (int j = 0; j < d; ++j) block[j][i % width] = x[j];
@@ -177,26 +122,45 @@ public:
   template<bool channels = false, class Visit>
   void visit(const float *x, int start, float limit, Visit candidate) const {
     const auto *block = columns.data() + size_t(start / width) * d;
-    Column sum{}, all{}, mapped{};
-    for (int j = 0; j < d; ++j) {
+    const int m = d / 2;
+    Column sum{}, absolute{}, relative{};
+    if (m >= 3) {
+      array<double, width> dot{};
+      for (int j = m; j < d; ++j) {
 #pragma omp simd
-      for (int b = 0; b < width; ++b) {
-        const float term = scaled_square(x[j] - block[j][b], scale[j]);
-        sum[b] += term;
-        if constexpr (channels) (j < d/2 ? all : mapped)[b] += term;
+        for (int b = 0; b < width; ++b) dot[b] += double(x[j]) * block[j][b];
       }
+      for (int b = 0; b < width; ++b) relative[b] = rb_coverage::distance(dot[b]);
+    } else {
+      for (int b = 0; b < width; ++b) {
+        rb_coverage::Ratios ratios;
+        for (int j = m; j < d; ++j) ratios.add(x[j], block[j][b]);
+        relative[b] = rb_coverage::distance(ratios.similarity());
+      }
+    }
+    // The other channel is nonnegative. During recruitment both channels
+    // need independent global minima, so never prune that search.
+    if constexpr (!channels)
+      if (*min_element(relative.begin(), relative.end()) > 2.f * limit) return;
+
+    array<double, width> delta{};
+    for (int j = 0; j < m; ++j) {
+#pragma omp simd
+      for (int b = 0; b < width; ++b)
+        delta[b] += rb_coverage::absolute_term(x[j], block[j][b], factors[j]);
     }
     uint32_t mask = 0;
 #pragma omp simd reduction(|:mask)
     for (int b = 0; b < width; ++b) {
-      sum[b] /= d;
+      absolute[b] = rb_coverage::distance(rb_coverage::absolute_similarity(delta[b], m));
+      sum[b] = .5f * (absolute[b] + relative[b]);
       if (sum[b] <= limit) mask |= uint32_t(1) << b;
     }
     mask &= valid[start / width];
     while (mask) {
       const int b = __builtin_ctz(mask);
       if (start + b < count) {
-        if constexpr (channels) candidate(start + b, sum[b], all[b] / (d/2), mapped[b] / (d/2));
+        if constexpr (channels) candidate(start + b, sum[b], absolute[b], relative[b]);
         else candidate(start + b, sum[b]);
       }
       mask &= mask - 1;
@@ -208,7 +172,7 @@ private:
   int count, d;
   vector<Column> columns;
   vector<uint32_t> valid;
-  const vector<float> &scale;
+  const vector<double> &factors;
 };
 
 using Edge = tuple<float, int, int>;
@@ -228,19 +192,20 @@ void order_edges(Edge *begin, Edge *end, int workers) {
 #pragma omp taskwait
 }
 
-vector<Edge> merge_edges(const vector<Bin> &bins, const vector<float> &scale, int threads) {
+vector<Edge> merge_edges(const vector<Bin> &bins, const vector<vector<float>> &profiles,
+                         const vector<double> &factors, int threads) {
   const int n = bins.size();
   constexpr int width = DepthBlocks::width;
-  DepthBlocks index(n, scale);
-  for (int i = 0; i < n; ++i) index.set(i, bins[i].mean.data());
+  DepthBlocks index(n, factors);
+  for (int i = 0; i < n; ++i)
+    if (!profiles[i].empty()) index.set(i, profiles[i].data());
 
   vector<vector<Edge>> rows((n + width - 1) / width);
   rb_tasks::dynamic(rows.size(), threads, [&](int r) {
     for (int k = r * width; k < n; k += width) {
       for (int i = r * width; i < min(n, (r + 1) * width); ++i) {
-        const auto *x = bins[i].mean.data();
-        if (!observed(x, scale.size())) continue;
-        index.visit(x, k, max_distance, [&](int j, float d) {
+        if (profiles[i].empty()) continue;
+        index.visit(profiles[i].data(), k, max_distance, [&](int j, float d) {
           if (j > i && compatible(bins[i].markers, bins[j].markers))
             rows[r].emplace_back(d, i, j);
         });
@@ -258,7 +223,7 @@ vector<Edge> merge_edges(const vector<Bin> &bins, const vector<float> &scale, in
   return edges;
 }
 
-DepthBlocks merge_bins(vector<Bin> bins, const vector<float> &scale, Labels &labels,
+DepthBlocks merge_bins(vector<Bin> bins, const vector<double> &factors, Labels &labels,
                        size_t minimum, int threads) {
   Labels parent(bins.size());
   iota(parent.begin(), parent.end(), 0);
@@ -269,13 +234,24 @@ DepthBlocks merge_bins(vector<Bin> bins, const vector<float> &scale, Labels &lab
     }
     return i;
   };
+  // A missing profile keeps its existing core but cannot attract new members.
+  const int samples = int(factors.size());
+  vector<vector<float>> profiles(bins.size());
+  rb_tasks::each(bins.size(), threads, [&](size_t i) {
+    if (!observed(bins[i].mean.data(), 2 * samples)) return;
+    profiles[i].resize(2 * samples);
+    rb_coverage::project(bins[i].mean.data(), profiles[i].data(), samples);
+  });
+
   // Generate candidates once. Recheck current roots because a previous
   // join may have changed either centre or introduced a marker conflict.
-  for (auto [score, a, b] : merge_edges(bins, scale, threads)) {
+  for (auto [score, a, b] : merge_edges(bins, profiles, factors, threads)) {
     const int i = root(a), j = root(b);
     if (i == j || !compatible(bins[i].markers, bins[j].markers)) continue;
-    if (depth_distance(bins[i].mean.data(), bins[j].mean.data(), scale) > max_distance) continue;
+    const auto sim = rb_coverage::compare(profiles[i].data(), profiles[j].data(), factors);
+    if (sim.joint_distance() > max_distance) continue;
     bins[i].join(bins[j]);
+    rb_coverage::project(bins[i].mean.data(), profiles[i].data(), samples);
     parent[j] = i;
   }
 
@@ -286,10 +262,10 @@ DepthBlocks merge_bins(vector<Bin> bins, const vector<float> &scale, Labels &lab
     if (parent[i] == i && bins[i].bp >= minimum) ids[i] = count++;
 
   // Pack the frozen roots directly in their final ID order.
-  DepthBlocks centres(count, scale);
+  DepthBlocks centres(count, factors);
   for (int i = 0; i < int(ids.size()); ++i) {
-    if (ids[i] >= 0) centres.set(ids[i], bins[i].mean.data());
-    else ids[i] = ids[root(i)];
+    if (ids[i] < 0) ids[i] = ids[root(i)];
+    else if (!profiles[i].empty()) centres.set(ids[i], profiles[i].data());
   }
   for (int &b : labels)
     if (b >= 0) b = ids[b];
@@ -316,12 +292,13 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
     const auto *x = m.row(i);
     if (!observed(x, m.d)) return;
     const bool dual = observed(x + m.d / 2, m.d / 2);
+    vector<float> profile(m.d);
+    rb_coverage::project(x, profile.data(), m.d / 2);
     Nearest first, mapped;
     float distance = numeric_limits<float>::infinity();
-    // A common unique minimum also minimizes the sum. Preserve the
-    // original joint accumulation for the radius and for missing MAPQ.
+    // A common unique minimum also minimizes the joint distance.
     for (int k = 0; k < centres.size(); k += DepthBlocks::width) {
-      centres.visit<true>(x, k, numeric_limits<float>::infinity(),
+      centres.visit<true>(profile.data(), k, numeric_limits<float>::infinity(),
                           [&](int b, float joint, float a, float u) {
         first.add(b, dual ? a : joint);
         if (dual) mapped.add(b, u);
@@ -338,10 +315,11 @@ Labels refine_partition(const DepthFeatures &m, SplitBins split, size_t minimum,
                         const string &hits) {
   Labels labels(m.lengths.size(), -1);
   if (split.empty()) return labels;
-  vector<float> scale;
-  auto bins = fit_bins(m, std::move(split), labels, threads, scale,
+  if (m.d <= 0 || m.factors.size() * 2 != size_t(m.d))
+    throw std::invalid_argument("coverage factors do not match depth dimensions");
+  auto bins = fit_bins(m, std::move(split), labels, threads,
                        marker_presence(m.names, hits));
-  const auto centres = merge_bins(std::move(bins), scale, labels, minimum, threads);
+  const auto centres = merge_bins(std::move(bins), m.factors, labels, minimum, threads);
   recruit(m, labels, centres, threads);
   return labels;
 }

@@ -8,6 +8,7 @@ struct DepthFeatures {
   Names names;
   std::vector<uint64_t> lengths;
   std::vector<float> x;
+  std::vector<double> factors;
   const float *row(size_t i) const { return x.data() + i * d; }
 };
 
@@ -21,7 +22,6 @@ struct Bin {
 
 DepthFeatures prepare_depth(Inputs in, rb_tasks::InputPool &pool);
 std::vector<MarkerSet> marker_presence(const Names &names, const std::string &hits);
-float depth_distance(const float *x, const float *y, const std::vector<float> &scale);
 Labels refine_partition(const DepthFeatures &m, SplitBins split, size_t minimum, int threads,
                         const std::string &hits = {});
 } // namespace rb_marker

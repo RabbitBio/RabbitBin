@@ -1,5 +1,6 @@
 // Numerical regression checks independent of external data.
 #include "src/marker/model.h"
+#include "src/impl/rb_coverage.h"
 #include "src/impl/rb_tasks.h"
 #include "scripts/marker/marker_scan.h"
 #include <algorithm>
@@ -60,14 +61,21 @@ static void check_shared_workers() {
 static void check_depth() {
   rb_tasks::InputPool pool(2);
   float large[] = {4, 9, 0, 4, 1, 0, 0, 0}, small[] = {0, 16, 1, 2};
-  Inputs input{{nullptr, nullptr, 2}, {2500, 3000, 1500}, large, small, 2};
-  // The two long rows give a prior of 1, regardless of the short row.
+  Inputs input{{nullptr, nullptr, 2}, {2500, 3000, 1500}, large, small, 2, {1., .5}};
   const auto depth = prepare_depth(input, pool);
-  const std::vector<float> expected = {2, 3, 0, float(std::sqrt(4./5)), 1, 0, 0, 0,
-                                       0, 4, .5f, float(std::sqrt(.5))};
-  if (depth.d != 4 || depth.x != expected) throw std::runtime_error("dual depth transform");
-  large[3] = 0;
-  if (prepare_depth(input, pool).x[3] != 0) throw std::runtime_error("zero MAPQ total");
+  const std::vector<float> expected = {2, 3, 0, 4, 1, 0, 0, 0, 0, 4, 1, 2};
+  if (depth.d != 4 || depth.x != expected || depth.factors != input.factors)
+    throw std::runtime_error("low-sample depth transform");
+
+  // Three samples use the long rows for the prior and damp the short row too.
+  float a[] = {4,9,0, 0,3,0}, b[] = {0,16,1, 1,2,0};
+  Inputs multi{{nullptr, nullptr, 1}, {2500,1500}, a, b, 3, {1., .5, 0.}};
+  const auto profiles = prepare_depth(multi, pool);
+  if (profiles.x != std::vector<float>{2,3,0, 0,float(std::sqrt(.75)),0,
+                                       0,4,1, .5f,float(std::sqrt(.5)),0})
+    throw std::runtime_error("MAPQ proportions");
+  a[4] = 0;
+  if (prepare_depth(multi, pool).x[4] != 0) throw std::runtime_error("zero MAPQ total");
   for (float invalid : {-1.f, std::numeric_limits<float>::infinity(),
                         std::numeric_limits<float>::quiet_NaN()}) {
     small[2] = invalid;
@@ -80,10 +88,12 @@ static void check_depth() {
 // One sample, all MAPQ features zero. Nonnegative first coordinates are
 // already square-root transformed. Every row is 2500 bp.
 static void check_partition(const char *name, const std::vector<float> &x, const SplitBins &split,
-                            size_t minimum, const Labels &expected, const std::string &hits = {}) {
+                            size_t minimum, const Labels &expected, const std::string &hits = {},
+                            double factor = 1.) {
   std::vector<std::string> names;
   DepthFeatures depth;
   depth.d = 2;
+  depth.factors = {factor};
   for (float v : x) {
     names.push_back(std::to_string(names.size()));
     depth.lengths.push_back(2500);
@@ -96,16 +106,19 @@ static void check_partition(const char *name, const std::vector<float> &x, const
 }
 
 static void check_scale_and_markers() {
-  // The length-weighted centre is 1.6. The residual scale is
-  // (1.6^2 + 0.4^2) / (1 + 1/4) = 2.176, permitting 4.5 but not 4.6.
+  // The length-weighted centre is 1.6. With no MAPQ contribution, the
+  // unit joint radius here allows an absolute difference of 2.95.
   const std::string names[] = {"a", "b", "c", "d"};
   const DepthFeatures depth{2, {names, nullptr, 4}, {2500, 10000, 2500, 2500},
-                            {0, 0, 2, 0, 4.5f, 0, 4.6f, 0}};
+                            {0, 0, 2, 0, 4.5f, 0, 4.6f, 0},
+                            {2. * (1. - rb_coverage::cutoff) / 2.95}};
   if (refine_partition(depth, {{0, 1}}, 12500, 2) != Labels{0, 0, 0, -1})
-    throw std::runtime_error("pooled inverse-length scale");
+    throw std::runtime_error("weighted centre and absolute normalization");
+
   const float a[] = {0, 4, 3, 1}, b[] = {2, 2, 7, 1};
-  if (depth_distance(a, b, {1, 2, 4, 1}) != 1.25f)
-    throw std::runtime_error("shared distance normalization");
+  const auto sim = rb_coverage::compare(a, b, {.25, .125});
+  if (sim.absolute != .625 || std::abs(sim.relative - 5./7.) > 1e-10)
+    throw std::runtime_error("shared channel similarities");
 
   const std::string repeated[] = {"r", "r", "a", "b"};
   auto bits = marker_presence({repeated, nullptr, 4}, "r 7\na 2 2\na 119\nb 0\n");
@@ -121,14 +134,14 @@ static void check_recruitment() {
   // Marker 0 prevents a merge. Sharing marker 7 with the first core
   // neither vetoes a unique nearest match nor breaks a tie.
   check_partition("depth-only recruitment", {0, 2, 3, 2, 1.9f, 1.9f, 2.1f, 2}, {{0, 1}, {2}},
-                  0, {0, 0, 1, -1, 0, 0, 1, -1}, "0 0 7\n2 0\n5 7\n6 7\n7 7\n");
+                  0, {0, 0, 1, -1, 0, 0, 1, -1}, "0 0 7\n2 0\n5 7\n6 7\n7 7\n", .25);
   check_partition("inclusive unit radius", {0, 2, 3, std::nextafter(3.f, 4.f)},
-                  {{0, 1}}, 5000, {0, 0, 0, -1});
+                  {{0, 1}}, 5000, {0, 0, 0, -1}, {}, 1. - rb_coverage::cutoff);
 
   // Both long and short queries can share markers with the merged core.
   const std::string large[] = {"a", "b", "c"}, small[] = {"d", "e", "f", "g"};
   const DepthFeatures depth{2, {large, small, 3}, {2500, 2500, 2500, 1000, 1000, 1000, 1000},
-                            std::vector<float>(14, 1)};
+                            std::vector<float>(14, 1), {1.}};
   for (int workers : {1, 4}) {
     auto labels = refine_partition(depth, {{0}, {1}}, 5000, workers,
                                    "a 1\nb 2\nc 1\nd 2\ne 7\nf 7\n");
@@ -172,12 +185,13 @@ static void check_block_boundaries() {
 }
 
 static void check_radius_rounding() {
-  // The first two rows give centre 1.2586002 and scale 1.342768.
   // Consecutive query coordinates fall at and just above unit distance.
-  const float outside = 3.5761578f;
+  const float inside = 3.5f, outside = std::nextafter(inside, 4.f);
+  const float centre = float(2. * 4244 / 6744);
   const std::string names[] = {"a", "b", "inside", "outside"};
   const DepthFeatures depth{2, {names, nullptr, 4}, {2500, 4244, 2500, 2500},
-                            {0, 0, 2, 0, std::nextafter(outside, 0.f), 0, outside, 0}};
+                            {0, 0, 2, 0, inside, 0, outside, 0},
+                            {2. * (1. - rb_coverage::cutoff) / (inside - double(centre))}};
   for (int workers : {1, 4})
     if (refine_partition(depth, {{0, 1}}, 6744, workers) != Labels{0, 0, 0, -1})
       throw std::runtime_error("recruitment radius rounding");
@@ -185,14 +199,14 @@ static void check_radius_rounding() {
 
 static void check_channel_consensus() {
   const std::string names[] = {"a", "b", "c", "d"};
-  // Centres (0.5, 0.25) and (1.5, 0.75), scale (0.25, 0.0625).
-  // The second core can win the mapped channel outside the joint radius.
+  // Centres (.5, .25) and (1.5, 1). The mapped ratio ties at .5.
+  // An absent MAPQ query uses joint distance, including the missing signal.
   const DepthFeatures depth{2, {names, nullptr, 4}, std::vector<uint64_t>(11,2500),
-    {0,0, 1,.5f, 1,.5f, 2,1, .7f,.3f, .6f,.55f, 1,.2f, .4f,.5f,
-     1.1f,0, 1.3f,.7f, .2f,.55f}};
+    {0,0, 1,.5f, 1,1, 2,1, .7f,.3f, .6f,.8f, 1,.2f, .4f,.5f,
+     1.1f,0, 1.3f,.9f, .2f,.55f}, {1.}};
   for (int workers : {1, 4})
     if (refine_partition(depth, {{0,1},{2,3}}, 5000, workers)
-        != Labels{0,0,1,1,0,-1,-1,-1,0,1,-1})
+        != Labels{0,0,1,1,0,-1,-1,-1,-1,1,-1})
       throw std::runtime_error("conflicting, tied or absent channel");
   Bin a{}, b{};
   a.mean={1.f,2.f}; b.mean={4.f,5.f};
@@ -205,14 +219,15 @@ static void check_channel_consensus() {
 static void check_profiles() {
   const std::string names[] = {"a", "b"};
   auto check = [&](int d, std::vector<float> rows, Labels expected) {
-    const DepthFeatures depth{d, {names, nullptr, 2}, {2500, 2500}, rows};
+    const DepthFeatures depth{d, {names, nullptr, 2}, {2500, 2500}, rows, std::vector<double>(d/2, 1.)};
     for (int threads : {1, 4})
       if (refine_partition(depth, {{0, 1}}, 2500, threads) != expected)
         throw std::runtime_error("profile contrast");
   };
   check(2, {1,.2f, 8,.8f}, {0,0});
   check(4, {4,0,.7f,0, 0,4,0,.7f}, {0,0});
-  check(8, {1,1,1,1,.1f,.1f,.1f,.1f, 5,5,5,5,.4f,.4f,.4f,.4f}, {0,0});
+  // A constant profile gives zero rank similarity.
+  check(8, {1,1,1,1,.1f,.1f,.1f,.1f, 5,5,5,5,.4f,.4f,.4f,.4f}, {0,1});
   check(8, {2,1,1,1,.5f,.2f,.2f,.2f, 8,1,1,1,.9f,.2f,.2f,.2f}, {0,0});
   check(8, {4,0,4,0,.7f,0,.7f,0, 0,4,0,4,0,.7f,0,.7f}, {0,1});
 }
@@ -222,6 +237,7 @@ static void check_profiles() {
 static void check_profile_channels() {
   DepthFeatures m;
   m.d = 6;
+  m.factors.assign(3, 1.);
   m.names.nlong = 20;
   m.lengths.assign(20, 2500);
   m.x = {4,2,2, 4,2,2,  0,2,2, 0,2,2,  2,4,2, 2,4,2,  2,0,2, 2,0,2};
@@ -240,7 +256,7 @@ static void check_profile_channels() {
   for (size_t i = 2; i < 20; ++i) groups.back().push_back(i);
   for (int workers : {1, 4}) {
     auto check = [&](float depth, float proportion, bool split) {
-      m.x = {depth,2,2, proportion,.25f,.25f, 2,2,2, .25f,.25f,.25f};
+      m.x = {depth,2,2, proportion,.4f,.1f, 2,2,2, .25f,.4f,.1f};
       m.x.resize(20 * m.d, 10);
       Labels labels(20, split ? 2 : 1);
       labels[0] = 0;
@@ -257,9 +273,9 @@ static void check_profile_channels() {
 static void check_marker_support() {
   const std::string names[] = {"a","b","c"};
   const std::string duplicate = "a 7\nb 7\n";
-  DepthFeatures pair{4, {names, nullptr, 2}, {2500,2500}, {4,0,.7f,0, 0,4,0,.7f}};
+  DepthFeatures pair{4, {names, nullptr, 2}, {2500,2500}, {4,0,.7f,0, 0,4,0,.7f}, {1.,1.}};
   DepthFeatures near{4, {names, nullptr, 3}, {2500,2500,2500},
-                     {4,0,.7f,0, 4,0,.7f,0, 0,4,0,.7f}};
+                     {4,0,.7f,0, 4,0,.7f,0, 0,4,0,.7f}, {1.,1.}};
   for (int threads : {1, 4}) {
     if (refine_partition(pair, {{0,1}}, 2500, threads, duplicate) != Labels{0,1} ||
         refine_partition(pair, {{0,1}}, 2500, threads, "a 7 7\na 7\n") != Labels{0,0} ||
@@ -268,10 +284,10 @@ static void check_marker_support() {
   }
   // With identical profiles there is no reason to split, even with a
   // duplicated marker. The support must come from different members.
-  const DepthFeatures identical{2, {names, nullptr, 2}, {2500, 2500}, {1,.5f, 1,.5f}};
-  const DepthFeatures distinct{2, {names, nullptr, 2}, {2500, 2500}, {1,.25f, 5,.75f}};
-  const DepthFeatures flat{4, {names, nullptr, 2}, {2500, 2500}, {1,1,.25f,.25f, 5,5,.75f,.75f}};
-  const DepthFeatures very_long{2, {names, nullptr, 2}, {10000, 10000}, distinct.x};
+  const DepthFeatures identical{2, {names, nullptr, 2}, {2500, 2500}, {1,.5f, 1,.5f}, {1.}};
+  const DepthFeatures distinct{2, {names, nullptr, 2}, {2500, 2500}, {1,.25f, 5,.75f}, {1.}};
+  const DepthFeatures flat{4, {names, nullptr, 2}, {2500, 2500}, {1,1,.25f,.25f, 5,5,.75f,.75f}, {1.,1.}};
+  const DepthFeatures very_long{2, {names, nullptr, 2}, {10000, 10000}, distinct.x, {1.}};
   for (int workers : {1, 4}) {
     auto check = [&](const DepthFeatures &d, const std::string &hits, Labels expected) {
       if (refine_partition(d, {{0,1}}, 2500, workers, hits) != expected)
@@ -282,19 +298,19 @@ static void check_marker_support() {
     check(distinct, "a 7 7\na 7\n", {0,0});
     check(distinct, duplicate, {0,1});
     check(flat, duplicate, {0,1});
-    // Two long contigs. The depth score is 1/2 in both examples.
-    // A shape score of 2 suffices, but 8/9 and a level shift do not.
+    // Scaling both lengths equally leaves the centre unchanged.
     check(DepthFeatures{4, {names, nullptr, 2}, {10000,10000},
-                        {5,1,.75f,.25f, 1,5,.25f,.75f}}, duplicate, {0,1});
+                        {5,1,.75f,.25f, 1,5,.25f,.75f}, {1.,1.}}, duplicate, {0,1});
     check(DepthFeatures{6, {names, nullptr, 2}, {10000,10000},
-                        {5,5,1,.75f,.75f,.75f, 1,1,5,.25f,.25f,.25f}}, duplicate, {0,0});
-    // For an isolated pair, multiplying both lengths by four multiplies
-    // the pooled scale by four. Do not multiply level evidence by length.
-    check(very_long, duplicate, {0,0});
-    check(DepthFeatures{2, {names, nullptr, 2}, {2500,2500}, {0,0,0,0}}, duplicate, {0,0});
+                        {5,5,1,.75f,.75f,.75f, 1,1,5,.25f,.25f,.25f}, {1.,1.,1.}}, duplicate, {0,1});
+    check(very_long, duplicate, {0,1});
+    check(DepthFeatures{2, {names, nullptr, 2}, {2500,2500}, {0,0,0,0}, {1.}}, duplicate, {0,0});
   }
   // One active channel yields evidence exactly at the boundary.
-  check_partition("level at boundary", {1, 3}, {{0,1}}, 2500, {0,0}, "0 7\n1 7\n");
+  check_partition("level at boundary", {1, 3}, {{0,1}}, 2500, {0,0}, "0 7\n1 7\n",
+                  .5 * (1. - rb_coverage::cutoff));
+  check_partition("level above boundary", {1, 3}, {{0,1}}, 2500, {0,1}, "0 7\n1 7\n",
+                  .51 * (1. - rb_coverage::cutoff));
 }
 
 int main() {
@@ -316,7 +332,7 @@ int main() {
   check_partition("unobserved core stays frozen", {0, 0, 0}, {{0, 1}}, 5000, {0, 0, -1});
   check_partition("no zero query", {1, 3, 0}, {{0, 1}}, 5000, {0, 0, -1});
   check_partition("singletons", {1, 1, 1, 2}, {{0}, {1}}, 5000, {0, 0, 0, -1});
-  check_partition("zero scatter", {1, 1, 1.0001f, 1.001f}, {{0, 1}}, 5000, {0, 0, 0, -1});
+  check_partition("joint radius", {1, 1, 1.5f, 1.6f}, {{0, 1}}, 5000, {0, 0, 0, -1});
   check_partition("marker recheck", {1, 1, 1, 1}, {{0}, {1}, {2}}, 0, {0, 0, 1, -1},
                   "0 119 119\n2 119\n");
   check_partition("released singleton shares core marker", {1, 1, 1}, {{0, 1}, {2}},
@@ -325,13 +341,10 @@ int main() {
   // split traversal order, independent of the first row in each core.
   check_partition("split order", {9, 1, 7, 9, 1, 1, 9}, {{1, 4}, {2}, {0, 3}}, 5000,
                   {1, 0, -1, 1, 0, 0, 1});
-  // Rows 0 and 2 in the same bin have centre 1 and scale 1. Singletons
-  // cannot dilute that scale. Both edges have distance 1 before the first
-  // join. The new centre then rules out the second join.
-  check_partition("ID tie and distance recheck", {0, 5, 2, 3}, {{0, 2}, {3}, {1}}, 0, {0, 1, 0, 0});
-  // A two-row centre at 1 joins a singleton at 3. The new centre is 5/3,
-  // so 3.8 is out of range. Equal weighting of the two bins would accept it.
-  check_partition("member-weighted join", {0, 2, 3, 3.8f}, {{0, 1}, {2}}, 0, {0, 0, 0, -1});
-  check_partition("frozen centre", {0, 2, 3, 3.1f}, {{0, 1}}, 5000, {0, 0, 0, -1});
+  // The centres 1, 1.5 and 2 give tied edges. The first join rules out the second.
+  check_partition("ID tie and distance recheck", {0, 2, 2, 1.5f}, {{0, 2}, {3}, {1}}, 0, {0, 1, 0, 0});
+  // The updated centre is 7/6. Giving each bin equal weight would admit 1.75.
+  check_partition("member-weighted join", {0, 2, 1.5f, 1.75f}, {{0, 1}, {2}}, 0, {0, 0, 0, -1});
+  check_partition("frozen centre", {0, 2, 1.5f, 1.6f}, {{0, 1}}, 5000, {0, 0, 0, -1});
   std::cout << "Marker, depth, merge and recruitment checks passed\n";
 }

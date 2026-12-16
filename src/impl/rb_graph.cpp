@@ -504,10 +504,8 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       "Fused graph (triangle): nobs=%zu I_TILE=%zu J_TILE=%zu tilepairs=%zu\n",
       nobs, I_TILE, J_TILE, tilepairs.size());
 
-  // Abundance-first filter on multi-sample inputs.
-  // The default coverage weight is w = min(max(corr,0), Jcov), so a pair
-  // with corr < min_edge_weight cannot pass the final cutoff.  Skip its PMH
-  // kernel before it can consume a bounded candidate-neighbour slot.
+  // The candidate screen uses ranks of the full raw coverage vector.
+  // Final edge scores use MAPQ-only ranks after neighbour selection.
   const bool abdfirst = g_coverage_samples >= 3;
   const double abd_corr_min = abdfirst ? (double)min_edge_weight : -2.0;
   // Precompute per-contig unit rank vectors u_i so the abundance correlation

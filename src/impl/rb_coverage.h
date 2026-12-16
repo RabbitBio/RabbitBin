@@ -3,22 +3,104 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <numeric>
+#include <vector>
 
-// Equal weight for each informative coverage dimension. Joint absence is not
-// evidence of similarity: skip 0/0, but retain a zero contribution when only
-// one side is absent. Profiles with no informative dimensions get zero support.
-template <class Left, class Right>
-inline double rb_mean_coverage_ratio(std::size_t dimensions, Left left, Right right) {
-  double sum = 0.0;
-  std::size_t informative = 0;
-  for (std::size_t s = 0; s < dimensions; ++s) {
-    const double x = left(s), y = right(s);
-    if (!std::isfinite(x) || !std::isfinite(y) || x < 0.0 || y < 0.0)
-      return 0.0;
-    const double maximum = std::max(x, y);
-    if (maximum == 0.0) continue;
-    sum += std::min(x, y) / maximum;
-    ++informative;
+namespace rb_coverage {
+
+// Neutral point of two equal-weight Fisher supports.
+inline constexpr double cutoff = 0.7153318629591614;
+
+// Keep means in the original feature space. Project the MAPQ half only
+// after forming a centre, and again whenever a join changes that centre.
+inline void project(const float *row, float *out, int samples) {
+  std::copy_n(row, 2 * samples, out);
+  if (samples <= 2) return;
+  row += samples;
+  out += samples;
+  std::vector<int> order(samples);
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](int i, int j) { return row[i] < row[j]; });
+
+  // Centred average ranks, with a zero vector for a constant profile.
+  double norm = 0.;
+  for (int i = 0; i < samples;) {
+    int j = i + 1;
+    while (j < samples && row[order[j]] == row[order[i]]) ++j;
+    const double rank = (i + j - samples) * .5;
+    for (int k = i; k < j; ++k) {
+      out[order[k]] = float(rank);
+      norm += rank * rank;
+    }
+    i = j;
   }
-  return informative ? sum / static_cast<double>(informative) : 0.0;
+  if (norm > 0.) {
+    const double inv = 1. / std::sqrt(norm);
+    for (int j = 0; j < samples; ++j) out[j] = float(out[j] * inv);
+  }
 }
+
+inline double absolute_term(float x, float y, double factor) {
+  return std::abs(double(x) - y) * factor;
+}
+
+inline double absolute_similarity(double sum, int samples) {
+  return std::max(0., 1. - sum / samples);
+}
+
+struct Ratios {
+  double sum = 0.;
+  int count = 0;
+
+  void add(double x, double y) {
+    const double hi = std::max(x, y);
+    if (hi > 0.) {
+      sum += std::min(x, y) / hi;
+      ++count;
+    }
+  }
+  // Joint absence adds no distance and carries no weight on the graph.
+  double similarity() const { return count ? sum / count : 1.; }
+};
+
+inline float distance(double similarity) {
+  return float((1. - std::clamp(similarity, 0., 1.)) / (1. - cutoff));
+}
+
+struct Similarity {
+  double absolute, relative;
+  float joint_distance() const {
+    return .5f * (distance(absolute) + distance(relative));
+  }
+};
+
+// Each input is [sqrt(all-read depth), MAPQ depth or unit ranks].
+// Factors are inverse square roots of mean depth across long contigs.
+inline Similarity compare(const float *x, const float *y, const std::vector<double> &factors) {
+  const int m = int(factors.size());
+  double sum = 0.;
+  for (int j = 0; j < m; ++j) sum += absolute_term(x[j], y[j], factors[j]);
+  const double absolute = absolute_similarity(sum, m);
+  if (m <= 2) {
+    Ratios ratios;
+    for (int j = m; j < 2 * m; ++j) ratios.add(x[j], y[j]);
+    return {absolute, ratios.similarity()};
+  }
+  double dot = 0.;
+  for (int j = m; j < 2 * m; ++j) dot += double(x[j]) * y[j];
+  return {absolute, std::clamp(dot, 0., 1.)};
+}
+
+inline double edge_weight(const float *x, const float *y, const std::vector<double> &factors) {
+  const auto sim = compare(x, y, factors);
+  const int m = int(factors.size());
+  if (m >= 3) return std::min(sim.absolute, sim.relative);
+  int a = 0, u = 0;
+  for (int j = 0; j < m; ++j) {
+    a += x[j] > 0 || y[j] > 0;
+    u += x[m + j] > 0 || y[m + j] > 0;
+  }
+  return a + u ? (a * sim.absolute + u * sim.relative) / (a + u) : 0.;
+}
+
+} // namespace rb_coverage

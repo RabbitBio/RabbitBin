@@ -26,11 +26,14 @@ struct Inputs {
   std::vector<uint64_t> lengths;
   const float *large = nullptr, *small = nullptr;
   size_t samples = 0;
+  std::vector<double> factors;
   const float *depth_row(size_t i) const {
     return i < names.nlong ? large + i * 2 * samples
                            : small + (i - names.nlong) * 2 * samples;
   }
 };
+
+struct DepthFeatures;
 
 class Pipeline {
 public:
@@ -38,7 +41,7 @@ public:
            int threads, size_t minimum);
   ~Pipeline();
   rb_tasks::InputPool &pool();
-  void prepare(Inputs input);
+  const DepthFeatures &prepare(Inputs input);
   Labels refine(SplitBins split);
 private:
   struct State;

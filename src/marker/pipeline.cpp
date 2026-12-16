@@ -12,7 +12,7 @@ struct Pipeline::State {
   const size_t minimum;
   rb_tasks::InputPool pool;
   future<Hits> hits;
-  future<DepthFeatures> depth;
+  DepthFeatures depth;
 
   State(int n, size_t floor) : threads(n), minimum(floor), pool(n) {}
 };
@@ -27,15 +27,15 @@ Pipeline::~Pipeline() = default;
 
 rb_tasks::InputPool &Pipeline::pool() { return s->pool; }
 
-void Pipeline::prepare(Inputs input) {
-  s->depth = async(launch::async, prepare_depth, std::move(input), ref(s->pool));
+const DepthFeatures &Pipeline::prepare(Inputs input) {
+  s->depth = prepare_depth(std::move(input), s->pool);
+  return s->depth;
 }
 
 Labels Pipeline::refine(SplitBins split) {
-  auto depth = s->depth.get();
   auto hits = s->hits.get();
   s->pool.finish();
   fprintf(stderr, "[marker] %s (PMH + dual depth + marker)\n", hits.cached ? "hit" : "computed");
-  return refine_partition(depth, std::move(split), s->minimum, s->threads, hits.table);
+  return refine_partition(s->depth, std::move(split), s->minimum, s->threads, hits.table);
 }
 } // namespace rb_marker

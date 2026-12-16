@@ -6,8 +6,8 @@
 
 RabbitBin estimates dual-channel depth from the sorted BAMs and sketches the
 assembly. It constructs a single sparse graph and runs Fisher-style label
-propagation once. Post-clustering uses the same standardized depth
-coordinates throughout. Markers can support splits and block merges. The [native marker
+propagation once. Edge scoring and post-clustering share both depth
+similarities. Markers can support splits and block merges. The [native marker
 scanner](../scripts/marker/README.md) can run concurrently with the graph
 work. No reference genome labels are needed.
 
@@ -45,36 +45,32 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    below `1e-14` gives zero weight.
 2. **Bounded candidate graph.** For more than 25,000 large contigs, the
    tiled graph builder uses mutual top-`--max-edges` PMH neighbourhoods
-   (default 200). With three or more samples, the Spearman upper bound
-   first excludes pairs that cannot reach the fixed edge threshold.
-   Small assemblies retain the original direct PMH neighbour scan.
-3. **Coverage-only edge weighting.** With one or two input samples, each
-   candidate edge receives the mean ratio over informative coverage dimensions:
+   (default 200). With three or more samples the existing rank screen
+   uses the original coverage columns. Small assemblies retain the direct
+   PMH neighbour scan. The total-depth screen also uses the original
+   coverage columns. These screens precede the shared edge score.
+3. **Coverage-only edge weighting.** For $m$ samples let $A$ and $U$ denote
+   all-read and MAPQ-filtered depths. Let $a_j$ be the mean all-read depth
+   among large contigs in sample $j$. Store $x_j=\sqrt{A_j}$ and use the
+   same absolute similarity for every sample count.
 
-   $$w_{ij}=A_{ij}=\frac{1}{|\mathcal I_{ij}|}\sum_{\ell\in\mathcal I_{ij}}
-   \frac{\min(x_{i\ell},x_{j\ell})}
-        {\max(x_{i\ell},x_{j\ell})},\qquad 1\le S\le2.$$
+   $$s_A(x,y)=\max\left(0,1-\frac1m\sum_{j=1}^m
+   \frac{|x_j-y_j|}{\sqrt{a_j}}\right).$$
 
-   Here `x_i` contains the available coverage features, including ordinary and
-   MAPQ-filtered depth for default BAM inputs. `I_ij` contains dimensions with
-   nonzero coverage in at least one contig; its size is the number of valid
-   coverage dimensions, not the sample count `S`. A shared zero is omitted; a
-   zero on only one side contributes zero. An empty `I_ij` gives zero support.
-   Per-feature normalization cancels within each ratio, so every informative
-   dimension contributes equally. The same magnitude-based definition applies
-   to single- and two-sample inputs, without correlation calculation or gating.
+   For **one or two samples**, store raw $U$ as the relative channel.
+   Its similarity $s_U$ is the mean of the smaller depth divided by the
+   larger, skipping jointly zero entries. If all entries are skipped,
+   this channel contributes zero distance and has zero edge weight.
+   Average $s_A$ and $s_U$ weighted by the number of samples with a
+   nonzero observation on either side in each channel. An edge with
+   no observations has weight zero.
 
-   With `S >= 3`, each candidate edge receives
-
-   $$w_{ij}=\min\{\max(\rho_{ij},0),J^{\mathrm{cov}}_{ij}\}.$$
-
-   Here `rho` is the Spearman correlation of the contigs' coverage feature
-   vectors. `Jcov = sum_l min(x_il, x_jl) / sum_l max(x_il, x_jl)` is weighted
-   Jaccard over the same dimensions. By default, each feature is divided by its
-   mean across the retained large contigs, so library size differences do not
-   dominate this magnitude term. Constant rank profiles
-   have zero correlation support; an all-zero Jaccard denominator gives zero
-   support.
+   For **three or more samples**, store $\sqrt{U_j/(\lambda+\sum_t U_t)}$,
+   where $\lambda$ is the mean MAPQ depth over large contigs and samples.
+   A zero denominator gives a zero vector. Use Spearman correlation with
+   average ranks for ties as $s_U$, clipping negative values to zero.
+   A constant profile gives zero correlation support. The edge weight
+   is $\min(s_A,s_U)$.
 
    Edges below `tau = 0.7153318629591614` are dropped. This fixed cutoff
    is the neutral point at which two equal-weight Fisher supports have the
@@ -101,54 +97,21 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
 
 ### Shared abundance distance
 
-For each contig, let $A$ and $U$ be its all-read and MAPQ-filtered mean
-depths across $m$ samples. Use the raw measurements before rank conversion.
-Let $\lambda$ be the mean of all $U$ entries of long contigs. The $d=2m$
-coordinates are
+Use the same two similarities as edge scoring. Form centres $\mu_B$ by
+averaging the stored coordinates with contig length as the weight.
+For three or more samples, rank the MAPQ channel after averaging.
+For each channel $c$ use the edge cutoff $\tau$ to define its distance.
 
-$$
-x_i=\left[\sqrt{A_i},\ \sqrt{U_i/(\lambda+\sum_t U_{it})}\right].
-$$
-
-The first block preserves abundance magnitude. The second represents the
-sample profile and downweights profiles with little MAPQ support. A zero
-denominator produces an all-zero second block.
-
-For contig length $L_i$ in bp, use the length-weighted cluster centre
-$\mu_B=\sum_{i\in B}L_i x_i/\sum_{i\in B}L_i$. Estimate the scale once
-from the Fisher partition, counting each member residual once. Include
-unlinked long contigs as singletons for merging only.
-
-$$
-s_j = \frac{\sum_{B:n_B\ge2}\sum_{i\in B}(x_{ij}-\mu_{Bj})^2}
-{\sum_{B:n_B\ge2}\sum_{i\in B}2500/L_i},
-\qquad
-D(x,y)=\frac{1}{2d}\sum_{j=1}^{d}\frac{(x_j-y_j)^2}{s_j}.
-$$
-
-The 2,500 bp reference length is independent of the contig length options.
-Use $10^{-8}$ for coordinates with a nonpositive estimate or no eligible
-clusters. Positive estimates below this value remain unchanged.
+$$D_c(x,y)=\frac{1-s_c(x,y)}{1-\tau},\qquad D=(D_A+D_U)/2.$$
 
 ### A single marker-supported split decision
 
-Check each Fisher cluster of $n\ge2$ contigs once. A repeated marker
-supports a split only when the same group occurs on different contigs.
+For each Fisher cluster of $n\ge2$ contigs, measure dispersion in each channel.
 
-* **Without a repeated marker**, require at least three samples and a
-  profile score above 1 in both the all-read and MAPQ-filtered channels.
-* **With a repeated marker**, split if overall depth differs or the mean
-  of the two profile scores exceeds 1. The depth test works with one
-  sample. The profile test needs at least two.
+$$S_c(B)=\frac{2}{n-1}\sum_{i\in B} D_c(x_i,\mu_B).$$
 
-For overall depth, reuse the merge distance. Split if
-$2\sum_i D(x_i,\mu_B)>n-1$. Each contig contributes once.
-
-For each channel, compute the standardized residuals
-$(x_{ij}-\mu_{Bj})/\sqrt{s_j}$ and subtract each contig's mean residual
-across the $m$ samples. Sum the squared deviations with weight $L_i/2500$
-and divide by $m(n-1)$ to obtain that channel's profile score. A constant
-offset across samples contributes zero to this score.
+* If distinct contigs carry the same marker, split when $(S_A+S_U)/2>1$.
+* Otherwise, split only with at least three samples and both scores above 1.
 
 A qualifying cluster releases its members as singletons. Other clusters
 remain intact. All units enter a single global merge, preserving Fisher
@@ -162,7 +125,8 @@ of clusters with observed depth once, including singletons. Keep pairs with
 $D(\mu_A,\mu_B)\le1$ and disjoint marker sets. Sort by distance and then
 by the two cluster IDs. Before each join, recheck the current roots, marker
 sets and distance. Combine marker sets and update the centre by weighting
-each cluster by its total length. The candidate list and scale stay fixed.
+each cluster by its total length. The candidate list stays fixed.
+Refresh the MAPQ ranks after each join when using Spearman correlation.
 
 ### Nearest-centre recruitment
 
@@ -180,17 +144,8 @@ duplicate marker groups.
 
 ### Exact batched search
 
-The shared distance is the squared Euclidean distance in coordinates
-$z_j(x)=x_j/\sqrt{2d\,s_j}$. Both operations use a unit radius in this
-space. With MAPQ support, uniqueness is tested in each channel. The joint
-distance is used only for the radius check in that case.
-
-To preserve rounding at the radius and at ties, the implementation
-subtracts coordinates before scaling, divides each squared difference
-by $2s_j$ and averages in input order. It evaluates 32 independent
-centres together, one per mask bit. The block width does not limit the
-search. Each block passes its computed distances directly to the merge
-candidate list or the recruitment search, including equality at the bound.
+The search evaluates up to 32 centres together. The block width does
+not limit the search. The merge and recruitment radius includes equality.
 
 Recruitment visits centres in increasing ID order. Merging sorts the full
 distance and ID keys and processes joins sequentially. Each join rechecks

@@ -36,6 +36,7 @@
 #include "version.h"
 KSEQ_INIT(gzFile, gzread)
 
+#include "impl/rb_coverage.h"
 #include "ranker.h"
 #include "tile.h"
 
@@ -122,7 +123,7 @@ static size_t min_small_contig =
 static size_t numThreads = 0;
 // Neutral point of two equal-weight Fisher supports: A2(tau) = A1(tau),
 // i.e. (1-tau) * (1-2*log(1-tau)) = 1, with 0 < tau < 1.
-static constexpr double min_edge_weight = 0.7153318629591614;
+static constexpr double min_edge_weight = rb_coverage::cutoff;
 static bool saveCls = false;
 static bool outUnbinned = false;
 static unsigned long long totalSize = 0, totalSize1 = 0;

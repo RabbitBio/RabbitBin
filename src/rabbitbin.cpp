@@ -14,7 +14,7 @@
 #ifdef RABBITBIN_FUSE
 // Fused build: in-process BAM→depth (defined in rabbit_depth.cpp, linked in).
 #include "rabbit_depth_fuse.h"
-#include "marker/pipeline.h"
+#include "marker/model.h"
 #endif
 #include "phmap.h"
 #include "probmh.h"
@@ -108,10 +108,8 @@ static std::string g_audit_graph_out;
 static std::vector<float> g_depth_raw;
 static inline const std::vector<float> &large_means() { return g_depth_raw; }
 static std::vector<double> g_depth_colnorm;        // num_depth_samples (empty = no norm)
-// Per-contig non-negative coverage totals T_i = Σ_s max(0, d̃_is) on the same
-// column-normalised scale as cal_depth_wjac. Used only after mutual top-N, to
-// drop candidate edges whose Jaccard upper bound min(T_i,T_j)/max(T_i,T_j)
-// is already below τ_F. Must not be applied during PMH neighbourhood selection.
+// Preserve the original total-depth screen on the full raw coverage
+// columns after mutual top-N selection and before scoring the two channels.
 static std::vector<double> g_depth_wjac_tot;
 static bool g_wjac_bound_on = true;
 static double g_wjac_bound_cut_adj = 0.0;  // τ with a conservative float margin
@@ -121,10 +119,7 @@ static size_t g_coverage_samples = 0;
 static inline bool low_sample_coverage() {
   return g_coverage_samples > 0 && g_coverage_samples <= 2;
 }
-// Centered + L2-normalised rank vectors (nobs × num_depth_samples).  Pearson on
-// ranks == dot product of these unit rows, so the edge-weight corr term becomes a
-// single length-S FMA dot product instead of the per-pair Welford (3 divisions /
-// sample + 2 sqrt / pair).  Built once after depth_matrix is rank-transformed.
+// Unit ranks of the concatenated raw depths for candidate selection.
 static std::vector<float>  g_depth_unit;           // nobs × num_depth_samples (unit ranks)
 
 // Contig-specific enrichment of canonical 4-mers feeds ProbMinHash4.
@@ -168,12 +163,6 @@ static double g_pmh_baseline = 0.0;       // estimated chance-collision baseline
 // 1/(1-b0) (b0 constant after baseline estimation).  Refreshed when either set.
 static double g_inv_pmh_m        = 0.0;   // 1.0 / g_pmh_m
 static double g_inv_one_minus_b0 = 1.0;   // 1.0 / (1.0 - g_pmh_baseline)
-
-// With >=3 input samples, graph weights use coverage only:
-//   w = min(max(Spearman(i,j), 0), weighted_Jaccard_coverage(i,j)).
-// Composition similarity selects candidate neighbours; it is not an edge term.
-// With 1-2 input samples, average min/max ratios over informative coverage
-// features, including both ordinary and MAPQ-filtered depth for BAM input.
 
 // ── Assembly-graph (GFA) integration (feature #1) ───────────────────────────
 // The assembler already computed which contigs are physically adjacent in the
@@ -227,7 +216,7 @@ static const char *rb_getenv(const char *key) {
 
 // Per-edge coverage scoring has essentially uniform work (fixed sample count).
 // Default to dynamic chunks of 256: schedule(dynamic, 1) spent more time in
-// the OpenMP runtime than in Jaccard/corr, while static and larger dynamic
+// the OpenMP runtime than in edge scoring, while static and larger dynamic
 // chunks reuse a contig's coverage row. RABBIT_EDGE_SCHED={static,dynamic1,
 // dynamic256,dynamic1024} selects omp schedule(runtime). This is NOT the
 // Fusion-D tile-pair loop, which remains schedule(dynamic, 1).
@@ -258,26 +247,6 @@ static bool rb_env_wjac_bound_on() {
   return !e || e[0] != '0';
 }
 
-// Weighted-Jaccard abundance similarity on RAW per-sample depths (g_depth_raw),
-// returns a value in [0,1] for the coverage edge weight.  Defined here (top
-// of TU) so the graph edge-weight loops below can call it; data is filled in the
-// sketch loop before the in-place Spearman rank transform.
-static inline double cal_depth_wjac(size_t r1, size_t r2) {
-  if (g_depth_raw.empty() || num_depth_samples == 0) return 0.0;
-  const float *a = g_depth_raw.data() + r1 * num_depth_samples;
-  const float *b = g_depth_raw.data() + r2 * num_depth_samples;
-  const bool norm = !g_depth_colnorm.empty();
-  double mn = 0.0, mx = 0.0;
-  for (size_t i = 0; i < num_depth_samples; ++i) {
-    double x = a[i], y = b[i];
-    if (norm) { const double s = g_depth_colnorm[i]; x *= s; y *= s; }
-    if (x < y) { mn += x; mx += y; } else { mn += y; mx += x; }
-  }
-  if (mx <= 0.0) return 0.0;
-  return mn / mx;
-}
-
-// T_i on the same non-negative normalised coverage as cal_depth_wjac.
 static void rebuild_depth_wjac_totals() {
   g_depth_wjac_tot.clear();
   if (g_depth_raw.empty() || num_depth_samples <= 0) return;
@@ -299,9 +268,8 @@ static void rebuild_depth_wjac_totals() {
   }
 }
 
-// Jaccard of non-negative vectors satisfies
-//   J_ij <= min(T_i, T_j) / max(T_i, T_j).
-
+// The original Jaccard total ratio is an independent screen. It does
+// not bound the normalized mean absolute difference.
 static inline bool wjac_total_bound_rejects(size_t i, size_t j) {
   if (!g_wjac_bound_on) return false;
   const double ti = g_depth_wjac_tot[i];
@@ -321,67 +289,6 @@ static void prepare_coverage_edge_scoring() {
   g_wjac_bound_cut_adj = (cut > 0.0) ? (cut * (1.0 - 1e-6) - 1e-12) : 0.0;
   if (!(g_wjac_bound_cut_adj > 0.0)) g_wjac_bound_on = false;
   rb_apply_edge_weight_schedule();
-}
-
-#include "impl/rb_coverage.h"
-
-static inline double cal_depth_mean_ratio(size_t r1, size_t r2) {
-  if (g_depth_raw.empty()) return 0.0;
-  const float *a = g_depth_raw.data() + r1 * num_depth_samples;
-  const float *b = g_depth_raw.data() + r2 * num_depth_samples;
-  // Per-feature normalization cancels within each min/max ratio. The input
-  // sample count selects this path; all available coverage columns contribute.
-  return rb_mean_coverage_ratio(num_depth_samples,
-      [&](size_t s) { return (double)a[s]; },
-      [&](size_t s) { return (double)b[s]; });
-}
-
-// Fast Pearson-on-ranks for two LARGE contigs via the precomputed unit vectors:
-// corr(i,j) == Σ_k u_i[k]·u_j[k] (g_depth_unit holds centered+L2-normalised rank
-// rows).  Pure FMA dot product — no per-element division, no per-pair sqrt — and
-// auto-vectorises.  Falls back to the Welford cal_depth_corr when the unit cache
-// is absent (e.g. centroid/small-contig variants build their own unit vectors).
-static inline double depth_corr_fast(size_t i, size_t j) {
-  if (g_depth_unit.empty()) return cal_depth_corr(i, j);
-  const float *a = g_depth_unit.data() + i * num_depth_samples;
-  const float *b = g_depth_unit.data() + j * num_depth_samples;
-  const size_t S = num_depth_samples;
-  size_t k = 0;
-  double s = 0.0;
-#if defined(__AVX512F__)
-  // Two float FMA accumulators (16 lanes each) for ILP, then one horizontal
-  // reduce — same pattern as k4_cosine_sim.  Unit rows are L2-normalised so the
-  // dot lies in [-1,1]; float accumulation error (~S·1e-7) is far below the
-  // edge-weight granularity.  S < 16 skips this entirely
-  // and uses the scalar double tail below, unchanged.
-  __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
-  for (; k + 32 <= S; k += 32) {
-    acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k),      _mm512_loadu_ps(b + k),      acc0);
-    acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k + 16), _mm512_loadu_ps(b + k + 16), acc1);
-  }
-  for (; k + 16 <= S; k += 16)
-    acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k), _mm512_loadu_ps(b + k), acc0);
-  if (k > 0) s = (double)_mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
-#elif defined(__AVX2__)
-  // AVX2 fallback: two 8-lane accumulators (mul+add; no FMA dependency so it
-  // works on plain AVX2 hosts).  S < 8 skips this and uses the scalar tail.
-  __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
-  for (; k + 16 <= S; k += 16) {
-    acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(a + k),     _mm256_loadu_ps(b + k)));
-    acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_loadu_ps(a + k + 8), _mm256_loadu_ps(b + k + 8)));
-  }
-  for (; k + 8 <= S; k += 8)
-    acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k)));
-  if (k > 0) {
-    __m256 v8 = _mm256_add_ps(acc0, acc1);
-    __m128 lo = _mm_add_ps(_mm256_castps256_ps128(v8), _mm256_extractf128_ps(v8, 1));
-    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
-    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 0x1));
-    s = (double)_mm_cvtss_f32(lo);
-  }
-#endif
-  for (; k < S; ++k) s += (double)a[k] * (double)b[k];
-  return s;
 }
 
 // Vectorised float dot of two unit (centered+L2-normalised) rows of length S.
@@ -535,37 +442,10 @@ static inline int32_t unit_dot_q8_vnni(const int8_t *__restrict__ a,
 }
 #endif
 
-static inline double depth_edge_term(size_t i, size_t j, bool &ok) {
-  ok = true;
-  if (low_sample_coverage()) return cal_depth_mean_ratio(i, j);
-  const double corr = depth_corr_fast(i, j);
-  if (!std::isfinite(corr) || corr < -0.3) { ok = false; return 0.0; }
-  const double wj = cal_depth_wjac(i, j);
-  return std::isfinite(wj) ? std::min(std::max(corr, 0.0), std::clamp(wj, 0.0, 1.0)) : 0.0;
-}
-
-// PMH selects neighbours. Coverage determines the edge weight.
-static inline double depth_graph_raw_weight(size_t i, size_t j,
-                                           StoredDistance composition) {
-  if (num_depth_samples == 0) return (double)composition;
-  bool ok;
-  const double depth = depth_edge_term(i, j, ok);
-  if (!ok) return 0.0;
-  return depth;
-}
-
 static inline StoredDistance rb_apply_depth_weight(double w) {
   if (num_depth_samples > 0 &&
       (!std::isfinite(w) || w < (double)min_edge_weight)) return 0.0f;
   return (StoredDistance)w;
-}
-
-static inline StoredDistance depth_graph_edge_score(size_t i, size_t j,
-                                                    StoredDistance composition) {
-  // Bound is applied here (post mutual top-N), never during PMH heap selection.
-  if (num_depth_samples > 0 && wjac_total_bound_rejects(i, j)) return 0.0f;
-  double w = depth_graph_raw_weight(i, j, composition);
-  return rb_apply_depth_weight(w);
 }
 
 #ifdef RB_TEST_HOOKS
@@ -2991,8 +2871,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
   verbose_message("Edge weighting: S=%zu; %s; coverage columns=%zu; "
                     "PMH selects candidate neighbours\n", g_coverage_samples,
-                    low_sample_coverage() ? "mean coverage-feature ratio" :
-                                            "coverage only",
+                    low_sample_coverage() ? "absolute depth + MAPQ ratios" :
+                                            "absolute depth + MAPQ ranks",
                     num_depth_samples);
   {
     g_pmh_m    = sketch_size;
@@ -3114,11 +2994,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         g_validate_pmh_top);
   }
 
-  // Precompute centered + L2-normalised rank vectors once (depth_matrix is fully
-  // rank-transformed by now).  Lets the O(E·S) edge-weight corr term be a pure
-  // dot product (depth_corr_fast) instead of the per-pair Welford (3 div/sample +
-  // 2 sqrt/pair).  Cost: one O(N·S) pass.  Identical Pearson-on-ranks value the
-  // abdfirst prune already relies on, so edge weights match within float noise.
+  // The candidate screen uses the full raw depth ranks.
   if (g_coverage_samples >= 3) {
     const size_t S = num_depth_samples;
     g_depth_unit.assign(nobs * S, 0.0f);
@@ -3152,8 +3028,9 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     if (!g_win8.empty()) std::vector<rb_winners::WinnerBlock>().swap(g_win8);
     if (!g_win16.empty()) std::vector<uint16_t>().swap(g_win16);
     if (!g_win_flat.empty()) std::vector<uint32_t>().swap(g_win_flat);
-    // Transform existing dual depths while the CPU workers score the graph.
-    marker.prepare(rb_marker_inputs());
+    // Candidate selection is complete. The score and post-clustering
+    // now share the same depth features and column normalization.
+    const auto &depth = marker.prepare(rb_marker_inputs());
     if (!g_gfa_file.empty()) inject_gfa_edges(g);
 
     // Score the shared graph once at the Fisher neutral threshold.
@@ -3164,6 +3041,17 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       size_t ne = g.getEdgeCount();
       g.edgeScore.resize(ne);
       prepare_coverage_edge_scoring();
+
+      // Reuse the candidate rank buffer for the scoring profiles. Keep
+      // depth.x unranked for length-weighted averages during refinement.
+      const float *rows = depth.x.data();
+      if (!low_sample_coverage()) {
+#pragma omp parallel for schedule(dynamic, 64)
+        for (size_t i = 0; i < nobs; ++i)
+          rb_coverage::project(depth.row(i), g_depth_unit.data() + i * depth.d,
+                               g_coverage_samples);
+        rows = g_depth_unit.data();
+      }
 
       uint64_t wjac_skipped = 0;
 #pragma omp parallel for schedule(runtime) reduction(+:wjac_skipped)
@@ -3179,7 +3067,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
           ++wjac_skipped;
           continue;
         }
-        const double w = depth_graph_raw_weight(i, j, g.sComp[e]);
+        const double w = rb_coverage::edge_weight(rows + i * depth.d, rows + j * depth.d,
+                                                   depth.factors);
         g.edgeScore[e] = rb_apply_depth_weight(w);
       }
       if (wjac_skipped)
@@ -3188,7 +3077,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
             "candidate edges (bound < τ_F)\n",
             (unsigned long long)wjac_skipped, ne);
 #ifdef RB_TEST_HOOKS
-      dump_coverage_edge_scores(g);
+      dump_coverage_edge_scores(g, rows, depth.factors);
 #endif
     }
 
