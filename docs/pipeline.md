@@ -43,12 +43,13 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    complement of `x`. Palindromic 4-mers (`x = rc(x)`) are counted once and
    therefore use `e_c(x)=P_c(x)` rather than `2P_c(x)`. A denominator at or
    below `1e-14` gives zero weight.
-2. **Bounded candidate graph.** For more than 25,000 large contigs, the
-   tiled graph builder uses mutual top-`--max-edges` PMH neighbourhoods
-   (default 200). With three or more samples the existing rank screen
-   uses the original coverage columns. Small assemblies retain the direct
-   PMH neighbour scan. The total-depth screen also uses the original
-   coverage columns. These screens precede the shared edge score.
+2. **Bounded candidate graph.** The tiled graph builder uses mutual top-`--max-edges` PMH neighbourhoods
+   (default 200). With at least three samples, a positive PMH pair must satisfy $s_U \\ge \\tau$ before it can
+   enter either endpoint's top-N heap. Here $s_U$ is the same MAPQ rank
+   similarity used for final coverage edge weights.
+   Screening before admission can change which pairs fill the available
+   slots. With one or two samples the same mutual PMH search runs without
+   a rank screen. The candidate rule is independent of assembly size.
 3. **Coverage-only edge weighting.** For $m$ samples let $A$ and $U$ denote
    all-read and MAPQ-filtered depths. Let $a_j$ be the mean all-read depth
    among large contigs in sample $j$. Store $x_j=\sqrt{A_j}$ and use the
@@ -130,17 +131,24 @@ Refresh the MAPQ ranks after each join when using Spearman correlation.
 
 ### Nearest-centre recruitment
 
-Freeze centres of clusters reaching `--min-bin-size` (default 200,000 bp).
+Freeze the centres and marker unions of clusters reaching `--min-bin-size` (default 200,000 bp).
 For each unassigned contig, including members of smaller clusters, find
 the unique nearest core in each depth channel using that channel's terms
 of $D$. Both channels must choose the same core. If the contig has no MAPQ
 signal, use the unique minimum of the joint distance instead.
 
-The selected core must satisfy $D(x_i,\mu_B)\le1$. Search all observed
-centres before applying this radius. Ties in a required search leave the
-contig unassigned. All-zero profiles cannot take part in new matches.
-Recruitment runs once and ignores marker hits, so recruits can introduce
-duplicate marker groups.
+Merging and recruitment share the compatibility test
+$D(X,Y)\\le1$ and $M_X\\cap M_Y=\\varnothing$. The radius is mathematically
+equivalent to $(s_A+s_U)/2\\ge\\tau$. Both paths use the original mean of
+the two normalized distances for the floating-point comparison. Search
+all observed centres before testing the chosen core. A tie or a marker
+conflict leaves the query unassigned. All-zero dual profiles cannot
+establish a match. With at least three samples a constant MAPQ profile
+has zero rank similarity and cannot pass the joint radius even at $s_A=1$.
+
+Recruitment reads assembly-wide marker hits for long and short contigs,
+including released members. The parallel pass uses frozen core marker
+sets throughout, so two recruits may share a marker absent from the core.
 
 ### Exact batched search
 

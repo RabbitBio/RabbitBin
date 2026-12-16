@@ -337,7 +337,7 @@ int main() {
   check_partition("marker recheck", {1, 1, 1, 1}, {{0}, {1}, {2}}, 0, {0, 0, 1, -1},
                   "0 119 119\n2 119\n");
   check_partition("released singleton shares core marker", {1, 1, 1}, {{0, 1}, {2}},
-                  5000, {0, 0, 0}, "0 1\n2 1\n");
+                  5000, {0, 0, -1}, "0 1\n2 1\n");
   // Nonconsecutive rows, a small component and two queries. Core IDs follow
   // split traversal order, independent of the first row in each core.
   check_partition("split order", {9, 1, 7, 9, 1, 1, 9}, {{1, 4}, {2}, {0, 3}}, 5000,

@@ -55,25 +55,6 @@ using std::cout;
 using std::endl;
 namespace po = boost::program_options;
 
-// always use double when summing many values together to avoid precision issues
-
-// for composition and depth_matrix calcs use float when SURPRISINGLY_NOT_FASTER is defined
-//#define SURPRISINGLY_NOT_FASTER
-#ifdef SURPRISINGLY_NOT_FASTER
-typedef float CALC_TYPE;
-#else
-typedef double CALC_TYPE;
-#endif
-
-// use floats for most every value when NO_MEASUREABLE_DIFFERNCE_SMALLER_CALC is
-// defined
-//#define NO_MEASUREABLE_DIFFERNCE_SMALLER_CALC
-#ifdef NO_MEASUREABLE_DIFFERNCE_SMALLER_CALC
-typedef float Distance;
-#else
-typedef double Distance;
-#endif
-
 // use floats to store larger arrays and matrixes when SMALLER_STORED is defined
 #define SMALLER_STORED
 #ifdef SMALLER_STORED

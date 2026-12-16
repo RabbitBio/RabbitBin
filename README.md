@@ -7,8 +7,9 @@ from ProbMinHash sketches and dual-channel depth, runs Fisher label
 propagation once. [Post-clustering](docs/pipeline.md#post-clustering)
 uses repeated markers to support splitting heterogeneous clusters and
 prevents merges between clusters that share markers. Recruitment requires
-a unique nearest core within the merge radius and agreement between the
-two depth channels when MAPQ support is available.
+agreement between the unique nearest cores in both channels when MAPQ is
+observed. The selected core must lie within the merge radius and share no
+marker group with the contig. Core centres and marker sets stay frozen.
 Binning works offline without Python or external `samtools`.
 
 [Install](#installation) · [Prepare inputs](#input-requirements) ·

@@ -7,6 +7,11 @@ static void dump_coverage_edge_scores(const Graph &g, const float *rows,
   if (num_depth_samples == 0) return;
   const char *path = rb_getenv("RB_PAIR_DUMP");
   if (!path || !*path) return;
+  const double tau = rb_coverage::cutoff;
+  if (rb_apply_depth_weight(std::nextafter(tau, 0.)) != 0.f ||
+      rb_apply_depth_weight(tau) != StoredDistance(tau) ||
+      rb_apply_depth_weight(std::nextafter(tau, 1.)) == 0.f)
+    throw std::runtime_error("Fisher edge threshold must include equality at double precision");
   FILE *f = fopen(path, "w");
   if (!f) {
     cerr << "[Warn] RB_PAIR_DUMP: cannot open " << path << "\n";

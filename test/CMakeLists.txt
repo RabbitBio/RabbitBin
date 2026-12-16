@@ -133,6 +133,13 @@ add_test(NAME test_marker_index COMMAND test_marker_index)
 add_executable(test_marker_model test_marker_model.cpp)
 target_link_libraries(test_marker_model PRIVATE rb_marker OpenMP::OpenMP_CXX)
 add_test(NAME test_marker_model COMMAND test_marker_model)
+add_executable(test_depth_blocks test_depth_blocks.cpp)
+target_compile_options(test_depth_blocks PRIVATE -ffp-contract=off)
+if(RABBITBIN_NATIVE_ARCH AND COMPILER_SUPPORTS_MARCH_NATIVE)
+  target_compile_options(test_depth_blocks PRIVATE -march=native)
+endif()
+target_link_libraries(test_depth_blocks PRIVATE rb_marker OpenMP::OpenMP_CXX)
+add_test(NAME test_depth_blocks COMMAND test_depth_blocks)
 add_test(NAME test_marker_installation
          COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/marker_smoke.sh $<TARGET_FILE:rabbitbin>)
 

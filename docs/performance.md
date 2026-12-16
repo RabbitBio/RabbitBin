@@ -11,15 +11,11 @@ Build with `-DNO_TESTING=OFF` and run `ctest --test-dir build` for the
 edge and depth regression checks. Only the uninstalled test driver exports
 the internal edge scores and depth matrices used by these tests.
 
-The fused graph's portable abundance filter batches dot products over a
-transposed copy of the rank vectors. It rejects a pair only outside a
-conservative floating-point error bound; every survivor still uses the
-original dot calculation before PMH and top-k selection. Set
-`RABBIT_NO_ABD_BATCH=1` for a differential run with the original dot path.
-Existing integer/VNNI filters retain precedence when enabled. PMH score
-conversion is cached for each possible integer winner-match count using the
-same correction and clamp as the direct calculation. These optimizations do
-not change thresholds, sample handling, random seeds or neighbour tie-breaking.
+The fused graph shares projected MAPQ ranks with edge scoring. Each
+unordered PMH pair that can still enter a heap is screened before top-N
+admission on multi-sample inputs. Packed winner comparisons, the cached
+count-to-score conversion, tiled workers and deterministic heap ordering
+are shared across both sample regimes.
 
 For coordinate-sorted BAM input, byte-range workers write complete interior
 contigs directly to their depth column and retain only boundary contigs for
@@ -52,6 +48,7 @@ earlier versions of the binning pipeline.
   contigs. Post-clustering uses whole-contig depth. Only
   `--export-fragment-depth` requests half-contig measurements from the BAM reader.
 * Marker scanning can overlap BAM reading and sketch construction. The
-  dual-depth transform can overlap graph scoring and clustering. The split decision
-  uses both results after label propagation. Measure elapsed time for the full
+  dual-depth transform precedes candidate selection so screening and edge
+  weighting read the same projections. Refinement joins the marker scan after
+  label propagation. Measure elapsed time for the full
   process to account for this overlap.
