@@ -12,17 +12,17 @@ static void dump_coverage_edge_scores(const Graph &g, const float *rows,
     cerr << "[Warn] RB_PAIR_DUMP: cannot open " << path << "\n";
     return;
   }
-  fprintf(f, "name_i\tname_j\tsComp\tabsolute\trelative\traw\tfiltered\tweight\n");
+  fprintf(f, "name_i\tname_j\tsComp\tabsolute\trelative\traw\tweight\n");
   for (size_t e = 0; e < g.from.size(); ++e) {
     if (edge_is_gfa(g.sComp[e])) continue;
     const size_t i = g.from[e], j = g.to[e];
     if (i >= contig_names.size() || j >= contig_names.size()) continue;
     const float *x = rows + i * num_depth_samples, *y = rows + j * num_depth_samples;
     const auto sim = rb_coverage::compare(x, y, factors);
-    fprintf(f, "%s\t%s\t%.9g\t%.9g\t%.9g\t%.9g\t%d\t%.9g\n",
+    fprintf(f, "%s\t%s\t%.9g\t%.9g\t%.9g\t%.9g\t%.9g\n",
             contig_names[i].c_str(), contig_names[j].c_str(), (double)g.sComp[e],
             sim.absolute, sim.relative, rb_coverage::edge_weight(x, y, factors),
-            wjac_total_bound_rejects(i, j), (double)g.edgeScore[e]);
+            (double)g.edgeScore[e]);
   }
   fclose(f);
   verbose_message("RB_PAIR_DUMP: wrote %zu candidate pairs to %s\n",

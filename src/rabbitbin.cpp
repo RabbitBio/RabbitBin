@@ -104,24 +104,12 @@ static size_t      g_validate_pmh_top     = 400;
 static std::string g_audit_graph_gold;
 static std::string g_audit_graph_out;
 
-// Pre-rank depths, shared by the graph and marker refinement.
-static std::vector<float> g_depth_raw;
-static inline const std::vector<float> &large_means() { return g_depth_raw; }
-static std::vector<double> g_depth_colnorm;        // num_depth_samples (empty = no norm)
-// Preserve the original total-depth screen on the full raw coverage
-// columns after mutual top-N selection and before scoring the two channels.
-static std::vector<double> g_depth_wjac_tot;
-static bool g_wjac_bound_on = true;
-static double g_wjac_bound_cut_adj = 0.0;  // τ with a conservative float margin
 // Independent input samples, before BAM dual-depth or auxiliary columns are
 // appended. The ordinary coverage block occupies the first of these columns.
 static size_t g_coverage_samples = 0;
 static inline bool low_sample_coverage() {
   return g_coverage_samples > 0 && g_coverage_samples <= 2;
 }
-// Unit ranks of the concatenated raw depths for candidate selection.
-static std::vector<float>  g_depth_unit;           // nobs × num_depth_samples (unit ranks)
-
 // Contig-specific enrichment of canonical 4-mers feeds ProbMinHash4.
 static constexpr int g_pmh_k = 4;
 static uint32_t g_pmh_m    = 0;           // = sketch_size (registers)
@@ -241,206 +229,6 @@ static void rb_apply_edge_weight_schedule() {
   }
   omp_set_schedule(kind, chunk);
 }
-
-static bool rb_env_wjac_bound_on() {
-  const char *e = rb_getenv("RABBIT_WJAC_BOUND");
-  return !e || e[0] != '0';
-}
-
-static void rebuild_depth_wjac_totals() {
-  g_depth_wjac_tot.clear();
-  if (g_depth_raw.empty() || num_depth_samples <= 0) return;
-  const size_t S = (size_t)num_depth_samples;
-  if (S == 0 || (g_depth_raw.size() % S) != 0) return;
-  const size_t n = g_depth_raw.size() / S;
-  g_depth_wjac_tot.assign(n, 0.0);
-  const bool norm = !g_depth_colnorm.empty();
-#pragma omp parallel for schedule(static)
-  for (size_t r = 0; r < n; ++r) {
-    const float *a = g_depth_raw.data() + r * S;
-    double t = 0.0;
-    for (size_t s = 0; s < S; ++s) {
-      double x = (double)a[s];
-      if (norm) x *= g_depth_colnorm[s];
-      if (x > 0.0) t += x;
-    }
-    g_depth_wjac_tot[r] = t;
-  }
-}
-
-// The original Jaccard total ratio is an independent screen. It does
-// not bound the normalized mean absolute difference.
-static inline bool wjac_total_bound_rejects(size_t i, size_t j) {
-  if (!g_wjac_bound_on) return false;
-  const double ti = g_depth_wjac_tot[i];
-  const double tj = g_depth_wjac_tot[j];
-  if (!(ti > 0.0) || !(tj > 0.0)) return true;  // all-zero → J = 0
-  const double lo = ti < tj ? ti : tj;
-  const double hi = ti < tj ? tj : ti;
-  // lo/hi < τ_adj  ⇔  lo < hi * τ_adj  (both positive; no per-edge division)
-  return lo < hi * g_wjac_bound_cut_adj;
-}
-
-static void prepare_coverage_edge_scoring() {
-  g_wjac_bound_on = rb_env_wjac_bound_on() && !low_sample_coverage();
-  rebuild_depth_wjac_totals();
-  if (g_wjac_bound_on && g_depth_wjac_tot.empty()) g_wjac_bound_on = false;
-  const double cut = g_wjac_bound_on ? min_edge_weight : 0.0;
-  g_wjac_bound_cut_adj = (cut > 0.0) ? (cut * (1.0 - 1e-6) - 1e-12) : 0.0;
-  if (!(g_wjac_bound_cut_adj > 0.0)) g_wjac_bound_on = false;
-  rb_apply_edge_weight_schedule();
-}
-
-// Vectorised float dot of two unit (centered+L2-normalised) rows of length S.
-// Used by the abundance-first prune in the O(N²/2) graph pass, evaluated for
-// EVERY candidate pair, so vectorising it is the single biggest pair-pass win on
-// many-sample data.  Float accumulation differs slightly with SIMD reduction;
-// the caller therefore keeps a 1e-4 conservative margin around the exact prune
-// bound to absorb that round-off.
-static inline float unit_dot_f(const float *__restrict__ a,
-                               const float *__restrict__ b, uint32_t S) {
-  uint32_t k = 0;
-  float r = 0.0f;
-#if defined(__AVX512F__)
-  __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
-  for (; k + 32 <= S; k += 32) {
-    acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k),      _mm512_loadu_ps(b + k),      acc0);
-    acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k + 16), _mm512_loadu_ps(b + k + 16), acc1);
-  }
-  for (; k + 16 <= S; k += 16)
-    acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k), _mm512_loadu_ps(b + k), acc0);
-  // Keep a non-multiple-of-16 tail in SIMD instead of dropping back to a
-  // dependency-chained scalar loop for every candidate pair.  Masked loads do
-  // not access beyond the row and zero inactive lanes.
-  if (k < S) {
-    const uint32_t rem = S - k;  // 1..15 (the full vectors were consumed above)
-    const __mmask16 mask = (__mmask16)((1u << rem) - 1u);
-    const __m512 va = _mm512_maskz_loadu_ps(mask, a + k);
-    const __m512 vb = _mm512_maskz_loadu_ps(mask, b + k);
-    acc0 = _mm512_fmadd_ps(va, vb, acc0);
-    k = S;
-  }
-  if (k > 0) r = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
-#elif defined(__AVX2__)
-  __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
-  for (; k + 16 <= S; k += 16) {
-    acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(a + k),     _mm256_loadu_ps(b + k)));
-    acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_loadu_ps(a + k + 8), _mm256_loadu_ps(b + k + 8)));
-  }
-  for (; k + 8 <= S; k += 8)
-    acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k)));
-  if (k > 0) {
-    __m256 v8 = _mm256_add_ps(acc0, acc1);
-    __m128 lo = _mm_add_ps(_mm256_castps256_ps128(v8), _mm256_extractf128_ps(v8, 1));
-    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
-    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 0x1));
-    r = _mm_cvtss_f32(lo);
-  }
-#endif
-  for (; k < S; ++k) r += a[k] * b[k];
-  return r;
-}
-
-#if defined(__AVX512F__)
-// Preloaded left-hand side for the common short abundance rows.  The four
-// cases below intentionally reproduce unit_dot_f's accumulator assignment and
-// horizontal-reduction order exactly; only the repeated loads of row `a` and
-// the generic loop bookkeeping are removed.  Used in small batches so these
-// registers are not kept live across the much larger PMH/heap-update kernel.
-struct UnitDotLeft64 {
-  __m512 a0, a1, a2, a3;
-  __mmask16 tail;
-  uint8_t kind;  // 1:16..31, 2:32..47, 3:48..63, 4:64
-};
-
-static inline bool unit_dot_left64_init(UnitDotLeft64 &p,
-                                        const float *__restrict__ a,
-                                        uint32_t S) {
-  if (S < 16 || S > 64) return false;
-  p.a0 = _mm512_loadu_ps(a);
-  p.a1 = p.a2 = p.a3 = _mm512_setzero_ps();
-  p.tail = 0;
-  if (S < 32) {
-    p.kind = 1;
-    const uint32_t rem = S - 16;
-    if (rem) {
-      p.tail = (__mmask16)((1u << rem) - 1u);
-      p.a1 = _mm512_maskz_loadu_ps(p.tail, a + 16);
-    }
-  } else if (S < 48) {
-    p.kind = 2;
-    p.a1 = _mm512_loadu_ps(a + 16);
-    const uint32_t rem = S - 32;
-    if (rem) {
-      p.tail = (__mmask16)((1u << rem) - 1u);
-      p.a2 = _mm512_maskz_loadu_ps(p.tail, a + 32);
-    }
-  } else if (S < 64) {
-    p.kind = 3;
-    p.a1 = _mm512_loadu_ps(a + 16);
-    p.a2 = _mm512_loadu_ps(a + 32);
-    const uint32_t rem = S - 48;
-    if (rem) {
-      p.tail = (__mmask16)((1u << rem) - 1u);
-      p.a3 = _mm512_maskz_loadu_ps(p.tail, a + 48);
-    }
-  } else {
-    p.kind = 4;
-    p.a1 = _mm512_loadu_ps(a + 16);
-    p.a2 = _mm512_loadu_ps(a + 32);
-    p.a3 = _mm512_loadu_ps(a + 48);
-  }
-  return true;
-}
-
-static inline float unit_dot_f_left64(const UnitDotLeft64 &p,
-                                      const float *__restrict__ b) {
-  __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
-  acc0 = _mm512_fmadd_ps(p.a0, _mm512_loadu_ps(b), acc0);
-  if (p.kind == 1) {
-    if (p.tail)
-      acc0 = _mm512_fmadd_ps(
-          p.a1, _mm512_maskz_loadu_ps(p.tail, b + 16), acc0);
-  } else {
-    acc1 = _mm512_fmadd_ps(p.a1, _mm512_loadu_ps(b + 16), acc1);
-    if (p.kind == 2) {
-      if (p.tail)
-        acc0 = _mm512_fmadd_ps(
-            p.a2, _mm512_maskz_loadu_ps(p.tail, b + 32), acc0);
-    } else {
-      acc0 = _mm512_fmadd_ps(p.a2, _mm512_loadu_ps(b + 32), acc0);
-      if (p.kind == 3) {
-        if (p.tail)
-          acc0 = _mm512_fmadd_ps(
-              p.a3, _mm512_maskz_loadu_ps(p.tail, b + 48), acc0);
-      } else {
-        acc1 = _mm512_fmadd_ps(p.a3, _mm512_loadu_ps(b + 48), acc1);
-      }
-    }
-  }
-  return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
-}
-#endif
-
-#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
-// Exact dot product of two signed int8 rows using VNNI's unsigned×signed
-// instruction. Biasing the left row by 128 makes it unsigned; subtracting
-// 128*sum(right) restores the signed dot. `stride` is padded to 64 bytes.
-static inline int32_t unit_dot_q8_vnni(const int8_t *__restrict__ a,
-                                       const int8_t *__restrict__ b,
-                                       size_t stride, int32_t bsum) {
-  __m512i acc = _mm512_setzero_si512();
-  const __m512i bias = _mm512_set1_epi8((char)0x80);
-  for (size_t k = 0; k < stride; k += 64) {
-    const __m512i av = _mm512_loadu_si512((const void *)(a + k));
-    const __m512i bv = _mm512_loadu_si512((const void *)(b + k));
-    const __m512i au = _mm512_add_epi8(av, bias);
-    acc = _mm512_dpbusd_epi32(acc, au, bv);
-  }
-  const int32_t biased = _mm512_reduce_add_epi32(acc);
-  return biased - 128 * bsum;
-}
-#endif
 
 static inline StoredDistance rb_apply_depth_weight(double w) {
   if (num_depth_samples > 0 &&
@@ -769,10 +557,6 @@ static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
 }
 
 // ── OMP reduction operators (must be visible before parallel loops) ───────
-#pragma omp declare reduction (merge_size_t : std::vector<size_t> : omp_out.insert(omp_out.end(), omp_in.begin(), omp_in.end()) )
-#pragma omp declare reduction (merge_graphnode : std::vector<GraphNodeId> : omp_out.insert(omp_out.end(), omp_in.begin(), omp_in.end()) )
-#pragma omp declare reduction (merge_dist : std::vector<Distance> : omp_out.insert(omp_out.end(), omp_in.begin(), omp_in.end()) )
-#pragma omp declare reduction (merge_storeddist : std::vector<StoredDistance> : omp_out.insert(omp_out.end(), omp_in.begin(), omp_in.end()) )
 
 
 // ── GFA assembly-graph edge injection (feature #1) ──────────────────────────
@@ -912,8 +696,8 @@ static void mge_write_table(const std::vector<size_t> &contig_binnum) {
   verbose_message("MGE: %zu circular/DTR contigs flagged -> %s\n", ncirc, path.c_str());
 }
 
-// ── Forward declarations for helpers used by build_similarity_graph ────────────────
-static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool);
+// Graph construction runs on the shared input worker pool.
+static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const float *profiles);
 
 // ═══════════════════════════════════════════════════════════════════════════
 // filesize  (unchanged)
@@ -2866,7 +2650,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
   // ── Build composition sketches ────────────────────────────────────────
   verbose_message("Building composition sketches%s. nobs=%zd k=%d m=%d\n",
-                  (g_coverage_samples >= 3 ? " + abundance ranking" : ""),
+                  (g_coverage_samples >= 3 ? " + MAPQ screening" : ""),
                   nobs, g_pmh_k, sketch_size);
 
   verbose_message("Edge weighting: S=%zu; %s; coverage columns=%zu; "
@@ -2887,24 +2671,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     verbose_message("ProbMinHash4 (k=%d, m=%u, baseline corrected)\n", g_pmh_k, g_pmh_m);
   }
 
-  // Spearman scratch buffer (one per thread, reused across iterations)
-  std::vector<StoredDistance> rowMat_proto(num_depth_samples);
-  std::vector<std::vector<StoredDistance>> threadRowMat(numThreads, rowMat_proto);
-
   // Per-thread reusable k-mer code buffer for the weighted ProbMinHash path.
   std::vector<std::vector<uint64_t>> threadPmhScratch(numThreads);
-
-  // Refinement needs the pre-rank depth values.
-  const auto *first = &depth_matrix(0, 0);
-  g_depth_raw.assign(first, first + size_t(nobs) * num_depth_samples);
-  // Normalize columns to compensate for different library sizes.
-  g_depth_colnorm.assign(num_depth_samples, 1.0);
-  for (size_t i = 0; i < (size_t)num_depth_samples; ++i) {
-    double s = 0.0;
-    for (size_t r = 0; r < nobs; ++r) s += g_depth_raw[r * num_depth_samples + i];
-    double mean = s / std::max<size_t>(nobs, 1);
-    g_depth_colnorm[i] = (mean > 1e-12) ? 1.0 / mean : 0.0;
-  }
 
   {
     ProgressTracker progress(nobs);
@@ -2919,15 +2687,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                           g_pmh_seed, wrow32, threadPmhScratch[tid]);
       }
 
-      // ── Spearman ranking (Fusion E): rank depth_matrix[r] in-place per thread
-      if (g_coverage_samples >= 3) {
-        auto &rowMat = threadRowMat[omp_get_thread_num()];
-        MatrixRowType rRow(depth_matrix, r);
-        std::copy(rRow.begin(), rRow.end(), rowMat.begin());
-        rank(rowMat, rowMat);
-        std::copy(rowMat.begin(), rowMat.end(), rRow.begin());
-      }
-
       if (verbose) {
         progress.track();
         if (omp_get_thread_num() == 0 && progress.isStepMarker())
@@ -2936,11 +2695,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     }
   }
 
-  verbose_message("Composition sketches ready%s. [%.1fGb / %.1fGb]"
-                  "                          \n",
-                  (g_coverage_samples >= 3 ? " + Spearman" : ""),
+  verbose_message("Composition sketches ready. [%.1fGb / %.1fGb]\n",
                   getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
-  if (g_coverage_samples >= 3) verbose_message("Calculated spearman for large contigs\n");
 
   // MGE circular/DTR detection (feature #2) MUST run here while the contig
   // sequences are still resident — they are released later to cap peak RSS.
@@ -2994,43 +2750,28 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         g_validate_pmh_top);
   }
 
-  // The candidate screen uses the full raw depth ranks.
-  if (g_coverage_samples >= 3) {
-    const size_t S = num_depth_samples;
-    g_depth_unit.assign(nobs * S, 0.0f);
-#pragma omp parallel for schedule(static) num_threads(numThreads)
-    for (size_t r = 0; r < nobs; ++r) {
-      double mean = 0.0;
-      for (size_t k = 0; k < S; ++k) mean += depth_matrix(r, k);
-      mean /= (double)S;
-      double ss = 0.0;
-      for (size_t k = 0; k < S; ++k) { double d = (double)depth_matrix(r, k) - mean; ss += d * d; }
-      if (ss > 0.0) {
-        const double inv = 1.0 / std::sqrt(ss);
-        float *u = g_depth_unit.data() + r * S;
-        for (size_t k = 0; k < S; ++k)
-          u[k] = (float)(((double)depth_matrix(r, k) - mean) * inv);
-      }
-    }
-  }
-
   BinMap cls;
   {
     Graph g(nobs);
-    if (nobs > 25000) {
-      gen_fused_graph(g, input_pool);
-    } else {
-      build_similarity_graph(g);
+    const auto &depth = marker.prepare(rb_marker_inputs());
+    // Bin centres need the undisturbed MAPQ features. Project the long rows
+    // once for both candidate selection and final graph scoring.
+    std::vector<float> projected;
+    const float *rows = depth.x.data();
+    if (g_coverage_samples >= 3) {
+      projected.resize(nobs * depth.d);
+#pragma omp parallel for schedule(dynamic, 64)
+      for (size_t i = 0; i < nobs; ++i)
+        rb_coverage::project(depth.row(i), projected.data() + i * depth.d, g_coverage_samples);
+      rows = projected.data();
     }
+    build_candidate_graph(g, *input_pool, rows);
 
     // PMH winner arrays fed only graph construction and can be released
     // before edge scoring, clustering, and refinement.
     if (!g_win8.empty()) std::vector<rb_winners::WinnerBlock>().swap(g_win8);
     if (!g_win16.empty()) std::vector<uint16_t>().swap(g_win16);
     if (!g_win_flat.empty()) std::vector<uint32_t>().swap(g_win_flat);
-    // Candidate selection is complete. The score and post-clustering
-    // now share the same depth features and column normalization.
-    const auto &depth = marker.prepare(rb_marker_inputs());
     if (!g_gfa_file.empty()) inject_gfa_edges(g);
 
     // Score the shared graph once at the Fisher neutral threshold.
@@ -3040,21 +2781,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                       getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
       size_t ne = g.getEdgeCount();
       g.edgeScore.resize(ne);
-      prepare_coverage_edge_scoring();
-
-      // Reuse the candidate rank buffer for the scoring profiles. Keep
-      // depth.x unranked for length-weighted averages during refinement.
-      const float *rows = depth.x.data();
-      if (!low_sample_coverage()) {
-#pragma omp parallel for schedule(dynamic, 64)
-        for (size_t i = 0; i < nobs; ++i)
-          rb_coverage::project(depth.row(i), g_depth_unit.data() + i * depth.d,
-                               g_coverage_samples);
-        rows = g_depth_unit.data();
-      }
-
-      uint64_t wjac_skipped = 0;
-#pragma omp parallel for schedule(runtime) reduction(+:wjac_skipped)
+      rb_apply_edge_weight_schedule();
+#pragma omp parallel for schedule(runtime)
       for (size_t e = 0; e < ne; ++e) {
         size_t i = g.from[e], j = g.to[e];
         if (edge_is_gfa(g.sComp[e])) {
@@ -3062,20 +2790,10 @@ static int rb_cmd_bin(int ac, char *av[]) try {
           g.edgeScore[e] = (StoredDistance)g_gfa_weight;
           continue;
         }
-        if (wjac_total_bound_rejects(i, j)) {
-          g.edgeScore[e] = 0.0f;
-          ++wjac_skipped;
-          continue;
-        }
         const double w = rb_coverage::edge_weight(rows + i * depth.d, rows + j * depth.d,
                                                    depth.factors);
         g.edgeScore[e] = rb_apply_depth_weight(w);
       }
-      if (wjac_skipped)
-        verbose_message(
-            "Coverage Jaccard total-sum bound skipped %llu / %zu "
-            "candidate edges (bound < τ_F)\n",
-            (unsigned long long)wjac_skipped, ne);
 #ifdef RB_TEST_HOOKS
       dump_coverage_edge_scores(g, rows, depth.factors);
 #endif
@@ -3091,8 +2809,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     }
 
     std::vector<StoredDistance>().swap(g.sComp);
-    std::vector<double>().swap(g_depth_wjac_tot);
-    std::vector<float>().swap(g_depth_unit);
+    std::vector<float>().swap(projected);
 
     // ── 4. Build incidence list ────────────────────────────────────────
     // Clamp edgeScore to (0, 1-eps): Boost 1.66 cdf(chi_squared, x) throws when

@@ -1,39 +1,3 @@
-// Depth correlations and bin output paths.
-template <typename D>
-double _cal_depth_corr(size_t r1, size_t r2, const Matrix &depth1,
-                     const Matrix &depth2) {
-  assert(num_depth_samples > 1);
-  double sum_xsq = 0.0, sum_ysq = 0.0, sum_cross = 0.0;
-  D ratio, delta_x, delta_y;
-  double mean_x = 0.0, mean_y = 0.0;
-  D r = 0.0;
-
-  for (int i = 0; i < (int)num_depth_samples; ++i) {
-    D m1 = depth1(r1, i);
-    D m2 = depth2(r2, i);
-    if (i == 0) { mean_x = m1; mean_y = m2; continue; }
-    D i_plus1 = i + 1;
-    ratio = i / i_plus1;
-    delta_x = m1 - mean_x;
-    delta_y = m2 - mean_y;
-    sum_xsq   += delta_x * delta_x * ratio;
-    sum_ysq   += delta_y * delta_y * ratio;
-    sum_cross += delta_x * delta_y * ratio;
-    mean_x += delta_x / i_plus1;
-    mean_y += delta_y / i_plus1;
-  }
-  if (sum_xsq <= 0.0 || sum_ysq <= 0.0) return 0.0;
-  r = sum_cross / (sqrt(sum_xsq) * sqrt(sum_ysq));
-  if (!std::isfinite(r)) return 0.0;
-  return r;
-}
-
-double cal_depth_corr(size_t r1, size_t r2, bool second_is_small) {
-  return _cal_depth_corr<CALC_TYPE>(r1, r2,
-                                  depth_matrix,
-                                  second_is_small   ? small_depth_matrix     : depth_matrix);
-}
-
 void promote_singleton_bins(BinMap &cls, size_t minimum) {
   verbose_message("There are %d bins already\n", cls.size());
   std::unordered_set<size_t> large_unbinned;

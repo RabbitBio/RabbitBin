@@ -74,6 +74,13 @@ struct Similarity {
   }
 };
 
+// The second half of each projected multi-sample row holds unit MAPQ ranks.
+inline double mapq_rank_similarity(const float *x, const float *y, int samples) {
+  double dot = 0.;
+  for (int j = samples; j < 2 * samples; ++j) dot += double(x[j]) * y[j];
+  return std::clamp(dot, 0., 1.);
+}
+
 // Each input is [sqrt(all-read depth), MAPQ depth or unit ranks].
 // Factors are inverse square roots of mean depth across long contigs.
 inline Similarity compare(const float *x, const float *y, const std::vector<double> &factors) {
@@ -86,9 +93,7 @@ inline Similarity compare(const float *x, const float *y, const std::vector<doub
     for (int j = m; j < 2 * m; ++j) ratios.add(x[j], y[j]);
     return {absolute, ratios.similarity()};
   }
-  double dot = 0.;
-  for (int j = m; j < 2 * m; ++j) dot += double(x[j]) * y[j];
-  return {absolute, std::clamp(dot, 0., 1.)};
+  return {absolute, mapq_rank_similarity(x, y, m)};
 }
 
 inline double edge_weight(const float *x, const float *y, const std::vector<double> &factors) {

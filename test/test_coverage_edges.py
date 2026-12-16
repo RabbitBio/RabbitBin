@@ -1,4 +1,4 @@
-"""Check normalized absolute depth, MAPQ similarity and the original total-depth screen."""
+"""Check normalized absolute depth, MAPQ similarity."""
 
 import csv
 import math
@@ -64,25 +64,20 @@ def check_edges(rows, samples, profiles):
                    for x, y, mean in zip(a[:samples], b[:samples], means)) / samples
         absolute = max(0.0, 1.0 - diff)
         u, v = a[samples:], b[samples:]
-        filtered = False
         if samples >= 3:
             # Proportions and their square roots preserve within-row order.
             relative = max(0.0, spearman(u, v))
             raw = min(absolute, relative)
-            ta, tb = (sum(x / mu for x, mu in zip(p, means)) for p in (a, b))
-            filtered = min(ta, tb) <= 0 or min(ta, tb) < max(ta, tb) * (
-                DEFAULT_EDGE_CUTOFF * (1 - 1e-6) - 1e-12)
         else:
             ratios = [min(x, y) / max(x, y) for x, y in zip(u, v) if max(x, y)]
             relative = sum(ratios) / len(ratios) if ratios else 1.0
             count = sum(max(x, y) > 0 for x, y in zip(a[:samples], b[:samples]))
             total = count + len(ratios)
             raw = (count * absolute + sum(ratios)) / total if total else 0.0
-        weight = raw if not filtered and raw >= DEFAULT_EDGE_CUTOFF else 0.0
+        weight = raw if raw >= DEFAULT_EDGE_CUTOFF else 0.0
         near(float(row["absolute"]), absolute, f"{key} absolute")
         near(float(row["relative"]), relative, f"{key} relative")
         near(float(row["raw"]), raw, f"{key} raw weight")
-        near(int(row["filtered"]), int(filtered), f"{key} depth screen")
         near(float(row["weight"]), weight, f"{key} scored weight")
 
 
@@ -149,8 +144,9 @@ def main():
             near(float(rows["near_left", "near_right"]["relative"]), .75,
                  "one and two samples both use MAPQ ratios")
         else:
-            near(float(rows["anchor", "constant"]["relative"]), 0.0,
-                 "a constant MAPQ profile gives no rank support")
+            assert ("anchor", "constant") not in rows
+            assert ("anchor", "reverse") not in rows
+            assert ("anchor", "identical") in rows
 
     # A pair of identical contigs is one core. Test both sides of the
     # inclusive default threshold, the same IDs and optional FASTA output.

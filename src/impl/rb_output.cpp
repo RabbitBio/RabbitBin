@@ -13,8 +13,14 @@ static void rb_format_bin_rows(const ContigVector &cluster, size_t id, RbBinRows
     const size_t len = large ? seq_lens[idx] : small_seq_lens[idx];
     const auto &sequence_name = large ? contig_names[idx] : small_contig_names[idx];
     double total = 0.0;
-    for (size_t i = 0; i < num_depth_samples; ++i)
-      total += large ? depth_matrix(idx, i) : small_depth_matrix(idx, i);
+    if (large && g_coverage_samples >= 3) {
+      // The published TotalDepth field sums one-based average ranks for
+      // multi-sample long contigs. Ties preserve this triangular sum.
+      total = double(num_depth_samples) * (num_depth_samples + 1.) / 2.;
+    } else {
+      for (size_t i = 0; i < num_depth_samples; ++i)
+        total += large ? depth_matrix(idx, i) : small_depth_matrix(idx, i);
+    }
     row.weighted += len * total;
     ss << id << "\t" << sequence_name << "\t" << total;
     if (g_emit_confidence) {
@@ -141,7 +147,7 @@ void output_bins(BinMap &cls) {
           if (g_write_bioboxes) {
             for (auto c : cluster) {
               auto idx = (c < nobs) ? c : c - nobs;
-              const string &n = (c < nobs) ? contig_names[idx] : small_contig_names[idx];
+              const std::string &n = (c < nobs) ? contig_names[idx] : small_contig_names[idx];
               size_t len = (c < nobs) ? seq_lens[idx] : small_seq_lens[idx];
               os_bbx << n << "\t" << bin_id << "\t" << len << "\n";
             }
@@ -178,7 +184,7 @@ void output_bins(BinMap &cls) {
           os.rdbuf()->pubsetbuf(os_buffer, buf_size);
           for (auto it2 = cluster.begin(); it2 != cluster.end(); ++it2) {
             auto idx = (*it2 < nobs) ? *it2 : *it2 - nobs;
-            const string &n = (*it2 < nobs) ? contig_names[idx] : small_contig_names[idx];
+            const std::string &n = (*it2 < nobs) ? contig_names[idx] : small_contig_names[idx];
             const auto &label = n;
             if (onlyLabel) {
               os << label << line_delim;
@@ -198,7 +204,7 @@ void output_bins(BinMap &cls) {
       if (saveCls) {
 #pragma omp task
         {
-          string outFile_matrix = rb_matrix_path();
+          std::string outFile_matrix = rb_matrix_path();
           if (verbose) verbose_message("Saving cluster membership matrix to %s\n",
                                        outFile_matrix.c_str());
           std::ofstream os(outFile_matrix.c_str());

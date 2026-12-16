@@ -37,7 +37,6 @@
 KSEQ_INIT(gzFile, gzread)
 
 #include "impl/rb_coverage.h"
-#include "ranker.h"
 #include "tile.h"
 
 // force BOOST ublas optimizations
@@ -85,7 +84,6 @@ typedef double StoredDistance;
 
 #define LOG log
 
-typedef std::pair<size_t, StoredDistance> Edge;
 
 static const std::string version = RabbitBin_VERSION;
 static const std::string DATE = RabbitBin_BUILD_DATE;
@@ -167,7 +165,6 @@ static size_t nobs = 0;  //# of large
 static size_t nobs1 = 0; //# of small
 
 typedef boost::numeric::ublas::matrix<StoredDistance> Matrix;
-typedef boost::numeric::ublas::matrix_row<Matrix> MatrixRowType;
 
 static Matrix depth_matrix;
 static Matrix small_depth_matrix;
@@ -239,7 +236,6 @@ public:
   }
 };
 
-void build_similarity_graph(Graph &g);
 
 static void trim_fasta_label(std::string &label) {
   size_t pos = label.find_first_of(" \t");
@@ -247,7 +243,7 @@ static void trim_fasta_label(std::string &label) {
     label = label.substr(0, pos);
 }
 
-std::ostream &printFasta(std::ostream &os, string label, std::string_view seq) {
+std::ostream &printFasta(std::ostream &os, std::string label, std::string_view seq) {
   int64_t len = seq.size();
   if (len == 0) {
     cerr << "Warning attempt to print an empty fasta!" << endl;
@@ -354,18 +350,7 @@ void compute_node_confidence(Graph &g,
                              std::vector<size_t> &second_choice,
                              std::vector<float> &second_score);
 
-struct CompareEdge {
-  // Total order so a top-maxEdges heap has a UNIQUE kept set / drain order
-  // regardless of insertion order (required for run-to-run determinism under
-  // multithreaded edge construction). Primary key: similarity (min-heap, so the
-  // weakest kept edge is on top and is evicted first). Tie-break: neighbour id
-  // — the heap top (evicted first) is the LARGER id, so on equal similarity the
-  // smaller-id neighbour is retained deterministically.
-  constexpr bool operator()(Edge const &a, Edge const &b) const noexcept {
-    if (a.second != b.second) return a.second > b.second;
-    return a.first < b.first;
-  }
-};
+
 
 void promote_singleton_bins(BinMap &cls, size_t minimum = min_bin_bp);
 void output_bins(BinMap &cls);
@@ -392,6 +377,5 @@ bool rb_load_taxonomy_unified();           // fill g_contig_taxon + g_taxon_name
 void rb_bin_qc(const ContigVector &contigs, double &comp, double &cont);
 // Per-bin length-weighted majority lineage id (-1 if unknown).
 int  rb_bin_taxon(const ContigVector &contigs);
-double cal_depth_corr(size_t r1, size_t r2, bool second_is_small = false);
 
 #endif

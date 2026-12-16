@@ -1,243 +1,12 @@
 // RabbitBin module: rb_graph.cpp
 
-#include "rb_abundance_filter.h"
 #include "rb_winner_bytes.h"
-#include "rb_vnni.h"
-
-// Small assemblies use a direct scan of PMH neighbours.
-void build_similarity_graph(Graph &g) {
-  ProgressTracker progress(nobs);
-  std::vector<GraphNodeId> &from = g.from;
-  std::vector<GraphNodeId> &to   = g.to;
-  auto &sComp = g.sComp;
-
-  size_t TILE = 10;
-  try {
-    TILE = std::max(
-        (size_t)((CacheSize() * 1024.) /
-                 (2 * (sketch_size / 8 + sizeof(uint64_t)) +
-                  maxEdges * (2 * sizeof(size_t) + sizeof(StoredDistance)))),
-        (size_t)10);
-  } catch (...) {}
-
-  verbose_message("Starting Building Similarity Graph (all-pairs reference). "
-                  "TILE=%d nobs=%d maxEdges=%d\n", TILE, nobs, maxEdges);
-
-#pragma omp parallel for schedule(dynamic, 1)                                  \
-    reduction(merge_graphnode : from) reduction(merge_graphnode : to)          \
-    reduction(merge_storeddist : sComp)
-  for (size_t ii = 0; ii < nobs; ii += TILE) {
-    std::vector<std::priority_queue<Edge, std::vector<Edge>, CompareEdge>>
-        tmp_iedges(TILE);
-    auto i_stop = std::min(ii + TILE, nobs);
-    for (size_t jj = 0; jj < nobs; jj += TILE) {
-      auto j_stop = std::min(jj + TILE, nobs);
-      for (size_t i = ii; i < i_stop; ++i) {
-        auto &edges = tmp_iedges[i - ii];
-        for (size_t j = jj; j < j_stop; ++j) {
-          if (i == j) continue;
-          StoredDistance sv = (StoredDistance)graph_sim(i, j);
-          if (sv > 0.0f &&
-              (edges.size() < maxEdges ||
-               (edges.size() == maxEdges && sv > edges.top().second))) {
-            if (edges.size() == maxEdges) edges.pop();
-            edges.push(std::make_pair(j, sv));
-          }
-        }
-      }
-    }
-    for (size_t k = 0; k < TILE; ++k) {
-      auto &edges = tmp_iedges[k];
-      auto i_idx = ii + k;
-      if (i_idx > i_stop) break;
-      while (!edges.empty()) {
-        Edge edge = edges.top();
-        if (i_idx < edge.first) {
-          sComp.push_back(edge.second);
-          from.push_back(i_idx);
-          to.push_back(edge.first);
-        }
-        edges.pop();
-      }
-    }
-    if (verbose && omp_get_thread_num() == 0) { progress.track(TILE); }
-  }
-  verbose_message("Finished Building Similarity Graph (%d edges) "
-                  "[%.1fGb / %.1fGb]                                      \n",
-                  g.getEdgeCount(), getUsedPhysMem(),
-                  getTotalPhysMem() / 1024 / 1024);
-  g.sComp.shrink_to_fit(); g.to.shrink_to_fit(); g.from.shrink_to_fit();
-}
 
 // ── Fused top-k graph build ─────────────────────────────────────────────
 // A tiled N²/2 pass accumulates the top-maxEdges PMH neighbours for every
 // contig. Candidate pairs must pass the coverage feasibility checks below;
 // graph emission subsequently applies the mutual-neighbour rule.
-// Every transposed group occupies exactly one cache line. Alignment matters
-// here because each block is streamed once per four query rows.
-struct alignas(64) Rank8Block {
-  int8_t values[64];
-};
-
-#ifdef RB_RANK8_TARGET
-// ── rank8 row filter ────────────────────────────────────────────────────────
-// Exact Spearman screen of contig i against j ∈ [j_begin, j_stop) using the
-// block-transposed int8 centred-rank layout (see gen_fused_graph).  G = number
-// of 4-sample groups is a template parameter so the dpbusd chain is fully
-// unrolled with the broadcast operands held in registers, and the function is
-// kept out of the giant OpenMP body so the compiler does not spill its state.
-// Writes j's whose exact correlation is clearly ≥ the threshold to `pass`, and
-// j's inside the ±band sliver (decided by the caller with unit_dot_f) to
-// `band`.
-struct Rank8Row {
-  const Rank8Block *blk_base;     // r8_blk.data()
-  const uint32_t *rowu;       // (r8+128) packed groups of contig i
-  const float *invn;          // r8_invn.data()
-  const uint16_t *nzmask;     // r8_nzmask.data(), consulted only if !nz_i
-  float invn_i, lo, hi;
-  bool nz_i;
-};
-
-template <int G>
-RB_RANK8_TARGET
-static void rank8_row_filter(const Rank8Row &R, size_t j_begin,
-                             size_t j_stop, uint32_t *__restrict__ pass,
-                             size_t &npass, uint32_t *__restrict__ band,
-                             size_t &nband) {
-  __m512i bc[G];
-  for (int g = 0; g < G; ++g) bc[g] = _mm512_set1_epi32((int)R.rowu[g]);
-  const __m512 v_lo = _mm512_set1_ps(R.lo);
-  const __m512 v_hi = _mm512_set1_ps(R.hi);
-  const __m512 v_ii = _mm512_set1_ps(R.invn_i);
-  npass = 0;
-  nband = 0;
-  const size_t b_begin = j_begin >> 4, b_end = (j_stop + 15u) >> 4;
-  for (size_t b = b_begin; b < b_end; ++b) {
-    const size_t j0 = b << 4;
-    __mmask16 valid = 0xFFFFu;
-    if (j0 < j_begin) valid &= (__mmask16)(0xFFFFu << (j_begin - j0));
-    if (j0 + 16 > j_stop) valid &= (__mmask16)((1u << (j_stop - j0)) - 1u);
-    if (!R.nz_i) valid &= (__mmask16)R.nzmask[b];
-    if (!valid) continue;
-    const Rank8Block *blk = R.blk_base + b * G;
-    __m512i a0 = _mm512_setzero_si512(), a1 = a0, a2 = a0, a3 = a0;
-    int g = 0;
-    for (; g + 4 <= G; g += 4) {
-      a0 = _mm512_dpbusd_epi32(a0, bc[g],     _mm512_load_si512(blk + g));
-      a1 = _mm512_dpbusd_epi32(a1, bc[g + 1], _mm512_load_si512(blk + g + 1));
-      a2 = _mm512_dpbusd_epi32(a2, bc[g + 2], _mm512_load_si512(blk + g + 2));
-      a3 = _mm512_dpbusd_epi32(a3, bc[g + 3], _mm512_load_si512(blk + g + 3));
-    }
-    if (g < G)     a0 = _mm512_dpbusd_epi32(a0, bc[g],     _mm512_load_si512(blk + g));
-    if (g + 1 < G) a1 = _mm512_dpbusd_epi32(a1, bc[g + 1], _mm512_load_si512(blk + g + 1));
-    if (g + 2 < G) a2 = _mm512_dpbusd_epi32(a2, bc[g + 2], _mm512_load_si512(blk + g + 2));
-    const __m512i acc = _mm512_add_epi32(_mm512_add_epi32(a0, a1),
-                                         _mm512_add_epi32(a2, a3));
-    const __m512 rho = _mm512_mul_ps(
-        _mm512_mul_ps(_mm512_cvtepi32_ps(acc), _mm512_loadu_ps(R.invn + j0)),
-        v_ii);
-    const __mmask16 ge_lo = _mm512_mask_cmp_ps_mask(valid, rho, v_lo, _CMP_GE_OQ);
-    if (__builtin_expect(ge_lo == 0, 1)) continue;
-    const __mmask16 ge_hi = _mm512_mask_cmp_ps_mask(ge_lo, rho, v_hi, _CMP_GE_OQ);
-    __mmask16 p = ge_hi, q = (__mmask16)(ge_lo & ~ge_hi);
-    while (p) {
-      const unsigned l = (unsigned)__builtin_ctz((unsigned)p);
-      p = (__mmask16)(p & (p - 1u));
-      pass[npass++] = (uint32_t)(j0 + l);
-    }
-    while (q) {
-      const unsigned l = (unsigned)__builtin_ctz((unsigned)q);
-      q = (__mmask16)(q & (q - 1u));
-      band[nband++] = (uint32_t)(j0 + l);
-    }
-  }
-}
-
-struct Rank8Matches {
-  std::vector<uint32_t> pass, band;
-  size_t passed = 0, uncertain = 0;
-};
-
-// A full rectangle above the diagonal needs no lane masks. Share the two
-// right-hand blocks across four rows and keep eight independent VNNI chains.
-// The integer sums are exact. Apply the two float factors in the same order
-// as the single-row filter, including its band for a full-precision recheck.
-template <size_t groups>
-RB_RANK8_TARGET
-static void rank8_four_rows(const Rank8Block *blocks, const uint32_t *rows,
-                            const float *inv, size_t i, size_t begin, size_t end,
-                            float lo, float hi, std::array<Rank8Matches, 4> &matches) {
-  for (auto &m : matches) m.passed = m.uncertain = 0;
-  for (size_t j = begin; j < end; j += 32) {
-    __m512i left[4]{}, right[4]{};
-    const Rank8Block *base = blocks + (j / 16) * groups;
-#if defined(__GNUC__) && __GNUC__ >= 8 && !defined(__clang__)
-#pragma GCC unroll 4
-#endif
-    for (size_t k = 0; k < groups; ++k) {
-      const __m512i a = _mm512_load_si512(base + k);
-      const __m512i b = _mm512_load_si512(base + groups + k);
-      for (size_t r = 0; r < 4; ++r) {
-        const __m512i v = _mm512_set1_epi32(int(rows[(i + r) * groups + k]));
-        left[r] = _mm512_dpbusd_epi32(left[r], v, a);
-        right[r] = _mm512_dpbusd_epi32(right[r], v, b);
-      }
-    }
-    const __m512 inv0 = _mm512_loadu_ps(inv + j);
-    const __m512 inv1 = _mm512_loadu_ps(inv + j + 16);
-    // Static indices keep all eight accumulators in registers on GCC.
-#if defined(__GNUC__) && __GNUC__ >= 8 && !defined(__clang__)
-#pragma GCC unroll 4
-#endif
-    for (size_t r = 0; r < 4; ++r) {
-      const __m512 scale = _mm512_set1_ps(inv[i + r]);
-      const __m512 a = _mm512_mul_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(left[r]), inv0), scale);
-      const __m512 b = _mm512_mul_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(right[r]), inv1), scale);
-      const __m512 lower = _mm512_set1_ps(lo);
-      const uint32_t possible = uint32_t(_mm512_cmp_ps_mask(a, lower, _CMP_GE_OQ)) |
-                                (uint32_t(_mm512_cmp_ps_mask(b, lower, _CMP_GE_OQ)) << 16);
-      if (__builtin_expect(!possible, 1)) continue;
-      auto &m = matches[r];
-      const __m512 upper = _mm512_set1_ps(hi);
-      uint32_t certain = uint32_t(_mm512_cmp_ps_mask(a, upper, _CMP_GE_OQ)) |
-                         (uint32_t(_mm512_cmp_ps_mask(b, upper, _CMP_GE_OQ)) << 16);
-      uint32_t band = possible & ~certain;
-      while (certain) {
-        m.pass[m.passed++] = uint32_t(j + __builtin_ctz(certain));
-        certain &= certain - 1;
-      }
-      while (band) {
-        m.band[m.uncertain++] = uint32_t(j + __builtin_ctz(band));
-        band &= band - 1;
-      }
-    }
-  }
-}
-
-// Dispatch once per tile. A known group count removes the small remainder
-// loop from every 32-column dot product.
-struct Rank8Filters {
-  decltype(&rank8_row_filter<1>) single;
-  decltype(&rank8_four_rows<1>) four;
-};
-static Rank8Filters rank8_filters(size_t G) {
-  switch (G) {
-#define RB_R8_CASE(n) case n: return {&rank8_row_filter<n>, &rank8_four_rows<n>};
-    RB_R8_CASE(1)  RB_R8_CASE(2)  RB_R8_CASE(3)  RB_R8_CASE(4)
-    RB_R8_CASE(5)  RB_R8_CASE(6)  RB_R8_CASE(7)  RB_R8_CASE(8)
-    RB_R8_CASE(9)  RB_R8_CASE(10) RB_R8_CASE(11) RB_R8_CASE(12)
-    RB_R8_CASE(13) RB_R8_CASE(14) RB_R8_CASE(15) RB_R8_CASE(16)
-    RB_R8_CASE(17) RB_R8_CASE(18) RB_R8_CASE(19) RB_R8_CASE(20)
-    RB_R8_CASE(21) RB_R8_CASE(22) RB_R8_CASE(23) RB_R8_CASE(24)
-    RB_R8_CASE(25) RB_R8_CASE(26) RB_R8_CASE(27) RB_R8_CASE(28)
-    RB_R8_CASE(29) RB_R8_CASE(30) RB_R8_CASE(31) RB_R8_CASE(32)
-#undef RB_R8_CASE
-    default: return {};
-  }
-}
-#endif
-
-static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
+static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const float *profiles) {
 
   // Per-contig neighbor heap (min-heap of size ≤ maxEdges; top = weakest kept).
   const bool win16 = (g_win_bits == 16);
@@ -364,7 +133,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   // thresh holds the packed (similarity, neighbour id) key of the weakest kept
   // edge (heap top). Packing both into one atomic lets the lock-free fast path
   // reject a candidate iff it cannot beat the current top under the SAME total
-  // order as CompareEdge — including the equal-similarity id tie-break — so the
+  // order as the heap — including the equal-similarity id tie-break — so the
   // deterministic tie-break adds zero extra spinlock traffic vs the sv-only
   // threshold. (The two-field sv/id alternative would need either an extra atomic
   // read that can race, or letting every equal-sv candidate take the lock.)
@@ -379,7 +148,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     // A successful update already owns this line. Keep the vector metadata
     // here as well so adjacent rows no longer share a mutable cache line.
     Heap heap;
-    uint32_t used = 0;  // compact neighbour count, protected by spin
     std::atomic<float>    thresh_sv;
     std::atomic<uint64_t> thresh_key;
     std::atomic<uint8_t>  spin;
@@ -401,11 +169,10 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
   // production PMH path packs winners to 16 bits, so charging sizeof(uint32_t)
   // here was also too conservative; row heaps are sparse cross-graph writes, not
   // tile-local reuse, so maxEdges is excluded.  We fill ~2/3 of L2 with the
-  // j-block and leave the rest for the streamed i-row, the abundance/rank8
+  // j-block and leave the rest for the streamed i-row, the MAPQ
   // filter's own j-block, rowsync lines, and set-associativity headroom (winner
   // rows are ~1 KB-strided, which stresses a set-associative L2).  Everything is
-  // derived from CacheSize(). Align automatic tile boundaries with the
-  // dot filter so adjacent tiles never recompute half a batch each.
+  // derived from CacheSize().
   size_t TILE = 10;
   try {
     size_t winner_row = size_t(g_pmh_m) * (win16 ? sizeof(uint16_t) : sizeof(uint32_t));
@@ -416,7 +183,7 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     const size_t block_row_bytes = winner_row + depth_row;
     if (block_row_bytes > 0) {
       // The j winner block is *pinned* in L2 for the whole (tall) i-sweep while
-      // thousands of transient i-rows and rank8 rows stream past it, so it must
+      // thousands of transient winner and MAPQ rows stream past it, so it must
       // fit with generous headroom or capacity/conflict misses evict it.  Fill
       // ~45% of L2 with the pinned block; the rest absorbs the streaming churn.
       const size_t usable_l2 = (size_t)(CacheSize() * 1024. * 0.45);
@@ -428,8 +195,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       // block at 256 rows; low/medium-dimensional data still use the larger L2
       // block. Lower-dimensional data retain the capacity-derived size.
       if (depth_row > winner_row / 2) TILE = std::min((size_t)256, TILE);
-      constexpr size_t batch_width = rabbit_abundance::DotFilter::width;
-      if (TILE >= batch_width) TILE -= TILE % batch_width;
     }
   } catch (...) {}
   // TILE only affects blocking (never the result), so it is a safe speed knob.
@@ -504,251 +269,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       "Fused graph (triangle): nobs=%zu I_TILE=%zu J_TILE=%zu tilepairs=%zu\n",
       nobs, I_TILE, J_TILE, tilepairs.size());
 
-  // The candidate screen uses ranks of the full raw coverage vector.
-  // Final edge scores use MAPQ-only ranks after neighbour selection.
-  const bool abdfirst = g_coverage_samples >= 3;
-  const double abd_corr_min = abdfirst ? (double)min_edge_weight : -2.0;
-  // Precompute per-contig unit rank vectors u_i so the abundance correlation
-  // corr(i,j) = Σ_k u_i[k]·u_j[k] is a single length-S dot product — bit-equal
-  // to the Pearson-on-ranks that cal_depth_corr() computes (depth_matrix is
-  // already rank-transformed), but ~100× cheaper than its per-pair Welford+sqrt.
-  // A small safety margin keeps the prune conservative against float rounding:
-  // we only skip when the fast estimate is clearly below the exact bound, so no
-  // pair that could pass the fused filter is ever dropped.
-  const uint32_t ABD_S = (uint32_t)num_depth_samples;
-  const float abd_corr_min_eps = (float)(abd_corr_min - 1e-4);
-#if defined(__AVX512F__)
-  const bool preload_short_abd = abdfirst && ABD_S >= 16 && ABD_S <= 64 &&
-      (getenv("RABBIT_NO_ABD_PRELOAD") == nullptr);
-#else
-  const bool preload_short_abd = false;
-#endif
-  // The abd-first prune needs centered + L2-normalised rank vectors so that the
-  // depth correlation is a plain dot product.  The edge-weight stage already
-  // builds exactly this in the global g_depth_unit (identical layout and values;
-  // it is built before build_similarity_graph() is called and is not modified
-  // afterwards).  Reuse it to avoid a duplicate O(nobs·S) build pass and a second
-  // ~nobs·S float matrix; fall back to a local build only if it is unavailable.
-  std::vector<float> abd_unit;   // fallback storage only
-  const float *abd_u = nullptr;
-  bool abd_reused = false;
-  bool use_abd_q8 = false;
-  size_t abd_q8_stride = 0;
-  int32_t abd_q8_prune_max = std::numeric_limits<int32_t>::min();
-  std::vector<int8_t> abd_q8;
-  std::vector<int32_t> abd_q8_sum;
-  // ── Exact integer Spearman filter (rank8, transposed VNNI kernels) ──
-  // depth_matrix rows are average-tie Spearman ranks over S columns, so
-  // 2·(rank − mean) is an exact integer in [−(S−1), S−1] and fits int8 for
-  // S ≤ 128.  corr(i,j) = dot(r8_i, r8_j) · invn_i · invn_j EXACTLY (no
-  // quantisation); the only rounding is the final float scale, covered by a
-  // tiny fallback band around the prune threshold in which the original
-  // unit_dot_f decides.  Layout: contigs in blocks of 16; block b, sample group
-  // g (4 samples) is one 64-byte vector whose lane l holds the 4 int8 ranks of
-  // contig 16b+l — so one vpdpbusd advances 16 pairs by 4 samples and the whole
-  // 16-pair dot needs G = ceil(S/4) instructions and NO horizontal reduction.
-  // Σ r8 = 0 per row, so biasing the broadcast left operand by +128 (u8) needs
-  // no correction term.
-  bool use_rank8 = false;
-  // A portable build may evaluate the reference dot as a scalar sum.
-  // Cover its full multiplication/addition chain, conversion to unit
-  // vectors and rank scaling. Recheck this band with the original dot.
-  const float R8_BAND = (2.f * ABD_S + 16.f) * std::numeric_limits<float>::epsilon();
-  size_t r8_G = 0;                    // sample groups of 4
-  std::vector<Rank8Block> r8_blk;        // nblocks × G × 64 bytes (transposed)
-  std::vector<uint32_t> r8_row_u8;    // nobs × G packed (r8+128) bytes, broadcast source
-  std::vector<float>   r8_invn;       // nobs: 1/sqrt(Σ r8²), 0 for constant rows
-  std::vector<uint16_t> r8_nzmask;    // nblocks: mask the last partial block
-  if (abdfirst) {
-    if (!g_depth_unit.empty() && g_depth_unit.size() == (size_t)nobs * ABD_S) {
-      abd_u = g_depth_unit.data();
-      abd_reused = true;
-    } else {
-      abd_unit.assign((size_t)nobs * ABD_S, 0.0f);
-#pragma omp parallel for num_threads(numThreads) schedule(static)
-      for (size_t r = 0; r < nobs; ++r) {
-        double mean = 0.0;
-        for (uint32_t k = 0; k < ABD_S; ++k) mean += depth_matrix(r, k);
-        mean /= ABD_S;
-        double ss = 0.0;
-        for (uint32_t k = 0; k < ABD_S; ++k) {
-          double d = (double)depth_matrix(r, k) - mean; ss += d * d;
-        }
-        if (ss > 0.0) {
-          const double inv = 1.0 / std::sqrt(ss);
-          float *u = abd_unit.data() + r * ABD_S;
-          for (uint32_t k = 0; k < ABD_S; ++k)
-            u[k] = (float)(((double)depth_matrix(r, k) - mean) * inv);
-        }
-      }
-      abd_u = abd_unit.data();
-    }
-    verbose_message("Abundance-first prune: skip pairs with depth corr < %.12g "
-                    "(coverage-only, min_edge=%.12g)%s\n",
-                    abd_corr_min, (double)min_edge_weight,
-                    abd_reused ? " [reused g_depth_unit]" : "");
-#ifdef RB_RANK8_TARGET
-    {
-      const char *r8Env = getenv("RABBIT_ABD_RANK8");
-      const bool r8Requested = r8Env ? atoi(r8Env) != 0 : true;
-      if (r8Requested && rb_has_rank8() && ABD_S >= 3 && ABD_S <= 128) {
-        r8_G = ((size_t)ABD_S + 3u) / 4u;
-        const size_t nblk = (nobs + 15u) / 16u;
-        r8_blk.resize(nblk * r8_G);
-        r8_row_u8.assign((size_t)nobs * r8_G, 0u);
-        r8_invn.assign(nobs, 0.0f);
-        r8_nzmask.assign(nblk, 0u);
-        int bad = 0;
-#pragma omp parallel for num_threads(numThreads) schedule(static) \
-    reduction(+ : bad)
-        for (size_t b = 0; b < nblk; ++b) {
-          Rank8Block *blk = r8_blk.data() + b * r8_G;
-          uint16_t nzm = 0;
-          for (size_t l = 0; l < 16; ++l) {
-            const size_t r = b * 16u + l;
-            if (r >= nobs) break;
-            nzm |= (uint16_t)(1u << l);
-            double mean = 0.0;
-            for (uint32_t k = 0; k < ABD_S; ++k) mean += depth_matrix(r, k);
-            mean /= (double)ABD_S;
-            long long ss = 0, sum = 0;
-            bool valid = true;
-            uint32_t *rowu = r8_row_u8.data() + r * r8_G;
-            for (uint32_t k = 0; k < ABD_S; ++k) {
-              const double v = 2.0 * ((double)depth_matrix(r, k) - mean);
-              if (!(v >= -127. && v <= 127.) || v != std::trunc(v)) {
-                valid = false;
-                break;
-              }
-              const int q = int(v);
-              ss += (long long)q * q;
-              sum += q;
-              blk[k >> 2].values[l * 4 + (k & 3u)] = (int8_t)q;
-              rowu[k >> 2] |= (uint32_t)((uint8_t)(q + 128)) << (8u * (k & 3u));
-            }
-            if (!valid || sum != 0) ++bad;
-            // Padded samples (k ≥ S) stay 0 in the block; the broadcast side
-            // holds +128 there so the pad contributes 128·0 = 0.
-            for (uint32_t k = ABD_S; k < r8_G * 4u; ++k)
-              rowu[k >> 2] |= 128u << (8u * (k & 3u));
-            r8_invn[r] = (ss > 0) ? (float)(1.0 / std::sqrt((double)ss)) : 0.0f;
-          }
-          r8_nzmask[b] = nzm;
-        }
-        if (bad == 0) {
-          use_rank8 = true;
-          verbose_message(
-              "Abundance prefilter: exact int8 Spearman rank dot (4x32/1x16 VNNI, "
-              "S=%u groups=%zu, %.1f MB)\n",
-              ABD_S, r8_G,
-              (double)(r8_blk.size() * sizeof(Rank8Block) + r8_row_u8.size() * 4 +
-                       r8_invn.size() * 4) / 1048576.0);
-        } else {
-          verbose_message("Abundance prefilter: rank8 disabled (%d rows not "
-                          "integer-centered ranks)\n", bad);
-          std::vector<Rank8Block>().swap(r8_blk);
-          std::vector<uint32_t>().swap(r8_row_u8);
-          std::vector<float>().swap(r8_invn);
-          std::vector<uint16_t>().swap(r8_nzmask);
-        }
-      }
-    }
-#endif
-#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
-    // ISA-gated exact-safe int8 prefilter. Quantisation is never used as the
-    // similarity value: an analytically conservative error radius only rejects
-    // pairs that cannot reach the original float-dot threshold. All remaining
-    // pairs still execute unit_dot_f and therefore keep the original graph
-    // semantics. The dimension limit follows directly from int32 accumulator
-    // range for dpbusd's worst-case (255 * 127) product, not from input data.
-    const char *abdQ8Env = getenv("RABBIT_ABD_Q8");
-    constexpr int Q8_SCALE = 127;
-    const size_t q8MinDefaultDim = sizeof(__m512i) / sizeof(float);
-    const size_t q8SafeDim =
-        (size_t)std::numeric_limits<int32_t>::max() /
-        (255u * (size_t)Q8_SCALE);
-    // Below one 512-bit float vector, padding to a 64-byte int8 row can move
-    // more data than the original dot. Keep that small-S case on float unless
-    // explicitly forced; RABBIT_ABD_Q8=0 disables the prefilter everywhere.
-    const bool q8Requested = abdQ8Env ? atoi(abdQ8Env) != 0
-                                      : (size_t)ABD_S >= q8MinDefaultDim;
-    if (!use_rank8 && q8Requested && ABD_S > 0 && (size_t)ABD_S <= q8SafeDim) {
-      abd_q8_stride = ((size_t)ABD_S + 63u) & ~(size_t)63u;
-      if (abd_q8_stride != 0 &&
-          nobs <= std::numeric_limits<size_t>::max() / abd_q8_stride) {
-        abd_q8.assign(nobs * abd_q8_stride, (int8_t)0);
-        abd_q8_sum.assign(nobs, 0);
-        double maxXNorm = 0.0, maxErrNorm = 0.0;
-#pragma omp parallel for num_threads(numThreads) schedule(static) \
-    reduction(max : maxXNorm, maxErrNorm)
-        for (size_t r = 0; r < nobs; ++r) {
-          const float *src = abd_u + r * (size_t)ABD_S;
-          int8_t *dst = abd_q8.data() + r * abd_q8_stride;
-          int32_t qsum = 0;
-          double xss = 0.0, ess = 0.0;
-          for (uint32_t k = 0; k < ABD_S; ++k) {
-            long q = std::lround((double)src[k] * Q8_SCALE);
-            q = std::max(-Q8_SCALE, std::min(Q8_SCALE, (int)q));
-            dst[k] = (int8_t)q;
-            qsum += (int32_t)q;
-            const double x = (double)q / Q8_SCALE;
-            const double e = (double)src[k] - x;
-            xss += x * x;
-            ess += e * e;
-          }
-          abd_q8_sum[r] = qsum;
-          maxXNorm = std::max(maxXNorm, std::sqrt(xss));
-          maxErrNorm = std::max(maxErrNorm, std::sqrt(ess));
-        }
-
-        // For u=x+e and v=y+f:
-        // u.v <= x.y + ||x||||f|| + ||y||||e|| + ||e||||f||.
-        // Global maxima make one pair-independent bound, leaving the hot loop
-        // with only an integer dot and compare. Add a forward-error bound for
-        // the original float FMA/reduction so this prefilter cannot reject a
-        // pair that unit_dot_f would round upward across the threshold.
-        const double eps = std::numeric_limits<float>::epsilon();
-        const double dotOps = (double)(((size_t)ABD_S + 15u) / 16u + 4u);
-        const double gamma =
-            (dotOps * eps < 0.5) ? (dotOps * eps) / (1.0 - dotOps * eps)
-                                 : 1.0;
-        const double maxUnitNorm = maxXNorm + maxErrNorm;
-        const double slack = 2.0 * maxXNorm * maxErrNorm +
-                             maxErrNorm * maxErrNorm +
-                             gamma * maxUnitNorm * maxUnitNorm + 1e-7;
-        const double qCutReal =
-            ((double)abd_corr_min_eps - slack) * Q8_SCALE * Q8_SCALE;
-        const double qCutCeil = std::ceil(qCutReal);
-        if (qCutCeil > (double)std::numeric_limits<int32_t>::min() &&
-            qCutCeil <= (double)std::numeric_limits<int32_t>::max()) {
-          abd_q8_prune_max = (int32_t)qCutCeil - 1;
-          use_abd_q8 = true;
-          verbose_message(
-              "Abundance prefilter: exact-safe int8/VNNI S=%u stride=%zu "
-              "error_bound=%.6g q_prune_max=%d\n",
-              ABD_S, abd_q8_stride, slack, abd_q8_prune_max);
-        } else {
-          std::vector<int8_t>().swap(abd_q8);
-          std::vector<int32_t>().swap(abd_q8_sum);
-        }
-      }
-    }
-#endif
-    if (!use_abd_q8 && preload_short_abd)
-      verbose_message("Abundance dot: batched AVX-512 left-row preload (S=%u)\n",
-                      ABD_S);
-  }
-
-  rabbit_abundance::DotFilter abd_batch;
-  const bool use_abd_batch = abdfirst && !use_rank8 && !use_abd_q8 &&
-      getenv("RABBIT_NO_ABD_BATCH") == nullptr &&
-      abd_batch.build(abd_u, nobs, ABD_S, abd_corr_min_eps, (int)numThreads);
-  if (use_abd_batch)
-    verbose_message("Abundance prefilter: conservative batched dot (S=%u, width=%zu, "
-                    "%.1f MB); survivors use original dot\n", ABD_S, abd_batch.dimensions(),
-                    (double)abd_batch.bytes() / 1048576.0);
-
-  // ── Composition early-exit (exact) ───────────────────────────────────────
   // For the default PMH winners metric a pair can only become an edge if its
   // similarity beats at least one endpoint's current heap threshold.  After
   // matching the first EE_P winners we have an upper bound on the full match
@@ -786,36 +306,10 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
                            g_win_flat.size() * sizeof(uint32_t));
   }
 
-  rb_winners::PackedTopK compact_top;
-#ifdef RB_RANK8_TARGET
-  // Reuse bounded row scratch across all tiles assigned to a worker.
-  const auto batch_count = rb_winners::dense_batch(blocks, complete && !packed.empty());
-  if (batch_count && use_rank8)
-    compact_top.init(nobs, maxEdges, pmh_count_scores);
-
-  struct RankScratch {
-    std::vector<uint16_t> counts;
-    std::array<Rank8Matches, 4> matches;
-    std::vector<uint32_t> merged;
-  };
-  std::vector<RankScratch> scratch(numThreads);
-#endif
   // Each graph tile can run on the same workers as any remaining input
   // tasks. Once the last such task finishes, every worker can take tiles.
-  auto pass = [&](size_t tile) {
+  auto pass = [&](size_t p) {
     const int tid = omp_get_thread_num();
-#ifdef RB_RANK8_TARGET
-    auto &matches = scratch[tid].matches;
-    auto &r8_merge = scratch[tid].merged;
-    if (use_rank8 && matches[0].pass.empty()) {
-      if (batch_count) scratch[tid].counts.resize(J_TILE);
-      for (auto &m : matches) {
-        m.pass.resize(J_TILE + 16);
-        m.band.resize(J_TILE + 16);
-      }
-    }
-    const auto r8_fn = rank8_filters(r8_G);
-#endif
 
     // Heap keys and atomic thresholds use the same total order. The weakest
     // kept key only increases, so a stale relaxed load cannot reject a winner.
@@ -837,19 +331,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
         } while (rs.spin.exchange(1, std::memory_order_acquire));
       }
     };
-#ifdef RB_RANK8_TARGET
-    auto offer_compact = [&](uint32_t r, uint32_t key) {
-      auto &rs = rowsync[r];
-      if (key <= rs.thresh_key.load(std::memory_order_relaxed)) {
-        return;
-      }
-      acquire_row(rs);
-      // A concurrent update may have changed the root. offer() rechecks it.
-      const uint32_t root = compact_top.offer(r, rs.used, key);
-      if (root) rs.thresh_key.store(root, std::memory_order_relaxed);
-      rs.spin.store(0, std::memory_order_release);
-    };
-#endif
     // t_seen: a threshold value for row r read earlier by the caller.  Row
     // thresholds only ever rise, so rejecting on a stale (lower) snapshot is
     // exact and saves re-touching the contended rowsync line in the common
@@ -944,208 +425,36 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       // The emission pass discards non-positive edges. Such an edge
       // cannot displace any positive edge from either heap.
       if (sv <= 0.f) return;
+      if (sv < rowsync[i].thresh_sv.load(std::memory_order_relaxed) &&
+          sv < rowsync[j].thresh_sv.load(std::memory_order_relaxed)) return;
+      // Screen before either endpoint admits this pair to its PMH top-N.
+      if (g_coverage_samples >= 3 &&
+          rb_coverage::mapq_rank_similarity(profiles + i * num_depth_samples,
+                                            profiles + j * num_depth_samples,
+                                            g_coverage_samples) < min_edge_weight) return;
       update_row(i, j, sv, t_i);
       update_row(j, i, sv, t_j);
     };
 
-    auto process_tile = [&](size_t p) {
-      const size_t ii = tilepairs[p].first;
-      const size_t jj = tilepairs[p].second;
-      const size_t i_stop = std::min(ii + I_TILE, nobs);
-      const size_t j_stop = std::min(jj + J_TILE, nobs);
-#ifdef RB_RANK8_TARGET
-      size_t batch_end = ii;
-      const bool rectangular = jj % 16 == 0 && (j_stop - jj) % 32 == 0;
-#endif
-      for (size_t i = ii; i < i_stop; ++i) {
-        // Only j>i: clamp the column start to max(jj, i+1).  For tiles wholly
-        // above the diagonal this is just jj; for straddling tiles the early
-        // rows may have no work.
-        const size_t j_begin = jj > i + 1 ? jj : i + 1;
-        if (j_begin >= j_stop) continue;
-#ifdef RB_RANK8_TARGET
-        if (use_rank8) {
-          // Exact int8 Spearman screen for row i over [j_begin, j_stop):
-          // survivors (clearly >= threshold) go to PMH in ascending j order;
-          // the +-R8_BAND sliver is decided by unit_dot_f (bit-identical).
-          const float lo = abd_corr_min_eps - R8_BAND, hi = abd_corr_min_eps + R8_BAND;
-          if (i >= batch_end && rectangular && i + 4 <= std::min(i_stop, jj)) {
-            r8_fn.four(r8_blk.data(), r8_row_u8.data(), r8_invn.data(),
-                       i, jj, j_stop, lo, hi, matches);
-            batch_end = i + 4;
-          }
-          auto &row = matches[i < batch_end ? i + 4 - batch_end : 0];
-          auto &r8_pass = row.pass;
-          auto &r8_band = row.band;
-          size_t npass = row.passed, nband = row.uncertain;
-          if (i >= batch_end) {
-            const Rank8Row R{r8_blk.data(), r8_row_u8.data() + i * r8_G, r8_invn.data(),
-                             r8_nzmask.data(), r8_invn[i], lo, hi, true};
-            r8_fn.single(R, j_begin, j_stop, r8_pass.data(), npass, r8_band.data(), nband);
-          }
-          if (nband) {
-            // Merge band survivors (rare) into the pass list, keeping j order.
-            size_t kept = 0;
-            for (size_t q = 0; q < nband; ++q) {
-              const size_t j = r8_band[q];
-              const float c = unit_dot_f(abd_u + i * ABD_S, abd_u + j * ABD_S, ABD_S);
-              if (c < abd_corr_min_eps) continue;
-              r8_band[kept++] = (uint32_t)j;
-            }
-            if (kept) {
-              std::vector<uint32_t> &m = r8_merge;
-              m.resize(npass + kept);
-              std::merge(r8_pass.begin(), r8_pass.begin() + npass,
-                         r8_band.begin(), r8_band.begin() + kept, m.begin());
-              std::copy(m.begin(), m.end(), r8_pass.begin());
-              npass += kept;
-            }
-          }
-          if (npass) {
-            // Warm the lines the PMH stage will miss on: each survivor's
-            // contended rowsync line and the head of its winner row.
-            for (size_t q = 0; q < npass; ++q) {
-              const size_t j = r8_pass[q];
-              _mm_prefetch((const char *)&rowsync[j], _MM_HINT_T0);
-              if (!packed.empty()) {
-                const auto *wr = packed.data() + j * blocks;
-                _mm_prefetch((const char *)wr, _MM_HINT_T0);
-                if (blocks == 8) {
-                  _mm_prefetch((const char *)(wr + 2), _MM_HINT_T0);
-                  _mm_prefetch((const char *)(wr + 4), _MM_HINT_T0);
-                  _mm_prefetch((const char *)(wr + 6), _MM_HINT_T0);
-                }
-              } else if (win16) {
-                const char *wr = (const char *)(g_win16.data() + j * (size_t)g_pmh_m);
-                _mm_prefetch(wr, _MM_HINT_T0);
-                _mm_prefetch(wr + 64, _MM_HINT_T0);
-              }
-            }
-            // The dense kernel returns raw counts, including matching padding.
-            // Feed positive scores to the same heaps in ascending j order.
-            if (batch_count) {
-              auto *counts = scratch[tid].counts.data();
-              batch_count(packed.data() + i * blocks, packed.data(), r8_pass.data(), npass, counts);
-              if (compact_top) {
-                for (size_t q = 0; q < npass; ++q) {
-                  const uint32_t code = compact_top.prefix[counts[q] - padding];
-                  if (!code) continue;
-                  const uint32_t j = r8_pass[q];
-                  offer_compact(i, compact_top.key(code, j));
-                  offer_compact(j, compact_top.key(code, i));
-                }
-                continue;
-              }
-              const float ti = rowsync[i].thresh_sv.load(std::memory_order_relaxed);
-              for (size_t q = 0; q < npass; ++q) {
-                const StoredDistance sv = pmh_count_scores[counts[q] - padding];
-                if (sv <= 0.f) continue;
-                const size_t j = r8_pass[q];
-                update_row(i, j, sv, ti);
-                update_row(j, i, sv, std::numeric_limits<float>::lowest());
-              }
-            } else {
-              for (size_t q = 0; q < npass; ++q) process_pair(i, r8_pass[q]);
-            }
-          }
-          continue;
-        }
-#endif
-#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
-        if (use_abd_q8) {
-          const int8_t *qi = abd_q8.data() + i * abd_q8_stride;
-          for (size_t j = j_begin; j < j_stop; ++j) {
-            const int32_t qdot = unit_dot_q8_vnni(
-                qi, abd_q8.data() + j * abd_q8_stride,
-                abd_q8_stride, abd_q8_sum[j]);
-            if (qdot <= abd_q8_prune_max) {
-              continue;
-            }
-            const float c = unit_dot_f(
-                abd_u + i * ABD_S, abd_u + j * ABD_S, ABD_S);
-            if (c < abd_corr_min_eps) {
-              continue;
-            }
-            process_pair(i, j);
-          }
-          continue;
-        }
-#endif
-        if (use_abd_batch) {
-          constexpr size_t width = rabbit_abundance::DotFilter::width;
-          const float *left = abd_u + i * ABD_S;
-          const float *screen = abd_batch.left_row(i, left);
-          const size_t block_end = j_stop / width + (j_stop % width != 0);
-          for (size_t b = j_begin / width; b < block_end; ++b) {
-            const size_t j0 = b * width;
-            uint32_t valid = ~uint32_t(0);
-            if (j0 < j_begin) valid &= ~uint32_t(0) << (j_begin - j0);
-            if (j_stop - j0 < width) valid &= (uint32_t(1) << (j_stop - j0)) - 1;
-            uint32_t pass = abd_batch.candidates(screen, b) & valid;
-            while (pass) {
-              const size_t j = j0 + (unsigned)__builtin_ctz(pass);
-              pass &= pass - 1;
-              // Preserve the exact previous prune decision, including the
-              // floating-point boundary and the order of surviving j values.
-              if (unit_dot_f(left, abd_u + j * ABD_S, ABD_S) < abd_corr_min_eps)
-                continue;
-              process_pair(i, j);
-            }
-          }
-          continue;
-        }
-#if defined(__AVX512F__)
-        if (preload_short_abd) {
-          UnitDotLeft64 left;
-          unit_dot_left64_init(left, abd_u + i * ABD_S, ABD_S);
-          static constexpr size_t DOT_BATCH = 8;
-          for (size_t jb = j_begin; jb < j_stop; jb += DOT_BATCH) {
-            const size_t nb = std::min(DOT_BATCH, j_stop - jb);
-            float corr[DOT_BATCH];
-            for (size_t q = 0; q < nb; ++q) {
-              const size_t j = jb + q;
-              corr[q] = unit_dot_f_left64(left, abd_u + j * ABD_S);
-            }
-            // Keep PMH/heap processing in the original j order.  Only the
-            // independent abundance tests are computed ahead within a batch.
-            for (size_t q = 0; q < nb; ++q) {
-              if (corr[q] < abd_corr_min_eps) continue;
-              process_pair(i, jb + q);
-            }
-          }
-          continue;
-        }
-#endif
-        for (size_t j = j_begin; j < j_stop; ++j) {
-          // Abundance-first exact upper-bound prune: skip the PMH kernel for
-          // pairs whose best-case fused score is already below the cutoff.
-          if (abdfirst) {
-            const float c = unit_dot_f(abd_u + i * ABD_S, abd_u + j * ABD_S, ABD_S);
-            if (c < abd_corr_min_eps) continue;
-          }
-          process_pair(i, j);
-        }
-      }
-      if (verbose && tid == 0 && (p & 0x3FFu) == 0)
-        verbose_message("Fusion D %zu/%zu\r", p, tilepairs.size());
-    };
-    if (pool) {
-      process_tile(tile);
-    } else {
-#pragma omp for schedule(dynamic, 1)
-      for (size_t p = 0; p < tilepairs.size(); ++p) process_tile(p);
+    const size_t ii = tilepairs[p].first;
+    const size_t jj = tilepairs[p].second;
+    const size_t i_stop = std::min(ii + I_TILE, nobs);
+    const size_t j_stop = std::min(jj + J_TILE, nobs);
+    for (size_t i = ii; i < i_stop; ++i) {
+      // Only j>i: clamp the column start to max(jj, i+1).  For tiles wholly
+      // above the diagonal this is just jj; for straddling tiles the early
+      // rows may have no work.
+      const size_t j_begin = jj > i + 1 ? jj : i + 1;
+      if (j_begin >= j_stop) continue;
+      for (size_t j = j_begin; j < j_stop; ++j)
+        process_pair(i, j);
     }
+    if (verbose && tid == 0 && (p & 0x3FFu) == 0)
+      verbose_message("Fusion D %zu/%zu\r", p, tilepairs.size());
   };
-  if (pool) {
-    pool->submit(rb_tasks::InputPool::graph, tilepairs.size(), pass).get();
-  } else {
-#pragma omp parallel num_threads(numThreads)
-    { pass(0); }
-  }
+  pool.submit(rb_tasks::InputPool::graph, tilepairs.size(), pass).get();
 
   std::vector<WinnerBlock>().swap(packed);
-  std::vector<Rank8Block>().swap(r8_blk);
-  std::vector<uint32_t>().swap(r8_row_u8);
 
   // Emit positive-similarity top-k candidates; no absolute PMH cutoff.
   verbose_message("Starting Building Similarity Graph (Fusion D). "
@@ -1166,10 +475,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     // pair pass. Membership remains a binary search over ascending ids.
 #pragma omp parallel for num_threads(numThreads) schedule(dynamic, 64)
     for (size_t i = 0; i < nobs; ++i) {
-      if (compact_top) {
-        compact_top.sort_row(i, rowsync[i].used);
-        continue;
-      }
       std::vector<Edge32> &row = rowsync[i].heap.v;
       row.erase(std::remove_if(row.begin(), row.end(),
                                [](const Edge32 &e) { return !(e.sv() > 0.0f); }),
@@ -1188,16 +493,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
       auto &lf = tl_from[tid]; auto &lt = tl_to[tid]; auto &ls = tl_sv[tid];
 #pragma omp for schedule(dynamic, 64)
       for (size_t i = 0; i < nobs; ++i) {
-        if (compact_top) {
-          const auto *row = compact_top.row(i);
-          for (uint32_t q = 0; q < rowsync[i].used; ++q) {
-            const uint32_t j = compact_top.neighbour(row[q]);
-            if (j > i && compact_top.reciprocal(i, row[q], rowsync[j].used)) {
-              lf.push_back(i); lt.push_back(j); ls.push_back(compact_top.similarity(row[q]));
-            }
-          }
-          continue;
-        }
         const std::vector<Edge32> &row = rowsync[i].heap.v;
         for (const Edge32 &nj : row) {
           const uint32_t j = nj.id();
@@ -1214,7 +509,6 @@ static void gen_fused_graph(Graph &g, rb_tasks::InputPool *pool) {
     }
 
     // Release the heaps before allocating the final edge arrays.
-    compact_top.release();
     std::vector<RowSync>().swap(rowsync);
     rb_release_scratch_pages();
     // (3) Concatenate per-thread edge lists (deterministic thread order).

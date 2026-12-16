@@ -1,8 +1,6 @@
 
 set(CTEST_OUTPUT_ON_FAILURE 1)
 
-add_executable(test_abundance_filter test_abundance_filter.cpp)
-add_test(NAME test_abundance_filter COMMAND test_abundance_filter)
 
 add_executable(test_bam_aux test_bam_aux.cpp)
 find_package(Threads REQUIRED)
@@ -34,9 +32,9 @@ if(Python3_Interpreter_FOUND)
                    ${CMAKE_CURRENT_SOURCE_DIR}/test_coverage_edges.py
                    $<TARGET_FILE:rabbitbin_test_driver>
                    ${CMAKE_BINARY_DIR}/test-coverage-edges)
-  add_test(NAME test_abundance_filter_graph
+  add_test(NAME test_mapq_candidate_graph
            COMMAND ${Python3_EXECUTABLE}
-                   ${CMAKE_CURRENT_SOURCE_DIR}/test_abundance_filter_graph.py
+                   ${CMAKE_CURRENT_SOURCE_DIR}/test_mapq_candidate_graph.py
                    $<TARGET_FILE:rabbitbin_test_driver>
                    ${CMAKE_BINARY_DIR}/test-abundance-filter-graph)
   find_program(SAMTOOLS_EXECUTABLE samtools)

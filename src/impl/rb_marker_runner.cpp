@@ -30,17 +30,20 @@ static rb_marker::Inputs rb_marker_inputs() {
   rb_marker::Inputs in;
   in.samples = g_coverage_samples;
   if (!in.samples || in.samples * 2 != num_depth_samples ||
-      g_depth_colnorm.size() != num_depth_samples ||
-      large_means().size() != nobs * num_depth_samples ||
+      depth_matrix.size1() != nobs || depth_matrix.size2() != size_t(num_depth_samples) ||
       small_depth_matrix.size1() != nobs1 || small_depth_matrix.size2() != size_t(num_depth_samples) ||
       contig_names.size() != nobs || small_contig_names.size() != nobs1 ||
       seq_lens.size() != nobs || small_seq_lens.size() != nobs1)
     throw std::runtime_error("raw marker inputs unavailable");
   in.factors.reserve(in.samples);
-  for (size_t j = 0; j < in.samples; ++j)
-    in.factors.push_back(std::sqrt(g_depth_colnorm[j]));
+  for (size_t j = 0; j < in.samples; ++j) {
+    double sum = 0.;
+    for (size_t i = 0; i < nobs; ++i) sum += depth_matrix(i, j);
+    const double mean = sum / nobs;
+    in.factors.push_back(mean > 1e-12 ? std::sqrt(1. / mean) : 0.);
+  }
   in.names = {contig_names.data(), small_contig_names.data(), nobs, nobs1};
-  in.large = large_means().data();
+  in.large = &depth_matrix(0, 0);
   in.small = nobs1 ? &small_depth_matrix(0, 0) : nullptr;
   in.lengths.reserve(nobs + nobs1);
   in.lengths.insert(in.lengths.end(), seq_lens.begin(), seq_lens.end());

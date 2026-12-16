@@ -1,4 +1,4 @@
-"""Verify identical graph edges and final bins with scalar and batched depth filters."""
+"""Verify MAPQ screening before PMH top-N and deterministic graph construction."""
 
 import csv
 import os
@@ -8,17 +8,16 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from test_coverage_edges import write_bam
+from test_coverage_edges import write_bam, spearman, DEFAULT_EDGE_CUTOFF
 
 
-def main():
+def check_graph(count):
     binary = str(Path(sys.argv[1]).resolve())
-    work = Path(sys.argv[2]).resolve()
+    work = Path(sys.argv[2]).resolve() / str(count)
     work.mkdir(parents=True, exist_ok=True)
     rng = random.Random(741)
-    # The production fused graph is selected above 25000 contigs. Include
-    # ties, missing winners, a partial batch and a partial final tile.
-    names = [f"contig_{i}" for i in range(25003)]
+    # Include identical PMH scores, missing winners and partial final tiles.
+    names = [f"contig_{i}" for i in range(count)]
     sequence = "".join(rng.choice("ACGT") for _ in range(5200))
     other = "".join(rng.choice("ACGT") for _ in range(5200))
     fasta = work / "assembly.fa"
@@ -48,38 +47,50 @@ def main():
 
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("RABBIT_", "RB_", "OMP_"))}
-    env.update(RABBIT_ABD_Q8="0", RABBIT_ABD_RANK8="0")
     outputs = []
-    for label, flags in [
-        ("scalar", {"RABBIT_NO_ABD_BATCH": "1"}),
-        ("batch", {}),
-        ("rank8", {"RABBIT_ABD_RANK8": "1", "RABBIT_JTILE": "128"}),
-    ]:
+    for threads in (1, 4):
+        label = f"threads-{threads}"
         prefix = work / label
         dump = prefix.with_suffix(".edges.tsv")
         cmd = [binary, "bin", "--fasta", str(fasta), "--bam", *map(str, bams),
-               "--output", str(prefix), "--seed", "42", "--threads", "4",
+               "--output", str(prefix), "--seed", "42", "--threads", str(threads),
                "--max-edges", "7", "--min-bin-size", "20000",
                "--marker-cache-dir", str(work / "marker-cache")]
-        result = subprocess.run(cmd, env=dict(env, RB_PAIR_DUMP=str(dump), **flags),
+        result = subprocess.run(cmd, env=dict(env, RB_PAIR_DUMP=str(dump)),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 universal_newlines=True, timeout=120)
         prefix.with_suffix(".log").write_text(result.stdout)
         if result.returncode:
             raise AssertionError(f"{label}: {result.stdout}")
-        if label == "batch" and "conservative batched dot" not in result.stdout:
-            raise AssertionError("batch filter was not exercised")
         graph = sorted(dump.read_text().splitlines()[1:])
         if not graph:
             raise AssertionError(f"{label}: fixture produced no edges")
+        # Equal nonzero PMH scores tie by smaller ID. Construct the expected
+        # eligible lists before truncation, then check the mutual graph.
+        # Every third read passes the MAPQ filter in write_bam.
+        eligible = {}
+        mapped = [[(v + 2) // 3 for v in profiles[name]] for name in names[:203]]
+        for i in range(203):
+            if i % 5 == 3:
+                continue
+            eligible[i] = [j for j in range(203) if j != i and j % 5 != 3
+                           and (j % 5 == 4) == (i % 5 == 4)
+                           and spearman(mapped[i], mapped[j]) >= DEFAULT_EDGE_CUTOFF][:7]
+        expected = {(names[i], names[j]) for i in eligible for j in eligible[i]
+                    if i < j and i in eligible.get(j, [])}
+        with dump.open() as stream:
+            actual = {(r["name_i"], r["name_j"]) for r in csv.DictReader(stream, delimiter="\t")}
+        if expected != actual:
+            raise AssertionError(f"before-top-N screen: missing {len(expected-actual)}, extra {len(actual-expected)}")
         with prefix.with_suffix(".bins.tsv").open() as stream:
             bins = [{k: v for k, v in row.items() if k != "FileName"}
                     for row in csv.DictReader(stream, delimiter="\t")]
         outputs.append((graph, bins, prefix.with_suffix(".members.tsv").read_bytes()))
         if outputs[-1] != outputs[0]:
             raise AssertionError(f"graph, bin stats or members differ: {label}")
-    print("Batched depth filters match scalar graph and final memberships")
+    print("MAPQ-screened mutual top-N and final memberships agree across threads")
 
 
 if __name__ == "__main__":
-    main()
+    for size in (203, 25003):
+        check_graph(size)
