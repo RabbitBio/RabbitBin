@@ -55,6 +55,15 @@ using std::cout;
 using std::endl;
 namespace po = boost::program_options;
 
+// use floats for most every value when NO_MEASUREABLE_DIFFERNCE_SMALLER_CALC is
+// defined
+//#define NO_MEASUREABLE_DIFFERNCE_SMALLER_CALC
+#ifdef NO_MEASUREABLE_DIFFERNCE_SMALLER_CALC
+typedef float Distance;
+#else
+typedef double Distance;
+#endif
+
 // use floats to store larger arrays and matrixes when SMALLER_STORED is defined
 #define SMALLER_STORED
 #ifdef SMALLER_STORED
