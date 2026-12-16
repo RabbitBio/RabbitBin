@@ -132,35 +132,27 @@ clusters. Positive estimates below this value remain unchanged.
 
 ### A single marker-supported split decision
 
-Check each Fisher cluster with $n\ge2$ members once. A marker supports a
-split only when the same group occurs on **different contigs**. Repeated
-annotations on one contig count once. There is no fixed number of children.
+Check each Fisher cluster of $n\ge2$ contigs once. A repeated marker
+supports a split only when the same group occurs on different contigs.
 
-For contig $i$, channel $c$ and sample $t$, write
-$r_{ict}=(x_{ict}-\mu_{Bct})/\sqrt{s_{ct}}$. Over a set of samples $T$, let
-$\bar r_{ic,T}$ and $\operatorname{Var}_T(r_{ic})$ denote the mean and
-population variance of that residual. With $C=1$ for marker support and
-$C=0$ otherwise, define
+* **Without a repeated marker**, split if the depth profiles still differ
+  after omitting any one sample. This needs at least three samples.
+* **With a repeated marker**, split if overall depth differs or if the
+  profiles differ across the full sample set. Either test must pass on its
+  own. A single sample can show an overall depth difference.
 
-$$
-Q(B,T)=\frac{1}{2(n-1)}\sum_{i,c}
-  \left[\frac{L_i}{2500}\operatorname{Var}_T(r_{ic})
-       + C\,\bar r_{ic,T}^2\right].
-$$
+For overall depth, reuse the merge distance. Split if
+$2\sum_i D(x_i,\mu_B)>n-1$. Each contig contributes once.
 
-* With marker support, require $Q>1$ on the full sample set. A persistent
-  difference in abundance level counts once per contig. Longer sequences
-  carry more weight only for differences in the variation across samples.
-* Without marker support, require $Q>1$ after any one sample is omitted.
-  An empty set has no evidence. In one or two samples this rule cannot
-  split a cluster without marker support.
+For profile shape, standardize each residual $(x_{ij}-\mu_{Bj})/\sqrt{s_j}$.
+Subtract each contig's mean residual across samples separately in each
+channel. Sum the squared results with weight $L_i/2500$ to obtain $E$.
+Profiles differ when $E>2m(n-1)$ for $m$ samples.
 
-The sample omission check needs only one pass. For each sample, accumulate
-$e_t=\frac12\sum_{i,c}(L_i/2500)(r_{ict}-\bar r_{ic})^2$ using full-set
-means. Removing sample $t$ and recentering reduces $\sum e_t$ by
-$m e_t/(m-1)$ when $m>1$. Removing the largest contribution is therefore
-the most conservative check. The reference value of one is a modelling
-choice, with no claim of statistical significance.
+To check all omissions in one pass, find the largest single sample
+contribution $p$ to $E$, summed over all members and both channels.
+Omitting that sample and recentering gives the smallest remaining sum,
+$E-mp/(m-1)$. Apply the same test with $m-1$ samples.
 
 A qualifying cluster releases its members as singletons. Other clusters
 remain intact. All units enter a single global merge, preserving Fisher

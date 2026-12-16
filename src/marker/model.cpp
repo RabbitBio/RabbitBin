@@ -45,40 +45,40 @@ bool observed(const float *row, int d) {
   return any_of(row, row + d, [](float x) { return x > 0; });
 }
 
-// Repeated markers let a difference in abundance level support a split.
-// Count that offset once per contig, even for long sequences. Only the
-// variation across samples gains weight with length.
-bool heterogeneous(const DepthFeatures &m, const vector<size_t> &members,
-                   const vector<float> &mean, const vector<float> &scale, bool conflict) {
+// Reuse the merge distance for overall depth. Each contig counts once.
+bool depth_differs(const DepthFeatures &m, const vector<size_t> &members,
+                   const vector<float> &mean, const vector<float> &scale) {
+  double total = 0.;
+  for (size_t i : members) total += depth_distance(m.row(i), mean.data(), scale);
+  return 2. * total > members.size() - 1;
+}
+
+// Remove each contig's average offset in each channel. Without marker
+// support the contrast must survive leaving out any one sample.
+bool profiles_differ(const DepthFeatures &m, const vector<size_t> &members,
+                     const vector<float> &mean, const vector<double> &sigma, bool conflict) {
   const int samples = m.d / 2;
+  const int kept = conflict ? samples : samples - 1;
+  if (kept < 2) return false;
   vector<double> energy(samples), residual(samples);
-  double level = 0.;
   for (size_t i : members) {
     const double weight = m.lengths[i] / reference_bp;
     for (int base = 0; base < m.d; base += samples) {
-      double sum = 0.;
       for (int t = 0; t < samples; ++t) {
-        int j = base + t;
-        residual[t] = (double(m.row(i)[j]) - mean[j]) / sqrt(double(scale[j]));
-        sum += residual[t];
+        const int j = base + t;
+        residual[t] = (double(m.row(i)[j]) - mean[j]) / sigma[j];
       }
-      const double offset = sum / samples;
-      if (conflict) level += sum * offset / 2.;
+      const double offset = accumulate(residual.begin(), residual.end(), 0.) / samples;
       for (int t = 0; t < samples; ++t) {
         const double delta = residual[t] - offset;
-        energy[t] += weight * delta * delta / 2.;
+        energy[t] += weight * delta * delta;
       }
     }
   }
-  const double total = accumulate(energy.begin(), energy.end(), 0.);
-  const double df = members.size() - 1.;
-  if (conflict) return total + level > samples * df;
-
-  // Without marker support require a shape difference that survives
-  // removing any one sample. Dropping the largest term gives the minimum.
-  const double peak = *max_element(energy.begin(), energy.end());
-  const double k = samples - 1;
-  return k * total - samples * peak > k * k * df;
+  double total = accumulate(energy.begin(), energy.end(), 0.);
+  // Removing the strongest sample and recentering leaves the least variation.
+  if (!conflict) total -= *max_element(energy.begin(), energy.end()) * samples / kept;
+  return total > 2. * kept * (members.size() - 1);
 }
 
 // Consume the input lists here so their storage is freed before merging.
@@ -123,9 +123,11 @@ vector<Bin> fit_bins(const DepthFeatures &m, SplitBins members, Labels &labels,
     total += exposure;
   }
   scale.resize(m.d);
+  vector<double> sigma(m.d);
   for (int j = 0; j < m.d; ++j) {
     const float v = total > 0 ? float(scatter[j] / total) : 0.f;
     scale[j] = v > 0 ? v : 1e-8f;
+    sigma[j] = sqrt(double(scale[j]));
   }
 
   // Reopen only supported splits. Preserve the order of bins and of
@@ -140,7 +142,9 @@ vector<Bin> fit_bins(const DepthFeatures &m, SplitBins members, Labels &labels,
       conflict |= !compatible(bin.markers, markers[i]);
       bin.markers |= markers[i];
     }
-    if (group.size() > 1 && heterogeneous(m, group, bin.mean, scale, conflict)) {
+    if (group.size() > 1 &&
+        ((conflict && depth_differs(m, group, bin.mean, scale)) ||
+         profiles_differ(m, group, bin.mean, sigma, conflict))) {
       for (size_t i : group) {
         labels[i] = units.size();
         units.push_back({m.lengths[i], markers[i], vector<float>(m.row(i), m.row(i) + m.d)});

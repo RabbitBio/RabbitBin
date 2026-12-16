@@ -217,6 +217,25 @@ static void check_profiles() {
   check(8, {4,0,4,0,.7f,0,.7f,0, 0,4,0,4,0,.7f,0,.7f}, {0,1});
 }
 
+// The first pair differs in sample one, the second in sample two.
+// Omitting any one shared sample leaves a contrast. Removing a different
+// sample for each member would discard both signals.
+static void check_shared_omission() {
+  DepthFeatures m;
+  m.d = 6;
+  m.names.nlong = 20;
+  m.lengths.assign(20, 2500);
+  m.x = {4,2,2, 4,2,2,  0,2,2, 0,2,2,  2,4,2, 2,4,2,  2,0,2, 2,0,2};
+  m.x.resize(20 * m.d, 10);
+  SplitBins groups{{0,1,2,3}, {}};
+  for (size_t i = 4; i < 20; ++i) groups.back().push_back(i);
+  Labels expected(20, 4);
+  for (int i = 0; i < 4; ++i) expected[i] = i;
+  for (int workers : {1, 4})
+    if (refine_partition(m, groups, 2500, workers) != expected)
+      throw std::runtime_error("omit the same sample across the cluster");
+}
+
 static void check_marker_support() {
   const std::string names[] = {"a","b","c"};
   const std::string duplicate = "a 7\nb 7\n";
@@ -245,6 +264,12 @@ static void check_marker_support() {
     check(distinct, "a 7 7\na 7\n", {0,0});
     check(distinct, duplicate, {0,1});
     check(flat, duplicate, {0,1});
+    // Two long contigs. The depth score is 1/2 in both examples.
+    // A shape score of 2 suffices, but 8/9 and a level shift do not.
+    check(DepthFeatures{4, {names, nullptr, 2}, {10000,10000},
+                        {5,1,.75f,.25f, 1,5,.25f,.75f}}, duplicate, {0,1});
+    check(DepthFeatures{6, {names, nullptr, 2}, {10000,10000},
+                        {5,5,1,.75f,.75f,.75f, 1,1,5,.25f,.25f,.25f}}, duplicate, {0,0});
     // For an isolated pair, multiplying both lengths by four multiplies
     // the pooled scale by four. Do not multiply level evidence by length.
     check(very_long, duplicate, {0,0});
@@ -257,6 +282,7 @@ static void check_marker_support() {
 int main() {
   check_marker_support();
   check_profiles();
+  check_shared_omission();
   check_channel_consensus();
   check_ungapped_match_bits();
   check_shared_workers();
