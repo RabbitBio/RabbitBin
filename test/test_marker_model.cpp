@@ -314,7 +314,38 @@ static void check_marker_support() {
                   .51 * (1. - rb_coverage::cutoff));
 }
 
+// Thousands of overlapping edges must cross several prediction batches.
+// Compare the parallel rechecks with a direct, ordered single-worker traversal.
+static void check_ordered_merges() {
+  constexpr size_t n = 640;
+  for (int samples : {1, 3, 17}) {
+    DepthFeatures depth;
+    depth.d = samples * 2;
+    depth.factors.assign(samples, .8);
+    std::vector<std::string> names;
+    std::string hits;
+    SplitBins split(n);
+    for (size_t i = 0; i < n; ++i) {
+      names.push_back(std::to_string(i));
+      if (i % 3) hits += names.back() + " " + std::to_string(i % 11) + "\n";
+      split[i].push_back(i);
+      depth.lengths.push_back(2500 + i * 89 % 1500);
+      for (int j = 0; j < samples; ++j)
+        depth.x.push_back(.01f * (30 + (47 * i + j * i) % 97));
+      for (int j = 0; j < samples; ++j)
+        depth.x.push_back(1.f + j + .1f * ((i * j + 3 * i) % 15));
+    }
+    depth.names = {names.data(), nullptr, n};
+    auto expected = refine_partition(depth, split, 2500, 1, hits);
+    for (int workers : {2, 3, 4, 7})
+      if (refine_partition(depth, split, 2500, workers, hits) != expected)
+        throw std::runtime_error("ordered merge changed when a root or marker was updated");
+  }
+}
+
+
 int main() {
+  check_ordered_merges();
   check_marker_support();
   check_profiles();
   check_profile_channels();

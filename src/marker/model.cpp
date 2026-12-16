@@ -247,16 +247,53 @@ DepthBlocks merge_bins(vector<Bin> bins, const vector<double> &factors, Labels &
     rb_coverage::project(bins[i].mean.data(), profiles[i].data(), samples);
   });
 
-  // Generate candidates once. Recheck current roots because a previous
-  // join may have changed either centre or introduced a marker conflict.
-  for (auto [score, a, b] : merge_edges(bins, profiles, factors, threads)) {
-    const int i = root(a), j = root(b);
-    if (i == j) continue;
+  // On an unchanged root, the compatibility decision can be evaluated
+  // ahead of its turn. Ordered commits below are the only writers.
+  auto can_join = [&](int i, int j) {
     const auto sim = rb_coverage::compare(profiles[i].data(), profiles[j].data(), factors);
-    if (!compatible(sim.joint_distance(), bins[i].markers, bins[j].markers)) continue;
-    bins[i].join(bins[j]);
-    rb_coverage::project(bins[i].mean.data(), profiles[i].data(), samples);
-    parent[j] = i;
+    return compatible(sim.joint_distance(), bins[i].markers, bins[j].markers);
+  };
+  auto current = [&](int i) {
+    while (parent[i] != i) i = parent[i];  // read-only during the parallel pass
+    return i;
+  };
+  {
+    const auto edges = merge_edges(bins, profiles, factors, threads);
+    // Bound temporary storage to a page of predictions per worker. The
+    // first block is processed directly, when roots are changing fastest.
+    const size_t batch = threads > 1 ? size_t(threads) * 4096 : edges.size();
+    vector<unsigned char> accepted(edges.size() > batch ? batch : 0);
+    vector<size_t> changed(bins.size(), 0);
+#pragma omp parallel num_threads(threads) if(edges.size() > batch)
+    {
+      for (size_t first = 0; first < edges.size(); first += batch) {
+        const size_t end = min(first + batch, edges.size());
+        if (first > 0) {
+#pragma omp for schedule(static)
+          for (size_t k = first; k < end; ++k) {
+            const auto [score, a, b] = edges[k];
+            const int i = current(a), j = current(b);
+            accepted[k - first] = i != j && can_join(i, j);
+          }
+        }
+#pragma omp single
+        {
+          for (size_t k = first; k < end; ++k) {
+            const auto [score, a, b] = edges[k];
+            const int i = root(a), j = root(b);
+            if (i == j) continue;
+            // A changed endpoint always resolves to a root tagged in this
+            // block, even if its previous root has since been absorbed.
+            const bool recheck = first == 0 || changed[i] == first || changed[j] == first;
+            if (!(recheck ? can_join(i, j) : accepted[k - first])) continue;
+            bins[i].join(bins[j]);
+            rb_coverage::project(bins[i].mean.data(), profiles[i].data(), samples);
+            parent[j] = i;
+            changed[i] = first;
+          }
+        }
+      }
+    }
   }
 
   // A small component releases its members for the single recruitment pass.

@@ -55,3 +55,18 @@ earlier versions of the binning pipeline.
   weighting read the same projections. Refinement joins the marker scan after
   label propagation. Measure elapsed time for the full
   process to account for this overlap.
+
+## Ordered merge checks
+
+The sorted merge list is consumed once. After an initial direct pass over
+the first block, workers read the current roots and evaluate the next block
+of compatibility decisions in parallel. The read phase uses no path
+compression. Only the ordered writer can join roots or update centres and
+marker sets. Each surviving root records the block in which it changed.
+When either endpoint resolves to a root changed in the current block, the
+writer recomputes compatibility before applying the candidate. This also
+covers changes propagated through chains of joins. A cached rejection is
+invalidated by the same rule as a cached acceptance.
+
+The temporary decision array uses at most 4,096 bytes per worker. This
+bounds scratch storage and changes no distance or biological threshold.
