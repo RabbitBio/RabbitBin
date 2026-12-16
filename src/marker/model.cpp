@@ -45,13 +45,14 @@ bool observed(const float *row, int d) {
   return any_of(row, row + d, [](float x) { return x > 0; });
 }
 
-// Compare profile shapes after removing a constant offset per channel.
-// A repeated marker on distinct members corroborates a contrast. Otherwise
-// the contrast must persist after dropping any one sample.
+// Repeated markers let a difference in abundance level support a split.
+// Count that offset once per contig, even for long sequences. Only the
+// variation across samples gains weight with length.
 bool heterogeneous(const DepthFeatures &m, const vector<size_t> &members,
                    const vector<float> &mean, const vector<float> &scale, bool conflict) {
   const int samples = m.d / 2;
   vector<double> energy(samples), residual(samples);
+  double level = 0.;
   for (size_t i : members) {
     const double weight = m.lengths[i] / reference_bp;
     for (int base = 0; base < m.d; base += samples) {
@@ -61,28 +62,30 @@ bool heterogeneous(const DepthFeatures &m, const vector<size_t> &members,
         residual[t] = (double(m.row(i)[j]) - mean[j]) / sqrt(double(scale[j]));
         sum += residual[t];
       }
+      const double offset = sum / samples;
+      if (conflict) level += sum * offset / 2.;
       for (int t = 0; t < samples; ++t) {
-        const double delta = residual[t] - sum / samples;
+        const double delta = residual[t] - offset;
         energy[t] += weight * delta * delta / 2.;
       }
     }
   }
   const double total = accumulate(energy.begin(), energy.end(), 0.);
   const double df = members.size() - 1.;
-  if (conflict) return total > samples * df;
+  if (conflict) return total + level > samples * df;
 
-  // Removing the largest contribution minimizes the recentered scatter.
-  // Cross multiplication leaves a single sample with zero evidence.
+  // Without marker support require a shape difference that survives
+  // removing any one sample. Dropping the largest term gives the minimum.
   const double peak = *max_element(energy.begin(), energy.end());
   const double k = samples - 1;
   return k * total - samples * peak > k * k * df;
 }
 
-// Consume the split lists here so their storage is freed before merging.
+// Consume the input lists here so their storage is freed before merging.
 vector<Bin> fit_bins(const DepthFeatures &m, SplitBins members, Labels &labels,
                      int threads, vector<float> &scale, const vector<MarkerSet> &markers) {
   // Weight each observation by its sequence length. The merged centre uses
-  // exactly the same weights, regardless of how the initial bin was split.
+  // exactly the same weights regardless of how the initial bin was split.
   vector<Bin> bins(members.size());
   rb_tasks::dynamic(bins.size(), threads, [&](size_t b) {
     auto &bin = bins[b];

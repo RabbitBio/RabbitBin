@@ -8,7 +8,7 @@
  * Composition similarity uses weighted ProbMinHash4 on canonical 4-mers.
  *
  * Pipeline: FASTA + sorted BAM → sketch → graph → label propagation →
- *           depth split → marker-constrained merging → nearest-centre recruitment → output bins.
+ *           marker-supported split → marker-constrained merging → nearest-centre recruitment → output bins.
  */
 
 #ifdef RABBITBIN_FUSE
@@ -19,7 +19,6 @@
 #include "phmap.h"
 #include "probmh.h"
 #include "rabbit_pmh_table.h"
-#include "impl/rb_distance.h"
 #include "impl/rb_winner_bytes.h"
 #include <queue>
 #ifdef __GLIBC__
@@ -105,11 +104,7 @@ static size_t      g_validate_pmh_top     = 400;
 static std::string g_audit_graph_gold;
 static std::string g_audit_graph_out;
 
-static int         splitMaxK        = 6;  // cap on sub-clusters per split bin
-static int         splitKmeansRestarts = 10;
-static constexpr double g_split_sil = 0.70;
-static size_t      g_sil_sample_cap = 600;   // sample cap for O(n^2) silhouette
-// Pre-rank depths, shared by the graph, split and marker refinement.
+// Pre-rank depths, shared by the graph and marker refinement.
 static std::vector<float> g_depth_raw;
 static inline const std::vector<float> &large_means() { return g_depth_raw; }
 static std::vector<double> g_depth_colnorm;        // num_depth_samples (empty = no norm)
@@ -2054,216 +2049,6 @@ static bool libdeflate_read_gz(const std::string& path,
   }
 }
 
-static inline double rb_sqdist(const float *a, const float *b, size_t d) {
-#if defined(__AVX512F__)
-  if (d >= 16) {
-    // Inputs subtract in float exactly as in the established scalar expression,
-    // then widen to double before squaring/accumulating.  Two independent vectors
-    // hide FMA latency.
-    __m512d acc0 = _mm512_setzero_pd();
-    __m512d acc1 = _mm512_setzero_pd();
-    size_t i = 0;
-    for (; i + 16 <= d; i += 16) {
-      const __m256 df0 = _mm256_sub_ps(_mm256_loadu_ps(a + i),
-                                      _mm256_loadu_ps(b + i));
-      const __m256 df1 = _mm256_sub_ps(_mm256_loadu_ps(a + i + 8),
-                                      _mm256_loadu_ps(b + i + 8));
-      const __m512d x0 = _mm512_cvtps_pd(df0);
-      const __m512d x1 = _mm512_cvtps_pd(df1);
-      acc0 = _mm512_fmadd_pd(x0, x0, acc0);
-      acc1 = _mm512_fmadd_pd(x1, x1, acc1);
-    }
-    const double s = _mm512_reduce_add_pd(_mm512_add_pd(acc0, acc1));
-    return rb_distance::squared_tail(a + i, b + i, d - i, s);
-  }
-#endif
-  double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-  size_t i = 0;
-  for (; i + 4 <= d; i += 4) {
-    double t0 = a[i] - b[i], t1 = a[i+1] - b[i+1];
-    double t2 = a[i+2] - b[i+2], t3 = a[i+3] - b[i+3];
-    s0 += t0 * t0; s1 += t1 * t1; s2 += t2 * t2; s3 += t3 * t3;
-  }
-  double s = (s0 + s1) + (s2 + s3);
-  for (; i < d; ++i) { double t = a[i] - b[i]; s += t * t; }
-  return s;
-}
-
-static inline bool rb_assign_clusters(const float *x, size_t n, size_t d,
-                                      const float *centers, int k, int *labels) {
-#ifdef RB_DISTANCE_DISPATCH
-  if (d >= 4 && __builtin_cpu_supports("avx2"))
-    return rb_distance::assign(x, n, d, centers, k, labels);
-#endif
-  bool changed = false;
-  for (size_t r = 0; r < n; ++r) {
-    double best = std::numeric_limits<double>::infinity();
-    int label = 0;
-    for (int c = 0; c < k; ++c) {
-      const double dist = rb_sqdist(x + r * d, centers + size_t(c) * d, d);
-      if (dist < best) { best = dist; label = c; }
-    }
-    if (labels[r] != label) { labels[r] = label; changed = true; }
-  }
-  return changed;
-}
-
-static std::vector<int> rb_kmeans(const float *X, size_t n, size_t d,
-                                    int k, std::mt19937 &rng) {
-  std::vector<int> best_labels(n, 0);
-  double best_inertia = std::numeric_limits<double>::infinity();
-  if (n == 0 || d == 0 || k <= 1) return best_labels;
-
-  // Large-bin two-level path.  K-means++ initialisations consume RNG but Lloyd
-  // iterations do not, so generate every restart's initial centroid set first,
-  // serially and in the exact historical RNG order.  The independent Lloyd runs
-  // can then execute as tasks; selecting their inertias in restart order keeps
-  // the same strict-< tie-break and therefore the same final labels.
-  const bool use_tasks = splitKmeansRestarts > 1 && n >= 1024 &&
-                         omp_in_parallel() && omp_get_num_threads() > 1;
-  if (use_tasks) {
-    const int nr = splitKmeansRestarts;
-    const size_t kd = (size_t)k * d;
-    std::vector<float> seeded((size_t)nr * kd);
-    std::vector<double> d2(n);
-    for (int init = 0; init < nr; ++init) {
-      float *cent0 = seeded.data() + (size_t)init * kd;
-      std::uniform_int_distribution<size_t> u0(0, n - 1);
-      std::copy_n(X + u0(rng) * d, d, cent0);
-      std::fill(d2.begin(), d2.end(), std::numeric_limits<double>::infinity());
-      for (int c = 1; c < k; ++c) {
-        const float *prev = cent0 + (size_t)(c - 1) * d;
-        for (size_t r = 0; r < n; ++r) {
-          double s = rb_sqdist(X + r * d, prev, d);
-          if (s < d2[r]) d2[r] = s;
-        }
-        double sum = 0; for (double v : d2) sum += v;
-        size_t pick = n - 1;
-        if (sum > 0) {
-          std::uniform_real_distribution<double> ur(0, sum);
-          double thr = ur(rng), acc = 0;
-          for (size_t r = 0; r < n; ++r) {
-            acc += d2[r];
-            if (acc >= thr) { pick = r; break; }
-          }
-        } else {
-          pick = u0(rng);
-        }
-        std::copy_n(X + pick * d, d, cent0 + (size_t)c * d);
-      }
-    }
-
-    std::vector<std::vector<int>> restart_labels(
-        (size_t)nr, std::vector<int>(n, 0));
-    std::vector<double> restart_inertia((size_t)nr,
-                                        std::numeric_limits<double>::infinity());
-    auto run_restart = [&](int init) {
-      std::vector<float> cent(seeded.begin() + (size_t)init * kd,
-                              seeded.begin() + (size_t)(init + 1) * kd);
-      std::vector<int> &labels = restart_labels[(size_t)init];
-      std::vector<double> csum(kd);
-      std::vector<int> ccnt((size_t)k);
-      for (int iter = 0; iter < 200; ++iter) {
-        const bool changed = rb_assign_clusters(X, n, d, cent.data(), k, labels.data());
-        std::fill(csum.begin(), csum.end(), 0.0);
-        std::fill(ccnt.begin(), ccnt.end(), 0);
-        for (size_t r = 0; r < n; ++r) {
-          const float *xr = X + r * d;
-          double *sc = csum.data() + (size_t)labels[r] * d;
-          ccnt[(size_t)labels[r]]++;
-          for (size_t i = 0; i < d; ++i) sc[i] += xr[i];
-        }
-        for (int c = 0; c < k; ++c)
-          if (ccnt[(size_t)c]) {
-            float *cc = cent.data() + (size_t)c * d;
-            const double *sc = csum.data() + (size_t)c * d;
-            for (size_t i = 0; i < d; ++i)
-              cc[i] = (float)(sc[i] / ccnt[(size_t)c]);
-          }
-        if (!changed) break;
-      }
-      double inertia = 0;
-      for (size_t r = 0; r < n; ++r)
-        inertia += rb_sqdist(X + r * d,
-                            cent.data() + (size_t)labels[r] * d, d);
-      restart_inertia[(size_t)init] = inertia;
-    };
-
-#pragma omp taskgroup
-    {
-      for (int init = 0; init < nr; ++init) {
-#pragma omp task firstprivate(init) shared(run_restart)
-        run_restart(init);
-      }
-    }
-    for (int init = 0; init < nr; ++init) {
-      if (restart_inertia[(size_t)init] < best_inertia) {
-        best_inertia = restart_inertia[(size_t)init];
-        best_labels = std::move(restart_labels[(size_t)init]);
-      }
-    }
-    return best_labels;
-  }
-
-  std::vector<float>  cent((size_t)k * d);
-  std::vector<double> d2(n);
-  std::vector<int>    labels(n);
-  std::vector<double> csum((size_t)k * d);
-  std::vector<int>    ccnt(k);
-
-  for (int init = 0; init < splitKmeansRestarts; ++init) {
-    // ── k-means++ seeding ──
-    std::uniform_int_distribution<size_t> u0(0, n - 1);
-    std::copy_n(X + u0(rng) * d, d, cent.begin());
-    std::fill(d2.begin(), d2.end(), std::numeric_limits<double>::infinity());
-    for (int c = 1; c < k; ++c) {
-      const float *prev = cent.data() + (size_t)(c - 1) * d;
-      for (size_t r = 0; r < n; ++r) {
-        double s = rb_sqdist(X + r * d, prev, d);
-        if (s < d2[r]) d2[r] = s;
-      }
-      double sum = 0; for (double v : d2) sum += v;
-      size_t pick = n - 1;
-      if (sum > 0) {
-        std::uniform_real_distribution<double> ur(0, sum);
-        double thr = ur(rng), acc = 0;
-        for (size_t r = 0; r < n; ++r) { acc += d2[r]; if (acc >= thr) { pick = r; break; } }
-      } else {
-        pick = u0(rng);
-      }
-      std::copy_n(X + pick * d, d, cent.begin() + (size_t)c * d);
-    }
-    // ── Lloyd iterations ──
-    std::fill(labels.begin(), labels.end(), 0);
-    for (int iter = 0; iter < 200; ++iter) {
-      const bool changed = rb_assign_clusters(X, n, d, cent.data(), k, labels.data());
-      std::fill(csum.begin(), csum.end(), 0.0);
-      std::fill(ccnt.begin(), ccnt.end(), 0);
-      for (size_t r = 0; r < n; ++r) {
-        const float *xr = X + r * d;
-        double *sc = csum.data() + (size_t)labels[r] * d;
-        ccnt[labels[r]]++;
-        for (size_t i = 0; i < d; ++i) sc[i] += xr[i];
-      }
-      for (int c = 0; c < k; ++c)
-        if (ccnt[c]) {
-          float *cc = cent.data() + (size_t)c * d;
-          const double *sc = csum.data() + (size_t)c * d;
-          for (size_t i = 0; i < d; ++i) cc[i] = (float)(sc[i] / ccnt[c]);
-        }
-      if (!changed) break;
-    }
-    double inertia = 0;
-    for (size_t r = 0; r < n; ++r)
-      inertia += rb_sqdist(X + r * d, cent.data() + (size_t)labels[r] * d, d);
-    if (inertia < best_inertia) { best_inertia = inertia; best_labels = labels; }
-  }
-  return best_labels;
-}
-
-// ── split helpers (before main) ──────────────────────────────────────────
-#include "impl/rb_split.cpp"
-
 // Gold-aware PMH neighbourhood validation (diagnostic-only, exits pre-graph).
 #include "impl/rb_pmh_validate.cpp"
 
@@ -2310,8 +2095,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       ("export-fragment-depth", po::value<std::string>(), "Save the measured half-contig depths to a file prefix")
       ("marker-cache-dir", po::value<std::string>(), "Marker hit cache directory (default: user cache)")
       ("no-marker-cache", "Recompute markers without reading or writing the hit cache")
-      ("split-max-k", po::value<int>(&splitMaxK)->default_value(6), "Max sub-clusters per split bin")
-      ("split-kmeans-restarts", po::value<int>(&splitKmeansRestarts)->default_value(10), "K-means initializations per candidate K")
       ("markers", po::value<std::string>(&g_markers_file), "Contig->marker map for --qc (from rabbitbin_markers.sh)")
       ("qc", po::value<bool>(&g_qc_annotate)->zero_tokens(), "Annotate bins.tsv with SCG completeness/contamination + MIMAG tier (needs --markers)")
       ("taxonomy", po::value<std::string>(&g_taxonomy_file), "Contig->lineage TSV; annotate each bin with its length-weighted majority lineage")
@@ -2412,13 +2195,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       return 1;
     }
   }
-  if (splitMaxK < 2) {
-    cerr << "[Error!] --split-max-k must be >= 2\n"; return 1;
-  }
-  if (splitKmeansRestarts < 1) {
-    cerr << "[Error!] --split-kmeans-restarts must be >= 1\n"; return 1;
-  }
-
   boost::filesystem::path dir(outFile);
   boost::system::error_code ec;
   if (dir.parent_path().string().length() > 0) {
@@ -3238,7 +3014,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   // Per-thread reusable k-mer code buffer for the weighted ProbMinHash path.
   std::vector<std::vector<uint64_t>> threadPmhScratch(numThreads);
 
-  // Both the depth split and post-clustering need the pre-rank values.
+  // Refinement needs the pre-rank depth values.
   const auto *first = &depth_matrix(0, 0);
   g_depth_raw.assign(first, first + size_t(nobs) * num_depth_samples);
   // Normalize columns to compensate for different library sizes.
@@ -3484,10 +3260,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       std::vector<size_t>().swap(membership);
     }
 
-    // Keep every nonempty split child until the marker merge. The output
-    // floor applies to merged cores before the one recruitment pass.
+    // Give refinement the complete Fisher partition, including unlinked long contigs.
     promote_singleton_bins(cls, 1);
-    abundance_guided_split_current(cls);
     auto labels = marker.refine(rb_take_split_bins(cls));
     rb_assign_bins(cls, labels);
     if (g_emit_confidence) {

@@ -52,6 +52,6 @@ earlier versions of the binning pipeline.
   contigs. Post-clustering uses whole-contig depth. Only
   `--export-fragment-depth` requests half-contig measurements from the BAM reader.
 * Marker scanning can overlap BAM reading and sketch construction. The
-  dual-depth transform can overlap graph scoring and clustering. The merge
-  waits for both after depth splitting. Measure elapsed time for the full
+  dual-depth transform can overlap graph scoring and clustering. The split decision
+  uses both results after label propagation. Measure elapsed time for the full
   process to account for this overlap.

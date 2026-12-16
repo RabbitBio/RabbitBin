@@ -6,8 +6,8 @@
 
 RabbitBin estimates dual-channel depth from the sorted BAMs and sketches the
 assembly. It constructs a single sparse graph and runs Fisher-style label
-propagation once. After depth splitting, merging and recruitment share
-an abundance distance. Markers can support splits and block merges. The [native marker
+propagation once. Post-clustering uses the same standardized depth
+coordinates throughout. Markers can support splits and block merges. The [native marker
 scanner](../scripts/marker/README.md) can run concurrently with the graph
 work. No reference genome labels are needed.
 
@@ -95,13 +95,6 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    score; a contig that revisits an earlier label is frozen to break strict-score
    cycles. Propagation stops after a complete round with no label changes.
 
-5. **Depth splitting.** K-means uses log-transformed raw depth. Keep the
-   best split when its silhouette is at least 0.70. Preserve every nonempty
-   child and long singleton in the split partition. Transfer the member
-   lists directly to the depth model. Split traversal order determines
-   the initial cluster IDs, and input row order within each cluster fixes
-   the floating-point accumulation order.
-
 <a id="marker-constrained-refinement"></a>
 
 ## Post-clustering
@@ -123,7 +116,8 @@ denominator produces an all-zero second block.
 
 For contig length $L_i$ in bp, use the length-weighted cluster centre
 $\mu_B=\sum_{i\in B}L_i x_i/\sum_{i\in B}L_i$. Estimate the scale once
-from the depth split, counting each member residual once.
+from the Fisher partition, counting each member residual once. Include
+unlinked long contigs as singletons for merging only.
 
 $$
 s_j = \frac{\sum_{B:n_B\ge2}\sum_{i\in B}(x_{ij}-\mu_{Bj})^2}
@@ -136,19 +130,42 @@ The 2,500 bp reference length is independent of the contig length options.
 Use $10^{-8}$ for coordinates with a nonpositive estimate or no eligible
 clusters. Positive estimates below this value remain unchanged.
 
-### Reconsidering heterogeneous clusters
+### A single marker-supported split decision
 
-For each cluster of at least two contigs, standardize the residuals
-$r_{ij}=(x_{ij}-\mu_{Bj})/\sqrt{s_j}$. Within each channel, subtract
-each contig's mean residual across samples. For sample $t$, sum the squared
-centred residuals of both channels across contigs, weighting each contig
-by $L_i/(2\cdot2500)$. Call this contribution $e_t$ and let $H=\sum_t e_t$.
+Check each Fisher cluster with $n\ge2$ members once. A marker supports a
+split only when the same group occurs on **different contigs**. Repeated
+annotations on one contig count once. There is no fixed number of children.
 
-Release the members as singletons for merging if $H/m>n_B-1$ and either
-a marker group occurs on distinct contigs or the contrast persists after
-removing any one sample. The latter check recentres both channels and can
-be computed directly as $(m-1)H-m\max_t e_t>(m-1)^2(n_B-1)$. With one
-sample there is no profile contrast. With two, this additional split needs marker support.
+For contig $i$, channel $c$ and sample $t$, write
+$r_{ict}=(x_{ict}-\mu_{Bct})/\sqrt{s_{ct}}$. Over a set of samples $T$, let
+$\bar r_{ic,T}$ and $\operatorname{Var}_T(r_{ic})$ denote the mean and
+population variance of that residual. With $C=1$ for marker support and
+$C=0$ otherwise, define
+
+$$
+Q(B,T)=\frac{1}{2(n-1)}\sum_{i,c}
+  \left[\frac{L_i}{2500}\operatorname{Var}_T(r_{ic})
+       + C\,\bar r_{ic,T}^2\right].
+$$
+
+* With marker support, require $Q>1$ on the full sample set. A persistent
+  difference in abundance level counts once per contig. Longer sequences
+  carry more weight only for differences in the variation across samples.
+* Without marker support, require $Q>1$ after any one sample is omitted.
+  An empty set has no evidence. In one or two samples this rule cannot
+  split a cluster without marker support.
+
+The sample omission check needs only one pass. For each sample, accumulate
+$e_t=\frac12\sum_{i,c}(L_i/2500)(r_{ict}-\bar r_{ic})^2$ using full-set
+means. Removing sample $t$ and recentering reduces $\sum e_t$ by
+$m e_t/(m-1)$ when $m>1$. Removing the largest contribution is therefore
+the most conservative check. The reference value of one is a modelling
+choice, with no claim of statistical significance.
+
+A qualifying cluster releases its members as singletons. Other clusters
+remain intact. All units enter a single global merge, preserving Fisher
+traversal order and member input order. The merge can reunite released
+members or group them with members of other clusters.
 
 ### Marker-constrained cluster merging
 

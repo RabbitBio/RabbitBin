@@ -67,8 +67,6 @@ rabbitbin amber \
 | `--seed` | 42 | Random seed for binning. Use 0 for a time-based seed |
 | `--dual-depth` | 5 | MAPQ threshold for the second depth channel, from 1 to 255 |
 | `--export-fragment-depth` | — | Optional diagnostic prefix for half-contig depths. This export does not affect binning. |
-| `--split-max-k` | 6 | Maximum number of subclusters per depth split |
-| `--split-kmeans-restarts` | 10 | K-means initializations per k |
 | `--bin-fasta` | off | Write one FASTA file per bin |
 | `--unbinned` | off | Write unassigned contigs to a FASTA file |
 | `--bioboxes` | off | Write CAMI binning format |

@@ -229,11 +229,29 @@ static void check_marker_support() {
         refine_partition(near, {{0,1,2}}, 2500, threads, duplicate) != Labels{0,1,2})
       throw std::runtime_error("marker support needs distinct members and a profile contrast");
   }
-  // A repeated marker cannot trigger a split when both profiles are flat.
-  const DepthFeatures flat{4, {names, nullptr, 2}, {2500,2500}, {1,1,.2f,.2f, 5,5,.8f,.8f}};
-  if (refine_partition(flat, {{0,1}}, 2500, 4, duplicate) != Labels{0,0})
-    throw std::runtime_error("duplicate without profile contrast");
-  check_partition("constant profile", {1, 20}, {{0,1}}, 2500, {0,0}, "0 7\n1 7\n");
+  // With identical profiles there is no reason to split, even with a
+  // duplicated marker. The support must come from different members.
+  const DepthFeatures identical{2, {names, nullptr, 2}, {2500, 2500}, {1,.5f, 1,.5f}};
+  const DepthFeatures distinct{2, {names, nullptr, 2}, {2500, 2500}, {1,.25f, 5,.75f}};
+  const DepthFeatures flat{4, {names, nullptr, 2}, {2500, 2500}, {1,1,.25f,.25f, 5,5,.75f,.75f}};
+  const DepthFeatures very_long{2, {names, nullptr, 2}, {10000, 10000}, distinct.x};
+  for (int workers : {1, 4}) {
+    auto check = [&](const DepthFeatures &d, const std::string &hits, Labels expected) {
+      if (refine_partition(d, {{0,1}}, 2500, workers, hits) != expected)
+        throw std::runtime_error("marker-supported abundance level");
+    };
+    check(identical, duplicate, {0,0});
+    check(distinct, "", {0,0});
+    check(distinct, "a 7 7\na 7\n", {0,0});
+    check(distinct, duplicate, {0,1});
+    check(flat, duplicate, {0,1});
+    // For an isolated pair, multiplying both lengths by four multiplies
+    // the pooled scale by four. Do not multiply level evidence by length.
+    check(very_long, duplicate, {0,0});
+    check(DepthFeatures{2, {names, nullptr, 2}, {2500,2500}, {0,0,0,0}}, duplicate, {0,0});
+  }
+  // One active channel yields evidence exactly at the boundary.
+  check_partition("level at boundary", {1, 3}, {{0,1}}, 2500, {0,0}, "0 7\n1 7\n");
 }
 
 int main() {

@@ -44,7 +44,7 @@ static rb_marker::Inputs rb_marker_inputs() {
   return in;
 }
 
-// Map traversal order breaks equal-distance ties. The split already emits
+// Map traversal order breaks equal-distance ties. Propagation already emits
 // each bin's rows in input order, so transfer the lists intact.
 static rb_marker::SplitBins rb_take_split_bins(BinMap &bins) {
   rb_marker::SplitBins split;

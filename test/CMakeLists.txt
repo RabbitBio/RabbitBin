@@ -1,9 +1,6 @@
 
 set(CTEST_OUTPUT_ON_FAILURE 1)
 
-add_executable(test_silhouette test_silhouette.cpp)
-add_test(NAME test_silhouette COMMAND test_silhouette)
-
 add_executable(test_abundance_filter test_abundance_filter.cpp)
 add_test(NAME test_abundance_filter COMMAND test_abundance_filter)
 
@@ -143,15 +140,6 @@ add_test(NAME test_marker_installation
 
 add_executable(test_pmh_table test_pmh_table.cpp ../src/probmh.cpp)
 add_test(NAME test_pmh_table COMMAND test_pmh_table)
-
-add_executable(test_distance test_distance.cpp)
-if(RB_GRAPH_DISPATCH)
-  target_compile_definitions(test_distance PRIVATE RB_GRAPH_DISPATCH)
-endif()
-if(RABBITBIN_NATIVE_ARCH AND COMPILER_SUPPORTS_MARCH_NATIVE)
-  target_compile_options(test_distance PRIVATE -march=native)
-endif()
-add_test(NAME test_distance COMMAND test_distance)
 
 add_executable(test_threads test_threads.cpp)
 target_link_libraries(test_threads PRIVATE OpenMP::OpenMP_CXX)

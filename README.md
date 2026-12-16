@@ -4,7 +4,7 @@ RabbitBin groups assembled metagenomic contigs into genome bins using sequence
 composition, coverage and marker genes. `rabbitbin bin` reads
 an assembly FASTA and coordinate-sorted BAMs. It builds one sparse graph
 from ProbMinHash sketches and dual-channel depth, runs Fisher label
-propagation and splits clusters by depth. [Post-clustering](docs/pipeline.md#post-clustering)
+propagation once. [Post-clustering](docs/pipeline.md#post-clustering)
 uses repeated markers to support splitting heterogeneous clusters and
 prevents merges between clusters that share markers. Recruitment requires
 a unique nearest core within the merge radius and agreement between the
@@ -160,7 +160,7 @@ rabbitbin bin --assembly contigs.fa --bam-list bams.txt \
 | `results/out.unbinned.fa` | Unbinned contigs, only with `--unbinned` |
 
 Without `--bin-fasta`, the membership and statistics tables are still written.
-Every nonempty split cluster can merge, including singletons. A merged
+Every nonempty cluster can merge, including singletons. A merged
 cluster must reach `--min-bin-size` (default 200,000 bp) to become a core.
 If none does, both tables contain only their headers.
 
