@@ -131,21 +131,21 @@ static void check_scale_and_markers() {
 }
 
 static void check_recruitment() {
-  // Marker 0 prevents a merge. Sharing marker 7 with the first core
-  // neither vetoes a unique nearest match nor breaks a tie.
-  check_partition("depth-only recruitment", {0, 2, 3, 2, 1.9f, 1.9f, 2.1f, 2}, {{0, 1}, {2}},
-                  0, {0, 0, 1, -1, 0, 0, 1, -1}, "0 0 7\n2 0\n5 7\n6 7\n7 7\n", .25);
+  // Core 0 vetoes the closest query carrying marker 7, even when core 1 is compatible.
+  check_partition("marker veto after nearest-core selection", {0, 2, 3, 2, 1.9f, 1.9f, 2.1f, 2}, {{0, 1}, {2}},
+                  0, {0, 0, 1, -1, 0, -1, 1, -1}, "0 0 7\n2 0\n5 7\n6 7\n7 7\n", .25);
   check_partition("inclusive unit radius", {0, 2, 3, std::nextafter(3.f, 4.f)},
                   {{0, 1}}, 5000, {0, 0, 0, -1}, {}, 1. - rb_coverage::cutoff);
 
-  // Both long and short queries can share markers with the merged core.
+  // Long and short queries see the merged marker union. Queries sharing a
+  // new marker may both enter because core marker masks are frozen.
   const std::string large[] = {"a", "b", "c"}, small[] = {"d", "e", "f", "g"};
-  const DepthFeatures depth{2, {large, small, 3}, {2500, 2500, 2500, 1000, 1000, 1000, 1000},
+  const DepthFeatures depth{2, {large, small, 3, 4}, {2500, 2500, 2500, 1000, 1000, 1000, 1000},
                             std::vector<float>(14, 1), {1.}};
   for (int workers : {1, 4}) {
     auto labels = refine_partition(depth, {{0}, {1}}, 5000, workers,
                                    "a 1\nb 2\nc 1\nd 2\ne 7\nf 7\n");
-    if (labels != Labels{0, 0, 0, 0, 0, 0, 0})
+    if (labels != Labels{0, 0, -1, -1, 0, 0, 0})
       throw std::runtime_error("long and short recruitment");
   }
 }
@@ -199,9 +199,10 @@ static void check_radius_rounding() {
 
 static void check_channel_consensus() {
   const std::string names[] = {"a", "b", "c", "d"};
+  const std::string small[] = {"e", "f", "g", "h", "i", "j", "k"};
   // Centres (.5, .25) and (1.5, 1). The mapped ratio ties at .5.
   // An absent MAPQ query uses joint distance, including the missing signal.
-  const DepthFeatures depth{2, {names, nullptr, 4}, std::vector<uint64_t>(11,2500),
+  const DepthFeatures depth{2, {names, small, 4, 7}, std::vector<uint64_t>(11,2500),
     {0,0, 1,.5f, 1,1, 2,1, .7f,.3f, .6f,.8f, 1,.2f, .4f,.5f,
      1.1f,0, 1.3f,.9f, .2f,.55f}, {1.}};
   for (int workers : {1, 4})

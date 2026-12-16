@@ -28,6 +28,10 @@ bool compatible(const MarkerSet &a, const MarkerSet &b) {
   return (a & b).none();
 }
 
+bool compatible(float distance, const MarkerSet &a, const MarkerSet &b) {
+  return distance <= max_distance && compatible(a, b);
+}
+
 bool observed(const float *row, int d) {
   return any_of(row, row + d, [](float x) { return x > 0; });
 }
@@ -206,7 +210,7 @@ vector<Edge> merge_edges(const vector<Bin> &bins, const vector<vector<float>> &p
       for (int i = r * width; i < min(n, (r + 1) * width); ++i) {
         if (profiles[i].empty()) continue;
         index.visit(profiles[i].data(), k, max_distance, [&](int j, float d) {
-          if (j > i && compatible(bins[i].markers, bins[j].markers))
+          if (j > i && compatible(d, bins[i].markers, bins[j].markers))
             rows[r].emplace_back(d, i, j);
         });
       }
@@ -224,7 +228,7 @@ vector<Edge> merge_edges(const vector<Bin> &bins, const vector<vector<float>> &p
 }
 
 DepthBlocks merge_bins(vector<Bin> bins, const vector<double> &factors, Labels &labels,
-                       size_t minimum, int threads) {
+                       size_t minimum, int threads, vector<MarkerSet> &core_marks) {
   Labels parent(bins.size());
   iota(parent.begin(), parent.end(), 0);
   auto root = [&](int i) {
@@ -247,9 +251,9 @@ DepthBlocks merge_bins(vector<Bin> bins, const vector<double> &factors, Labels &
   // join may have changed either centre or introduced a marker conflict.
   for (auto [score, a, b] : merge_edges(bins, profiles, factors, threads)) {
     const int i = root(a), j = root(b);
-    if (i == j || !compatible(bins[i].markers, bins[j].markers)) continue;
+    if (i == j) continue;
     const auto sim = rb_coverage::compare(profiles[i].data(), profiles[j].data(), factors);
-    if (sim.joint_distance() > max_distance) continue;
+    if (!compatible(sim.joint_distance(), bins[i].markers, bins[j].markers)) continue;
     bins[i].join(bins[j]);
     rb_coverage::project(bins[i].mean.data(), profiles[i].data(), samples);
     parent[j] = i;
@@ -262,10 +266,14 @@ DepthBlocks merge_bins(vector<Bin> bins, const vector<double> &factors, Labels &
     if (parent[i] == i && bins[i].bp >= minimum) ids[i] = count++;
 
   // Pack the frozen roots directly in their final ID order.
+  core_marks.resize(count);
   DepthBlocks centres(count, factors);
   for (int i = 0; i < int(ids.size()); ++i) {
     if (ids[i] < 0) ids[i] = ids[root(i)];
-    else if (!profiles[i].empty()) centres.set(ids[i], profiles[i].data());
+    else {
+      core_marks[ids[i]] = bins[i].markers;
+      if (!profiles[i].empty()) centres.set(ids[i], profiles[i].data());
+    }
   }
   for (int &b : labels)
     if (b >= 0) b = ids[b];
@@ -285,7 +293,8 @@ struct Nearest {
   }
 };
 
-void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres, int threads) {
+void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres, int threads,
+             const vector<MarkerSet> &marks, const vector<MarkerSet> &core_marks) {
   if (centres.size() == 0) return;
   rb_tasks::each(labels.size(), threads, [&](size_t i) {
     if (labels[i] >= 0) return;
@@ -305,7 +314,9 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
         if (first.id == b) distance = joint;
       });
     }
-    if (distance <= max_distance && (!dual || first.id == mapped.id))
+    // The target is fixed before the marker veto. Recruits never update the cores.
+    if (first.id >= 0 && (!dual || first.id == mapped.id) &&
+        compatible(distance, marks[i], core_marks[first.id]))
       labels[i] = first.id;
   });
 }
@@ -317,10 +328,11 @@ Labels refine_partition(const DepthFeatures &m, SplitBins split, size_t minimum,
   if (split.empty()) return labels;
   if (m.d <= 0 || m.factors.size() * 2 != size_t(m.d))
     throw std::invalid_argument("coverage factors do not match depth dimensions");
-  auto bins = fit_bins(m, std::move(split), labels, threads,
-                       marker_presence(m.names, hits));
-  const auto centres = merge_bins(std::move(bins), m.factors, labels, minimum, threads);
-  recruit(m, labels, centres, threads);
+  const auto marks = marker_presence(m.names, hits);
+  vector<MarkerSet> core_marks;
+  auto bins = fit_bins(m, std::move(split), labels, threads, marks);
+  const auto centres = merge_bins(std::move(bins), m.factors, labels, minimum, threads, core_marks);
+  recruit(m, labels, centres, threads, marks, core_marks);
   return labels;
 }
 } // namespace rb_marker

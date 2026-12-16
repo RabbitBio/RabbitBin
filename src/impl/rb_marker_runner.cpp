@@ -39,7 +39,7 @@ static rb_marker::Inputs rb_marker_inputs() {
   in.factors.reserve(in.samples);
   for (size_t j = 0; j < in.samples; ++j)
     in.factors.push_back(std::sqrt(g_depth_colnorm[j]));
-  in.names = {contig_names.data(), small_contig_names.data(), nobs};
+  in.names = {contig_names.data(), small_contig_names.data(), nobs, nobs1};
   in.large = large_means().data();
   in.small = nobs1 ? &small_depth_matrix(0, 0) : nullptr;
   in.lengths.reserve(nobs + nobs1);

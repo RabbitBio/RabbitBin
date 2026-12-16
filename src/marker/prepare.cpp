@@ -54,8 +54,8 @@ DepthFeatures prepare_depth(Inputs in, rb_tasks::InputPool &pool) {
 }
 
 vector<MarkerSet> marker_presence(const Names &names, const string &hits) {
-  // Only long contigs participate in forming and merging the initial groups.
-  vector<MarkerSet> markers(names.nlong);
+  // Recruitment uses the same assembly-wide marker hits as refinement.
+  vector<MarkerSet> markers(names.nlong + names.nsmall);
   if (hits.empty()) return markers;
   // Repeated hits in a group are one presence. Consume each name on its
   // first input row, including rows that have no initial bin.

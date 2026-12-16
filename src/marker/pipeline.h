@@ -15,7 +15,7 @@ using SplitBins = std::vector<std::vector<size_t>>;
 // the caller releases the row-major dual depths and contig names.
 struct Names {
   const std::string *large = nullptr, *small = nullptr;
-  size_t nlong = 0;
+  size_t nlong = 0, nsmall = 0;
   const std::string &operator[](size_t i) const {
     return i < nlong ? large[i] : small[i - nlong];
   }
