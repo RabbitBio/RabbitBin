@@ -135,24 +135,20 @@ clusters. Positive estimates below this value remain unchanged.
 Check each Fisher cluster of $n\ge2$ contigs once. A repeated marker
 supports a split only when the same group occurs on different contigs.
 
-* **Without a repeated marker**, split if the depth profiles still differ
-  after omitting any one sample. This needs at least three samples.
-* **With a repeated marker**, split if overall depth differs or if the
-  profiles differ across the full sample set. Either test must pass on its
-  own. A single sample can show an overall depth difference.
+* **Without a repeated marker**, require at least three samples and a
+  profile score above 1 in both the all-read and MAPQ-filtered channels.
+* **With a repeated marker**, split if overall depth differs or the mean
+  of the two profile scores exceeds 1. The depth test works with one
+  sample. The profile test needs at least two.
 
 For overall depth, reuse the merge distance. Split if
 $2\sum_i D(x_i,\mu_B)>n-1$. Each contig contributes once.
 
-For profile shape, standardize each residual $(x_{ij}-\mu_{Bj})/\sqrt{s_j}$.
-Subtract each contig's mean residual across samples separately in each
-channel. Sum the squared results with weight $L_i/2500$ to obtain $E$.
-Profiles differ when $E>2m(n-1)$ for $m$ samples.
-
-To check all omissions in one pass, find the largest single sample
-contribution $p$ to $E$, summed over all members and both channels.
-Omitting that sample and recentering gives the smallest remaining sum,
-$E-mp/(m-1)$. Apply the same test with $m-1$ samples.
+For each channel, compute the standardized residuals
+$(x_{ij}-\mu_{Bj})/\sqrt{s_j}$ and subtract each contig's mean residual
+across the $m$ samples. Sum the squared deviations with weight $L_i/2500$
+and divide by $m(n-1)$ to obtain that channel's profile score. A constant
+offset across samples contributes zero to this score.
 
 A qualifying cluster releases its members as singletons. Other clusters
 remain intact. All units enter a single global merge, preserving Fisher

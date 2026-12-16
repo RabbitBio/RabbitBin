@@ -53,32 +53,27 @@ bool depth_differs(const DepthFeatures &m, const vector<size_t> &members,
   return 2. * total > members.size() - 1;
 }
 
-// Remove each contig's average offset in each channel. Without marker
-// support the contrast must survive leaving out any one sample.
+// Without a marker conflict both coverage channels must show a trend.
+// With a conflict use their average, as in the original pooled score.
 bool profiles_differ(const DepthFeatures &m, const vector<size_t> &members,
                      const vector<float> &mean, const vector<double> &sigma, bool conflict) {
   const int samples = m.d / 2;
-  const int kept = conflict ? samples : samples - 1;
-  if (kept < 2) return false;
-  vector<double> energy(samples), residual(samples);
+  if (samples < (conflict ? 2 : 3)) return false;
+  double trend[2] = {};
   for (size_t i : members) {
-    const double weight = m.lengths[i] / reference_bp;
-    for (int base = 0; base < m.d; base += samples) {
-      for (int t = 0; t < samples; ++t) {
-        const int j = base + t;
-        residual[t] = (double(m.row(i)[j]) - mean[j]) / sigma[j];
+    for (int c = 0; c < 2; ++c) {
+      const int base = c * samples;
+      double sum = 0., squares = 0.;
+      for (int j = base; j < base + samples; ++j) {
+        const double z = (double(m.row(i)[j]) - mean[j]) / sigma[j];
+        sum += z;
+        squares += z * z;
       }
-      const double offset = accumulate(residual.begin(), residual.end(), 0.) / samples;
-      for (int t = 0; t < samples; ++t) {
-        const double delta = residual[t] - offset;
-        energy[t] += weight * delta * delta;
-      }
+      trend[c] += (m.lengths[i] / reference_bp) * (squares - sum * sum / samples);
     }
   }
-  double total = accumulate(energy.begin(), energy.end(), 0.);
-  // Removing the strongest sample and recentering leaves the least variation.
-  if (!conflict) total -= *max_element(energy.begin(), energy.end()) * samples / kept;
-  return total > 2. * kept * (members.size() - 1);
+  const double score = conflict ? (trend[0] + trend[1]) / 2. : min(trend[0], trend[1]);
+  return score > samples * double(members.size() - 1);
 }
 
 // Consume the input lists here so their storage is freed before merging.

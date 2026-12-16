@@ -217,10 +217,9 @@ static void check_profiles() {
   check(8, {4,0,4,0,.7f,0,.7f,0, 0,4,0,4,0,.7f,0,.7f}, {0,1});
 }
 
-// The first pair differs in sample one, the second in sample two.
-// Omitting any one shared sample leaves a contrast. Removing a different
-// sample for each member would discard both signals.
-static void check_shared_omission() {
+// Both channels show variation across the cluster, even though different
+// pairs of contigs contribute in different samples.
+static void check_profile_channels() {
   DepthFeatures m;
   m.d = 6;
   m.names.nlong = 20;
@@ -233,7 +232,26 @@ static void check_shared_omission() {
   for (int i = 0; i < 4; ++i) expected[i] = i;
   for (int workers : {1, 4})
     if (refine_partition(m, groups, 2500, workers) != expected)
-      throw std::runtime_error("omit the same sample across the cluster");
+      throw std::runtime_error("profile variation in both channels");
+
+  // With no marker conflict, a strong signal in just one channel cannot
+  // split the pair. The same sample can supply evidence in both channels.
+  groups = {{0,1}, {}};
+  for (size_t i = 2; i < 20; ++i) groups.back().push_back(i);
+  for (int workers : {1, 4}) {
+    auto check = [&](float depth, float proportion, bool split) {
+      m.x = {depth,2,2, proportion,.25f,.25f, 2,2,2, .25f,.25f,.25f};
+      m.x.resize(20 * m.d, 10);
+      Labels labels(20, split ? 2 : 1);
+      labels[0] = 0;
+      labels[1] = split ? 1 : 0;
+      if (refine_partition(m, groups, 2500, workers) != labels)
+        throw std::runtime_error("unmarked split requires both profile channels");
+    };
+    check(4, .25f, false);
+    check(2, .5f, false);
+    check(4, .5f, true);
+  }
 }
 
 static void check_marker_support() {
@@ -282,7 +300,7 @@ static void check_marker_support() {
 int main() {
   check_marker_support();
   check_profiles();
-  check_shared_omission();
+  check_profile_channels();
   check_channel_consensus();
   check_ungapped_match_bits();
   check_shared_workers();
