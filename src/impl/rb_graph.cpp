@@ -1,6 +1,7 @@
 // RabbitBin module: rb_graph.cpp
 
 #include "rb_winner_bytes.h"
+#include "rb_mapq_screen.h"
 
 // ── Fused top-k graph build ─────────────────────────────────────────────
 // A tiled N²/2 pass accumulates the top-maxEdges PMH neighbours for every
@@ -427,11 +428,6 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
       if (sv <= 0.f) return;
       if (sv < rowsync[i].thresh_sv.load(std::memory_order_relaxed) &&
           sv < rowsync[j].thresh_sv.load(std::memory_order_relaxed)) return;
-      // Screen before either endpoint admits this pair to its PMH top-N.
-      if (g_coverage_samples >= 3 &&
-          rb_coverage::mapq_rank_similarity(profiles + i * num_depth_samples,
-                                            profiles + j * num_depth_samples,
-                                            g_coverage_samples) < min_edge_weight) return;
       update_row(i, j, sv, t_i);
       update_row(j, i, sv, t_j);
     };
@@ -440,14 +436,16 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
     const size_t jj = tilepairs[p].second;
     const size_t i_stop = std::min(ii + I_TILE, nobs);
     const size_t j_stop = std::min(jj + J_TILE, nobs);
-    for (size_t i = ii; i < i_stop; ++i) {
-      // Only j>i: clamp the column start to max(jj, i+1).  For tiles wholly
-      // above the diagonal this is just jj; for straddling tiles the early
-      // rows may have no work.
-      const size_t j_begin = jj > i + 1 ? jj : i + 1;
-      if (j_begin >= j_stop) continue;
-      for (size_t j = j_begin; j < j_stop; ++j)
-        process_pair(i, j);
+    // MAPQ eligibility is independent of PMH and of the (monotone)
+    // top-N heap thresholds. Test it once before reading winner bytes.
+    if (g_coverage_samples >= 3) {
+      const rb_coverage::MapqTile tile(profiles + jj * num_depth_samples,
+                                       g_coverage_samples, j_stop - jj);
+      tile.visit(profiles, ii, std::min(i_stop, j_stop - 1), jj, process_pair);
+    } else {
+      for (size_t i = ii; i < i_stop; ++i)
+        for (size_t j = std::max(jj, i + 1); j < j_stop; ++j)
+          process_pair(i, j);
     }
     if (verbose && tid == 0 && (p & 0x3FFu) == 0)
       verbose_message("Fusion D %zu/%zu\r", p, tilepairs.size());
