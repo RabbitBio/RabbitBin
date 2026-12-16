@@ -49,9 +49,10 @@ DepthFeatures prepare_depth(Inputs in, rb_tasks::InputPool &pool) {
   return m;
 }
 
-void assign_markers(vector<Bin> &bins, const Names &names, const Labels &labels,
-                    const string &hits) {
-  if (hits.empty()) return;
+vector<MarkerSet> marker_presence(const Names &names, const string &hits) {
+  // Only long contigs participate in forming and merging the initial groups.
+  vector<MarkerSet> markers(names.nlong);
+  if (hits.empty()) return markers;
   // Repeated hits in a group are one presence. Consume each name on its
   // first input row, including rows that have no initial bin.
   phmap::flat_hash_map<string, MarkerSet> by_name;
@@ -68,11 +69,12 @@ void assign_markers(vector<Bin> &bins, const Names &names, const Labels &labels,
       mask.set(group);
     }
   }
-  for (size_t i = 0; i < labels.size() && !by_name.empty(); ++i) {
+  for (size_t i = 0; i < markers.size() && !by_name.empty(); ++i) {
     auto found = by_name.find(names[i]);
     if (found == by_name.end()) continue;
-    if (labels[i] >= 0) bins[labels[i]].markers |= found->second;
+    markers[i] = found->second;
     by_name.erase(found);
   }
+  return markers;
 }
 } // namespace rb_marker

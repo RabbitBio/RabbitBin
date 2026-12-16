@@ -21,9 +21,10 @@ when invoked.
 Binning requires native marker support.
 The repository carries the [two reference files](data/marker/README.md) and
 [HMMER C sources](thirdparty/README.md). CMake checks their SHA-256 digests
-and uses local copies first. Only missing files trigger a download at configure
-time. With the system libraries installed, a complete checkout builds offline.
-The installed program never downloads marker data.
+and requires the bundled marker files. Only a missing HMMER source archive
+triggers a download at configure time. With the system libraries installed,
+a complete checkout builds offline. The installed program never downloads
+marker data.
 
 Keep `share/rabbitbin/marker/` beside the installation's `bin/` directory.
 If the references are missing, restore both files from the same source

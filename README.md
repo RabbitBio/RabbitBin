@@ -1,13 +1,14 @@
 # RabbitBin
 
 RabbitBin groups assembled metagenomic contigs into genome bins using sequence
-composition, coverage and single-copy marker genes. `rabbitbin bin` reads
+composition, coverage and marker genes. `rabbitbin bin` reads
 an assembly FASTA and coordinate-sorted BAMs. It builds one sparse graph
 from ProbMinHash sketches and dual-channel depth, runs Fisher label
 propagation and splits clusters by depth. [Post-clustering](docs/pipeline.md#post-clustering)
-uses a shared abundance distance for merging and recruitment. Clusters
-can merge only if they share no marker groups. Each remaining eligible
-contig can join its unique nearest core within the same radius by depth alone.
+uses repeated markers to support splitting heterogeneous clusters and
+prevents merges between clusters that share markers. Recruitment requires
+a unique nearest core within the merge radius and agreement between the
+two depth channels when MAPQ support is available.
 Binning works offline without Python or external `samtools`.
 
 [Install](#installation) · [Prepare inputs](#input-requirements) ·
@@ -201,5 +202,5 @@ for parallel BAM I/O.
 RabbitBin is distributed under the [BSD 3-Clause license](LICENSE). Attribution
 and third-party notices are recorded in [license.txt](license.txt).
 
-The [bundled marker reference](data/marker/README.md) retains the upstream
-MetaCAT license. See also the [HMMER source and license notes](thirdparty/README.md).
+The [bundled marker reference](data/marker/README.md) uses TIGRFAMs 15.0
+under CC BY-SA 4.0. See also the [HMMER source and license notes](thirdparty/README.md).

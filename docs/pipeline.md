@@ -7,7 +7,7 @@
 RabbitBin estimates dual-channel depth from the sorted BAMs and sketches the
 assembly. It constructs a single sparse graph and runs Fisher-style label
 propagation once. After depth splitting, merging and recruitment share
-an abundance distance. Marker conflicts constrain merging. The [native marker
+an abundance distance. Markers can support splits and block merges. The [native marker
 scanner](../scripts/marker/README.md) can run concurrently with the graph
 work. No reference genome labels are needed.
 
@@ -121,57 +121,64 @@ The first block preserves abundance magnitude. The second represents the
 sample profile and downweights profiles with little MAPQ support. A zero
 denominator produces an all-zero second block.
 
-Use equal contig weights for each split cluster's mean $\mu_B$ and population
-variance $v_B$. Pool only clusters with at least two members to estimate
-the fixed within-cluster scale in coordinate $j$:
+For contig length $L_i$ in bp, use the length-weighted cluster centre
+$\mu_B=\sum_{i\in B}L_i x_i/\sum_{i\in B}L_i$. Estimate the scale once
+from the depth split, counting each member residual once.
 
 $$
-s_j = \frac{\sum_{B:n_B\ge2} n_B v_{Bj}}
-{\sum_{B:n_B\ge2}\sum_{i\in B} 2500/L_i},
+s_j = \frac{\sum_{B:n_B\ge2}\sum_{i\in B}(x_{ij}-\mu_{Bj})^2}
+{\sum_{B:n_B\ge2}\sum_{i\in B}2500/L_i},
 \qquad
 D(x,y)=\frac{1}{2d}\sum_{j=1}^{d}\frac{(x_j-y_j)^2}{s_j}.
 $$
 
-Here $L_i$ is length in bp. The reference length of 2,500 bp scales the
-pooled scatter. It is independent of the contig length options. Clamp
-negative roundoff in each variance to zero. If the pooled estimate is
-nonpositive or there are no eligible clusters, use $10^{-8}$ for that
-coordinate. Positive estimates below this value remain unchanged.
+The 2,500 bp reference length is independent of the contig length options.
+Use $10^{-8}$ for coordinates with a nonpositive estimate or no eligible
+clusters. Positive estimates below this value remain unchanged.
+
+### Reconsidering heterogeneous clusters
+
+For each cluster of at least two contigs, standardize the residuals
+$r_{ij}=(x_{ij}-\mu_{Bj})/\sqrt{s_j}$. Within each channel, subtract
+each contig's mean residual across samples. For sample $t$, sum the squared
+centred residuals of both channels across contigs, weighting each contig
+by $L_i/(2\cdot2500)$. Call this contribution $e_t$ and let $H=\sum_t e_t$.
+
+Release the members as singletons for merging if $H/m>n_B-1$ and either
+a marker group occurs on distinct contigs or the contrast persists after
+removing any one sample. The latter check recentres both channels and can
+be computed directly as $(m-1)H-m\max_t e_t>(m-1)^2(n_B-1)$. With one
+sample there is no profile contrast. With two, this additional split needs marker support.
 
 ### Marker-constrained cluster merging
 
-Each cluster carries the union of the single-copy marker groups detected
-in its members. Repeated hits in one group count as one presence.
-
-Generate each pair of nonempty initial clusters once, including singletons.
-Keep pairs with $D(\mu_A,\mu_B)\le1$ and disjoint marker group sets. Sort
-by distance and then by the two split IDs in ascending order. For each
-pair, find its current roots. Skip identical roots and recheck the marker
-and distance conditions before joining. Update the centre as
-$(n_A\mu_A+n_B\mu_B)/(n_A+n_B)$ and combine member counts, lengths and
-marker sets. The candidate list and scale stay fixed throughout.
+Each cluster carries the union of its members' marker groups. Generate pairs
+of clusters with observed depth once, including singletons. Keep pairs with
+$D(\mu_A,\mu_B)\le1$ and disjoint marker sets. Sort by distance and then
+by the two cluster IDs. Before each join, recheck the current roots, marker
+sets and distance. Combine marker sets and update the centre by weighting
+each cluster by its total length. The candidate list and scale stay fixed.
 
 ### Nearest-centre recruitment
 
-Clusters reaching `--min-bin-size` (default 200,000 bp) become cores.
-Freeze their centres. For each unassigned long contig, eligible short
-contig or member of a smaller cluster, find the nearest core by depth.
-Recruit contig $i$ only when the minimum is unique and within the merge radius.
+Freeze centres of clusters reaching `--min-bin-size` (default 200,000 bp).
+For each unassigned contig, including members of smaller clusters, find
+the unique nearest core in each depth channel using that channel's terms
+of $D$. Both channels must choose the same core. If the contig has no MAPQ
+signal, use the unique minimum of the joint distance instead.
 
-$$
-B^*=\arg\min_B D(x_i,\mu_B),\qquad D(x_i,\mu_{B^*})\le1.
-$$
-
-Ties leave the contig unassigned, even when the minimum is zero. A single
-core still has to pass the radius check. With no core, all contigs remain
-unassigned. Recruitment runs once and ignores marker hits, so recruits
-can introduce duplicate marker groups into a bin.
+The selected core must satisfy $D(x_i,\mu_B)\le1$. Search all observed
+centres before applying this radius. Ties in a required search leave the
+contig unassigned. All-zero profiles cannot take part in new matches.
+Recruitment runs once and ignores marker hits, so recruits can introduce
+duplicate marker groups.
 
 ### Exact batched search
 
 The shared distance is the squared Euclidean distance in coordinates
 $z_j(x)=x_j/\sqrt{2d\,s_j}$. Both operations use a unit radius in this
-space. Recruitment also requires a unique nearest centre.
+space. With MAPQ support, uniqueness is tested in each channel. The joint
+distance is used only for the radius check in that case.
 
 To preserve rounding at the radius and at ties, the implementation
 subtracts coordinates before scaling, divides each squared difference

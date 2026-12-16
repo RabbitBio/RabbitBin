@@ -22,10 +22,12 @@ configured with `-DRABBITBIN_ENABLE_MAP=ON`.
 Each sample contributes an all-read channel and a MAPQ-filtered channel.
 During [post-clustering](pipeline.md#post-clustering), merging and recruitment
 use the same distance between whole-contig depth profiles or their means.
-Marker conflicts prevent cluster merges. Recruitment uses depth alone and
-requires a unique nearest core within the shared radius. Binning requires
-sorted BAMs, including when marker hits are cached. A depth TSV can still
-be exported for use by other tools.
+Repeated marker groups can support a split and prevent a merge. Recruitment
+uses depth alone. With MAPQ support, both channels must select the same
+unique nearest core within the shared radius. Without MAPQ support, the
+joint distance selects the nearest core and the same radius applies.
+Binning requires sorted BAMs, including when marker hits are cached. A depth
+TSV can still be exported for use by other tools.
 
 ## Generate a depth table
 

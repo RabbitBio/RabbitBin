@@ -1,13 +1,19 @@
-# Marker reference data
+# RabbitBin Merge Constraints 0.2.0 Compact
 
-The unmodified [MetaCAT reference files](https://github.com/liu-congcong/MetaCAT/tree/5de573fbce0a6549010b07002e278620a7da22b9/MetaCAT)
-come from commit `5de573fbce0a6549010b07002e278620a7da22b9`. The upstream
-repository includes the [GNU General Public License v3](LICENSE).
-These files retain their upstream terms separately from the RabbitBin code.
+RabbitBin selected 54 profiles from [JCVI TIGRFAMs 15.0](https://ftp.ncbi.nlm.nih.gov/hmm/TIGRFAMs/release_15.0/TIGRFAMs_15.0_HMM.LIB.gz)
+using bacterial reference assemblies. The profiles retain the original
+parameters and trusted cutoffs. RabbitBin groups the accessions into 49
+marker groups and assigns the group IDs.
 
-* `markers.gz` contains 131 HMM profiles with curated score cutoffs.
-* `marker.py` maps their accessions to 120 marker groups. RabbitBin reads
-  the mapping as text and never executes the file.
+* `markers.gz` contains the selected profile HMMs.
+* `marker.py` maps accessions to groups. RabbitBin reads it as text.
 
-The CMake build verifies both SHA-256 digests before installation. Neither
-file contains assignments for a particular assembly.
+A group can occur more than once in one genome. A repeat across contigs
+can support a split or block a merge. The panel is unsuitable for estimating
+genome completeness.
+
+The reference data and grouping are distributed under CC BY-SA 4.0.
+Rights to TIGRFAMs transferred from JCVI to NCBI in 2018. See the
+[upstream terms and four required citations](LICENSE).
+
+CMake and RabbitBin verify both files by SHA-256.

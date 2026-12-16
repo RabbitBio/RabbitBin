@@ -40,9 +40,9 @@ contig names.
 
 ## What transfers to a new assembly
 
-The external prior consists of 131 fixed profile HMMs, their curated score
-cutoffs and their mapping to 120 marker groups. The archaeal and bacterial
-panels contain 55 and 104 groups respectively, with overlap. This workflow
+The bundled reference contains 54 TIGRFAMs profiles with their original
+trusted cutoffs, mapped to 49 groups selected on bacterial assemblies.
+Marker groups can have multiple copies in a genome. RabbitBin
 computes hits from each new assembly. It does not train on a gold partition,
 read CAMI labels during binning or select a profile set by dataset name.
 
@@ -74,7 +74,7 @@ profile's curated TC or GA cutoff.
 The [pipeline](../../src/marker/pipeline.cpp) connects the scanner and
 [dual-depth transform](../../src/marker/prepare.cpp) to the split partition.
 The [model](../../src/marker/model.cpp) pools within-cluster variation and
-uses the same abundance distance for merging and recruitment. Marker groups
-constrain cluster merges only. Recruitment uses the distance to frozen core
-centres and can introduce duplicate marker groups. The installed `marker.py`
-is read as reference data.
+uses the same abundance distance for merging and recruitment. A repeated group
+on distinct members can support splitting a heterogeneous cluster. Shared
+groups block merging. Recruitment uses depth alone and can introduce
+duplicate groups. The installed `marker.py` is read as reference data.

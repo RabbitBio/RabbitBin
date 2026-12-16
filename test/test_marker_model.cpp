@@ -96,24 +96,23 @@ static void check_partition(const char *name, const std::vector<float> &x, const
 }
 
 static void check_scale_and_markers() {
-  // Lengths set the shared scale but do not weight the centre. The
-  // two-member bin has mean 1, variance 1 and scale 2 / (1 + 1/4) = 1.6.
+  // The length-weighted centre is 1.6. The residual scale is
+  // (1.6^2 + 0.4^2) / (1 + 1/4) = 2.176, permitting 4.5 but not 4.6.
   const std::string names[] = {"a", "b", "c", "d"};
   const DepthFeatures depth{2, {names, nullptr, 4}, {2500, 10000, 2500, 2500},
-                            {0, 0, 2, 0, 3.5f, 0, 3.6f, 0}};
+                            {0, 0, 2, 0, 4.5f, 0, 4.6f, 0}};
   if (refine_partition(depth, {{0, 1}}, 12500, 2) != Labels{0, 0, 0, -1})
     throw std::runtime_error("pooled inverse-length scale");
   const float a[] = {0, 4, 3, 1}, b[] = {2, 2, 7, 1};
   if (depth_distance(a, b, {1, 2, 4, 1}) != 1.25f)
     throw std::runtime_error("shared distance normalization");
 
-  std::vector<Bin> bins(2);
   const std::string repeated[] = {"r", "r", "a", "b"};
-  assign_markers(bins, {repeated, nullptr, 4}, {-1, 0, 0, 1}, "r 7\na 2 2\na 119\nb 0\n");
-  if (bins[0].markers.count() != 2 || !bins[0].markers[2] || !bins[0].markers[119] ||
-      bins[1].markers.count() != 1 || !bins[1].markers[0])
+  auto bits = marker_presence({repeated, nullptr, 4}, "r 7\na 2 2\na 119\nb 0\n");
+  if (!bits[0][7] || bits[1].any() || bits[2].count() != 2 || !bits[2][2] ||
+      !bits[2][119] || bits[3].count() != 1 || !bits[3][0])
     throw std::runtime_error("repeated marker groups or names");
-  try { assign_markers(bins, depth.names, {0, 0, -1, -1}, "a 120\n"); }
+  try { marker_presence(depth.names, "a 120\n"); }
   catch (const std::runtime_error &) { return; }
   throw std::runtime_error("accepted invalid marker ID");
 }
@@ -129,7 +128,7 @@ static void check_recruitment() {
   // Both long and short queries can share markers with the merged core.
   const std::string large[] = {"a", "b", "c"}, small[] = {"d", "e", "f", "g"};
   const DepthFeatures depth{2, {large, small, 3}, {2500, 2500, 2500, 1000, 1000, 1000, 1000},
-                            std::vector<float>(14, 0)};
+                            std::vector<float>(14, 1)};
   for (int workers : {1, 4}) {
     auto labels = refine_partition(depth, {{0}, {1}}, 5000, workers,
                                    "a 1\nb 2\nc 1\nd 2\ne 7\nf 7\n");
@@ -152,14 +151,14 @@ static void check_block_boundaries() {
     expected[i] = i;
     hits += std::to_string(i) + " 0\n";
   }
-  x[0] = x[n - 1] = x[n] = 0;
+  x[0] = x[n - 1] = x[n] = 3;
   x[31] = x[n + 1] = 1;
   expected[n + 1] = 31;
   check_partition("cross-block tie", x, split, 0, expected, hits);
   x[0] = 2;
   expected[n] = n - 1;
   check_partition("last-block nearest", x, split, 0, expected, hits);
-  x[0] = x[32] = .0001f;
+  x[0] = x[32] = 3.0001f;
   check_partition("closer centre clears an earlier tie", x, split, 0, expected, hits);
 
   // The only in-radius pair crosses two block boundaries. All other
@@ -173,10 +172,9 @@ static void check_block_boundaries() {
 }
 
 static void check_radius_rounding() {
-  // The first two rows give centre 1 and scale 2 / (1 + 2500/4244).
-  // For the outer query direct division rounds just above 1, while
-  // multiplication by a rounded reciprocal would round down to 1.
-  const float outside = 3.2437472f;
+  // The first two rows give centre 1.2586002 and scale 1.342768.
+  // Consecutive query coordinates fall at and just above unit distance.
+  const float outside = 3.5761578f;
   const std::string names[] = {"a", "b", "inside", "outside"};
   const DepthFeatures depth{2, {names, nullptr, 4}, {2500, 4244, 2500, 2500},
                             {0, 0, 2, 0, std::nextafter(outside, 0.f), 0, outside, 0}};
@@ -185,7 +183,63 @@ static void check_radius_rounding() {
       throw std::runtime_error("recruitment radius rounding");
 }
 
+static void check_channel_consensus() {
+  const std::string names[] = {"a", "b", "c", "d"};
+  // Centres (0.5, 0.25) and (1.5, 0.75), scale (0.25, 0.0625).
+  // The second core can win the mapped channel outside the joint radius.
+  const DepthFeatures depth{2, {names, nullptr, 4}, std::vector<uint64_t>(11,2500),
+    {0,0, 1,.5f, 1,.5f, 2,1, .7f,.3f, .6f,.55f, 1,.2f, .4f,.5f,
+     1.1f,0, 1.3f,.7f, .2f,.55f}};
+  for (int workers : {1, 4})
+    if (refine_partition(depth, {{0,1},{2,3}}, 5000, workers)
+        != Labels{0,0,1,1,0,-1,-1,-1,0,1,-1})
+      throw std::runtime_error("conflicting, tied or absent channel");
+  Bin a{}, b{};
+  a.mean={1.f,2.f}; b.mean={4.f,5.f};
+  a.bp=5000; b.bp=10000; a.markers.set(0); b.markers.set(1);
+  a.join(b);
+  if (a.bp!=15000 || a.mean!=std::vector<float>({3.f,4.f}) || a.markers.count()!=2)
+    throw std::runtime_error("length-weighted join");
+}
+
+static void check_profiles() {
+  const std::string names[] = {"a", "b"};
+  auto check = [&](int d, std::vector<float> rows, Labels expected) {
+    const DepthFeatures depth{d, {names, nullptr, 2}, {2500, 2500}, rows};
+    for (int threads : {1, 4})
+      if (refine_partition(depth, {{0, 1}}, 2500, threads) != expected)
+        throw std::runtime_error("profile contrast");
+  };
+  check(2, {1,.2f, 8,.8f}, {0,0});
+  check(4, {4,0,.7f,0, 0,4,0,.7f}, {0,0});
+  check(8, {1,1,1,1,.1f,.1f,.1f,.1f, 5,5,5,5,.4f,.4f,.4f,.4f}, {0,0});
+  check(8, {2,1,1,1,.5f,.2f,.2f,.2f, 8,1,1,1,.9f,.2f,.2f,.2f}, {0,0});
+  check(8, {4,0,4,0,.7f,0,.7f,0, 0,4,0,4,0,.7f,0,.7f}, {0,1});
+}
+
+static void check_marker_support() {
+  const std::string names[] = {"a","b","c"};
+  const std::string duplicate = "a 7\nb 7\n";
+  DepthFeatures pair{4, {names, nullptr, 2}, {2500,2500}, {4,0,.7f,0, 0,4,0,.7f}};
+  DepthFeatures near{4, {names, nullptr, 3}, {2500,2500,2500},
+                     {4,0,.7f,0, 4,0,.7f,0, 0,4,0,.7f}};
+  for (int threads : {1, 4}) {
+    if (refine_partition(pair, {{0,1}}, 2500, threads, duplicate) != Labels{0,1} ||
+        refine_partition(pair, {{0,1}}, 2500, threads, "a 7 7\na 7\n") != Labels{0,0} ||
+        refine_partition(near, {{0,1,2}}, 2500, threads, duplicate) != Labels{0,1,2})
+      throw std::runtime_error("marker support needs distinct members and a profile contrast");
+  }
+  // A repeated marker cannot trigger a split when both profiles are flat.
+  const DepthFeatures flat{4, {names, nullptr, 2}, {2500,2500}, {1,1,.2f,.2f, 5,5,.8f,.8f}};
+  if (refine_partition(flat, {{0,1}}, 2500, 4, duplicate) != Labels{0,0})
+    throw std::runtime_error("duplicate without profile contrast");
+  check_partition("constant profile", {1, 20}, {{0,1}}, 2500, {0,0}, "0 7\n1 7\n");
+}
+
 int main() {
+  check_marker_support();
+  check_profiles();
+  check_channel_consensus();
   check_ungapped_match_bits();
   check_shared_workers();
   check_depth();
@@ -196,11 +250,14 @@ int main() {
   check_partition("empty", {}, {}, 0, {});
   check_partition("no seeds", {1, 2}, {}, 0, {-1, -1});
   check_partition("no core", {0, 0}, {{0}, {1}}, 5001, {-1, -1});
-  check_partition("singletons", {0, 0, 0, 1}, {{0}, {1}}, 5000, {0, 0, 0, -1});
-  check_partition("zero scatter", {0, 0, .0001f, .001f}, {{0, 1}}, 5000, {0, 0, 0, -1});
-  check_partition("marker recheck", {0, 0, 0, 0}, {{0}, {1}, {2}}, 0, {0, 0, 1, -1},
+  check_partition("unobserved singletons", {0, 0, 0}, {{0}, {1}}, 5000, {-1, -1, -1});
+  check_partition("unobserved core stays frozen", {0, 0, 0}, {{0, 1}}, 5000, {0, 0, -1});
+  check_partition("no zero query", {1, 3, 0}, {{0, 1}}, 5000, {0, 0, -1});
+  check_partition("singletons", {1, 1, 1, 2}, {{0}, {1}}, 5000, {0, 0, 0, -1});
+  check_partition("zero scatter", {1, 1, 1.0001f, 1.001f}, {{0, 1}}, 5000, {0, 0, 0, -1});
+  check_partition("marker recheck", {1, 1, 1, 1}, {{0}, {1}, {2}}, 0, {0, 0, 1, -1},
                   "0 119 119\n2 119\n");
-  check_partition("released singleton shares core marker", {0, 0, 0}, {{0, 1}, {2}},
+  check_partition("released singleton shares core marker", {1, 1, 1}, {{0, 1}, {2}},
                   5000, {0, 0, 0}, "0 1\n2 1\n");
   // Nonconsecutive rows, a small component and two queries. Core IDs follow
   // split traversal order, independent of the first row in each core.
