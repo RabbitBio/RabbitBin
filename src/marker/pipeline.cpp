@@ -13,6 +13,7 @@ struct Pipeline::State {
   rb_tasks::InputPool pool;
   future<Hits> hits;
   DepthFeatures depth;
+  vector<MarkerSet> marks;
 
   State(int n, size_t floor) : threads(n), minimum(floor), pool(n) {}
 };
@@ -32,10 +33,17 @@ const DepthFeatures &Pipeline::prepare(Inputs input) {
   return s->depth;
 }
 
-Labels Pipeline::refine(SplitBins split, ContigEdges graph) {
-  auto hits = s->hits.get();
-  s->pool.finish();
-  fprintf(stderr, "[marker] %s (PMH + dual depth + marker)\n", hits.cached ? "hit" : "computed");
-  return refine_partition(s->depth, std::move(split), s->minimum, s->threads, hits.table, graph);
+const vector<MarkerSet> &Pipeline::markers() {
+  if (s->hits.valid()) {
+    auto hits = s->hits.get();
+    s->pool.finish();
+    fprintf(stderr, "[marker] %s (PMH + dual depth + marker)\n", hits.cached ? "hit" : "computed");
+    s->marks = marker_presence(s->depth.names, hits.table);
+  }
+  return s->marks;
+}
+
+Labels Pipeline::refine(FisherBins bins) {
+  return refine_partition(s->depth, std::move(bins), s->minimum, s->threads, markers());
 }
 } // namespace rb_marker

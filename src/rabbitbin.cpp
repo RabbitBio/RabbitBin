@@ -7,8 +7,8 @@
  *
  * Composition similarity uses weighted ProbMinHash4 on canonical 4-mers.
  *
- * Pipeline: FASTA + sorted BAM → sketch → graph → label propagation →
- *           marker-supported split → marker-constrained merging → nearest-centre recruitment → output bins.
+ * Marker groups constrain Fisher label moves, global merges and recruitment.
+ * The scored graph is unchanged and Fisher clusters enter merging intact.
  */
 
 #ifdef RABBITBIN_FUSE
@@ -2850,28 +2850,23 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                     n_connected, nobs,
                     getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
 
-    std::vector<size_t> membership(nobs), node_order(nobs);
-    std::iota(membership.begin(), membership.end(), 0);
+    std::vector<size_t> membership, node_order(nobs);
     std::iota(node_order.begin(), node_order.end(), 0);
     std::shuffle(node_order.begin(), node_order.end(), std::default_random_engine(seed));
 
-    cluster_by_propagation(g, membership, node_order);
+    cluster_by_propagation(g, membership, node_order, marker.markers());
     for (size_t i = 0; i < nobs; ++i)
       if (!g.incs[i].empty()) cls[membership[i]].push_back(i);
 
-    // Local splits reuse edge endpoints and the weights seen by Fisher. Only the optional
-    // final confidence pass also needs the incidence lists.
+    // Only the optional confidence pass still needs the graph.
     std::vector<size_t>().swap(node_order);
     if (!g_emit_confidence) {
-      decltype(g.incs)().swap(g.incs);
+      g = Graph(0);
       std::vector<size_t>().swap(membership);
     }
 
-    // Give refinement the complete Fisher partition, including unlinked long contigs.
     promote_singleton_bins(cls, 1);
-    auto labels = marker.refine(rb_take_split_bins(cls),
-                                {g.from.data(), g.to.data(), g.edgeScore.data(), g.getEdgeCount()});
-    if (!g_emit_confidence) g = Graph(0);
+    auto labels = marker.refine(rb_take_fisher_bins(cls));
     rb_assign_bins(cls, labels);
     if (g_emit_confidence) {
       // Final IDs differ from the original propagation labels.

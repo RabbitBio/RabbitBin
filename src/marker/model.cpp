@@ -23,12 +23,8 @@ void Bin::join(const Bin &other) {
 namespace {
 constexpr float max_distance = 1.f;
 
-bool compatible(const MarkerSet &a, const MarkerSet &b) {
-  return (a & b).none();
-}
-
 bool compatible(float distance, const MarkerSet &a, const MarkerSet &b) {
-  return distance <= max_distance && compatible(a, b);
+  return distance <= max_distance && markers_disjoint(a, b);
 }
 
 bool observed(const float *row, int d) {
@@ -54,24 +50,6 @@ float depth_distance(const float *x, const float *y, const vector<float> &weight
   return sum / weights.size();
 }
 
-bool should_split(const DepthFeatures &m, const vector<size_t> &members,
-                  const vector<float> &mean, bool conflict, const vector<float> &weights) {
-  const int samples = m.d / 2;
-  if (members.size() < 2 || (!conflict && samples < 3)) return false;
-  double channel[2] = {};
-  for (size_t i : members) {
-    for (int c = 0; c < 2; ++c) {
-      float sum = 0;
-      for (int j = c * samples; j < (c + 1) * samples; ++j)
-        sum += contribution(m.row(i)[j] - mean[j], weights[j]);
-      channel[c] += 2. * (sum / samples);
-    }
-  }
-  const double score = conflict ? (channel[0] + channel[1]) / 2. : min(channel[0], channel[1]);
-  return score > members.size() - 1;
-}
-
-// The same root checks and length-weighted updates apply to both merge orders.
 int root_of(Labels &parent, int i) {
   while (parent[i] != i) {
     parent[i] = parent[parent[i]];
@@ -91,53 +69,18 @@ bool try_join(vector<Bin> &bins, Labels &parent, int a, int b, const vector<floa
   return true;
 }
 
-struct LocalSplit {
-  size_t bin;
-  // Lexicographic order of (-weight, smaller contig ID, larger contig ID).
-  vector<tuple<float, uint32_t, uint32_t>> edges;
-  vector<Bin> parts;
-};
-
-// Original edges propose joins. Test the current component centres and
-// marker sets each time, as earlier joins may have changed both.
-void partition_group(const DepthFeatures &m, const vector<MarkerSet> &markers,
-                     const vector<size_t> &group, LocalSplit &split, Labels &labels,
-                     const vector<float> &weights) {
-  const size_t n = group.size();
-  Labels parent(n);
-  iota(parent.begin(), parent.end(), 0);
-  vector<Bin> bins;
-  bins.reserve(n);
-  for (size_t i : group) {
-    const float *x = m.row(i);
-    bins.push_back({m.lengths[i], markers[i], vector<float>(x, x + m.d)});
-  }
-
-  sort(split.edges.begin(), split.edges.end());
-  for (auto [weight, x, y] : split.edges)
-    try_join(bins, parent, labels[x], labels[y], weights);
-
-  // Number components by first member, independently of the chosen roots.
-  Labels number(n, -1);
-  for (size_t i : group) {
-    const int a = root_of(parent, labels[i]);
-    if (number[a] < 0) {
-      number[a] = int(split.parts.size());
-      split.parts.push_back(move(bins[a]));
-    }
-    labels[i] = number[a];
-  }
-}
-
 // Consume the input lists here so their storage is freed before merging.
-vector<Bin> fit_bins(const DepthFeatures &m, SplitBins members, Labels &labels,
-                     int threads, const vector<MarkerSet> &markers, ContigEdges graph,
+vector<Bin> fit_bins(const DepthFeatures &m, FisherBins members, Labels &labels,
+                     int threads, const vector<MarkerSet> &markers,
                      vector<float> &weights) {
-  // Weight each observation by its sequence length. The merged centre uses
-  // exactly the same weights regardless of how the initial bin was split.
+  // Accumulate each centre in the original contig order, weighted by length.
   vector<Bin> bins(members.size());
   rb_tasks::dynamic(bins.size(), threads, [&](size_t b) {
     auto &bin = bins[b];
+    for (size_t i : members[b]) {
+      labels[i] = int32_t(b);
+      bin.markers |= markers[i];
+    }
     if (members[b].size() == 1) {
       const size_t i = members[b].front();
       bin.bp = m.lengths[i];
@@ -155,7 +98,7 @@ vector<Bin> fit_bins(const DepthFeatures &m, SplitBins members, Labels &labels,
   });
 
   // Singletons cannot estimate within-bin dispersion. Each other
-  // Fisher bin contributes once, with the same divisor as should_split.
+  // Fisher bin contributes once, using its own n-1 divisor.
   // Every varying coordinate thus has mean normalized dispersion one.
   vector<double> scatter(m.d), residual(m.d);
   size_t count = 0;
@@ -179,58 +122,7 @@ vector<Bin> fit_bins(const DepthFeatures &m, SplitBins members, Labels &labels,
     weights[j] = .5f / (v > 0 ? v : 1e-8f);
   }
 
-  vector<LocalSplit> splits;
-  for (size_t b = 0; b < bins.size(); ++b) {
-    const auto &group = members[b];
-    Bin &bin = bins[b];
-    bool conflict = false;
-    for (size_t i : group) {
-      conflict |= !compatible(bin.markers, markers[i]);
-      bin.markers |= markers[i];
-    }
-    if (should_split(m, group, bin.mean, conflict, weights))
-      splits.push_back({b, {}, {}});
-  }
-
-  // Collect positive edges in one pass. Until a group has been processed,
-  // labels[i] stores the offset of i in that group. Jobs own disjoint rows.
-  if (!splits.empty()) {
-    Labels owner(m.names.nlong, -1);
-    for (size_t b = 0; b < splits.size(); ++b) {
-      const auto &group = members[splits[b].bin];
-      for (size_t i = 0; i < group.size(); ++i) {
-        owner[group[i]] = int(b);
-        labels[group[i]] = int(i);
-      }
-    }
-    for (size_t e = 0; e < graph.size; ++e) {
-      if (graph.weight[e] <= 0) continue;
-      const auto x = graph.from[e], y = graph.to[e];
-      const int b = owner[x];
-      if (b >= 0 && b == owner[y])
-        splits[b].edges.emplace_back(-graph.weight[e], min(x, y), max(x, y));
-    }
-    rb_tasks::dynamic(splits.size(), threads, [&](size_t b) {
-      auto &split = splits[b];
-      partition_group(m, markers, members[split.bin], split, labels, weights);
-    });
-  }
-
-  // Preserve Fisher traversal order, including singletons and intact bins.
-  vector<Bin> units;
-  units.reserve(bins.size());
-  size_t next = 0;
-  for (size_t b = 0; b < bins.size(); ++b) {
-    if (next < splits.size() && splits[next].bin == b) {
-      for (size_t i : members[b]) labels[i] += int(units.size());
-      for (auto &part : splits[next].parts) units.push_back(move(part));
-      ++next;
-    } else {
-      for (size_t i : members[b]) labels[i] = int(units.size());
-      units.push_back(move(bins[b]));
-    }
-  }
-  return units;
+  return bins;
 }
 
 // A block holds one centre per mask bit. Traverse coordinates in their
@@ -327,7 +219,7 @@ vector<Edge> merge_edges(const vector<Bin> &bins, const vector<float> &weights, 
         const auto *x = bins[i].mean.data();
         if (!index.accepts(i)) continue;
         index.visit(x, k, max_distance, [&](int j, float d) {
-          if (j > i && compatible(bins[i].markers, bins[j].markers))
+          if (j > i && markers_disjoint(bins[i].markers, bins[j].markers))
             rows[r].emplace_back(d, i, j);
         });
       }
@@ -386,8 +278,11 @@ struct Nearest {
 };
 
 void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres, int threads,
-             const vector<MarkerSet> &marks, const vector<MarkerSet> &core_marks) {
+             const vector<MarkerSet> &marks, vector<MarkerSet> core_marks) {
   if (centres.size() == 0) return;
+  // First choose a unique target against the frozen centres. Only
+  // candidates carrying markers need to compete with other recruits.
+  vector<float> priority(labels.size(), numeric_limits<float>::infinity());
   rb_tasks::each(labels.size(), threads, [&](size_t i) {
     if (labels[i] >= 0) return;
     const auto *x = m.row(i);
@@ -405,26 +300,43 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
       });
     }
     // All observed cores compete, even if they cannot accept a new link.
-    // Never redirect a vetoed match or change a core during this pass.
     if (first.id >= 0 && (!dual || first.id == mapped.id) && centres.accepts(first.id) &&
-        compatible(distance, marks[i], core_marks[first.id]))
+        compatible(distance, marks[i], core_marks[first.id])) {
       labels[i] = first.id;
+      if (marks[i].any()) priority[i] = distance;
+    }
   });
+
+  // Claim all groups together in increasing (distance, contig ID) order.
+  // A conflict leaves the contig unassigned. No second choice or refit.
+  vector<size_t> ranked;
+  for (size_t i = 0; i < priority.size(); ++i)
+    if (isfinite(priority[i])) ranked.push_back(i);
+  sort(ranked.begin(), ranked.end(), [&](size_t a, size_t b) {
+    return tie(priority[a], a) < tie(priority[b], b);
+  });
+  for (size_t i : ranked) {
+    auto &occupied = core_marks[labels[i]];
+    if (markers_disjoint(occupied, marks[i]))
+      occupied |= marks[i];
+    else
+      labels[i] = -1;
+  }
 }
 } // namespace
 
-Labels refine_partition(const DepthFeatures &m, SplitBins split, size_t minimum, int threads,
-                        const string &hits, ContigEdges graph) {
+Labels refine_partition(const DepthFeatures &m, FisherBins groups, size_t minimum, int threads,
+                        const vector<MarkerSet> &marks) {
   Labels labels(m.lengths.size(), -1);
-  if (split.empty()) return labels;
+  if (groups.empty()) return labels;
   if (m.d <= 0 || m.factors.size() * 2 != size_t(m.d))
     throw invalid_argument("coverage factors do not match depth dimensions");
   vector<float> weights;
-  const auto marks = marker_presence(m.names, hits);
+  if (marks.size() != labels.size()) throw runtime_error("missing contig marker sets");
   vector<MarkerSet> core_marks;
-  auto bins = fit_bins(m, std::move(split), labels, threads, marks, graph, weights);
+  auto bins = fit_bins(m, std::move(groups), labels, threads, marks, weights);
   const auto centres = merge_bins(std::move(bins), weights, labels, minimum, threads, core_marks);
-  recruit(m, labels, centres, threads, marks, core_marks);
+  recruit(m, labels, centres, threads, marks, std::move(core_marks));
   return labels;
 }
 } // namespace rb_marker

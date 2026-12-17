@@ -6,11 +6,10 @@
 
 RabbitBin estimates dual-channel depth from the sorted BAMs and sketches the
 assembly. It constructs a single sparse graph and runs Fisher-style label
-propagation once. The graph and post-clustering use the same depth
-coordinates. Post-clustering estimates the variation within Fisher clusters
-to scale distances for splitting, merging and recruitment. The [native marker
-scanner](../scripts/marker/README.md) can run concurrently with the graph
-work. No reference genome labels are needed.
+propagation once. The [native marker scanner](../scripts/marker/README.md)
+can run concurrently with graph construction. Marker groups constrain label
+moves, merges and recruitment. The graph and post-clustering use the same
+depth coordinates. No reference genome labels are needed.
 
 **Contig partitioning**
 
@@ -86,12 +85,24 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
 
 **Clustering**
 
-4. **Fisher label propagation.** Each contig moves to the label whose incident
-   edges carry the most aggregated support, combined by a Fisher-style
-   nonlinear transform of the edge weights. Contigs are visited in a fixed
-   order. A contig retains its current label when it is tied for the highest
-   score; a contig that revisits an earlier label is frozen to break strict-score
-   cycles. Propagation stops after a complete round with no label changes.
+4. **Marker-constrained Fisher label propagation.** Each large contig
+   starts with its own label. In a fixed seeded order, compute the strongest
+   neighbouring label by combining incident edge weights with the Fisher
+   transform. Keep the current label if it ties for the best score.
+   Marker groups leave the graph, weights and scores unchanged.
+
+   Before moving a contig, check its marker groups against all members of
+   the winning label, including non-neighbours. A conflict keeps the contig
+   in place for this sweep. A later sweep can retry if another member has
+   moved out. An accepted move releases the groups in the source label
+   and reserves them in the target. The parallel schedule preserves the
+   seeded order for neighbours and for contigs sharing any marker group.
+   A contig that returns to an earlier label is frozen to break cycles.
+   Propagation stops after a complete sweep with no changes.
+
+   Each group may occur on at most one contig per label. Multiple hits of
+   the same group on one contig count once. This constraint applies to
+   detected groups and does not guarantee genome purity.
 
 <a id="marker-constrained-refinement"></a>
 
@@ -106,7 +117,7 @@ coordinate $j$ in either channel, form the length-weighted centre
 $$\mu_{Bj}=\frac{\sum_{i\in B}L_i x_{ij}}{\sum_{i\in B}L_i}.$$
 
 Let $\mathcal F$ contain all Fisher clusters with at least two members.
-Estimate each coordinate's scale once, before any split. Each cluster
+Estimate each coordinate's scale once from this partition. Each cluster
 contributes equally, regardless of how many contigs it contains.
 
 $$v_j = \frac{1}{|\mathcal F|}\sum_{B\in\mathcal F}
@@ -122,38 +133,22 @@ The implementation stores $1/(2v_j)$ and accumulates the joint sum in
 coordinate order over all $2m$ terms. The graph cutoff $\tau$ applies
 during graph construction. Refinement uses an inclusive unit radius.
 
-### Marker-supported splitting on the existing graph
+### Marker-constrained merging
 
-For each cluster with $n\ge 2$ members, compute
-
-$$S_c(B)=\frac{2}{n-1}\sum_{i\in B}D_c(x_i,\mu_B).$$
-
-* If distinct contigs carry the same marker group, split when $(S_A+S_U)/2>1$.
-* Otherwise, split only with at least three samples and both scores above 1.
-
-Keep other clusters intact. In each cluster selected for splitting,
-start with one component per contig. Visit the positive internal edges
-of the Fisher graph in decreasing weight order, breaking ties by the pair
-of endpoint IDs. For each edge, try to join the current components of its
-endpoints. Only these internal edges can propose local joins. Number the
-resulting components by first member and pass them to the global merge
-with intact clusters and isolated long contigs.
-
-### Marker-constrained joins
-
-Both local and global joins require distinct roots within $D\le 1$ and
+Pass intact Fisher clusters and isolated large contigs to the global merge.
+A join requires distinct roots within $D\le 1$ and
 disjoint marker sets. With at least three samples, each current centre
 must also have a nonconstant MAPQ channel. A successful join updates the
 length-weighted centre and unions the marker sets. Recheck the current
 roots before each join, since earlier joins can change either condition.
 
-For the global merge, generate candidate pairs once over all observed
+Generate candidate pairs once over all observed
 eligible centres, including singletons. Keep pairs within the radius
 with disjoint marker sets. Process them in increasing distance order,
 breaking ties by the pair of component IDs. The blocked search evaluates
 up to 32 centres at once and covers the full radius.
 
-### Nearest-centre recruitment
+### Marker-constrained nearest-centre recruitment
 
 Freeze all cores reaching the minimum output length (default 200,000 bp),
 including those with constant MAPQ. Short contigs and members of smaller
@@ -167,10 +162,14 @@ are also ineligible.
 2. Test only that target. Require $D\le 1$ and disjoint marker groups.
    With three or more samples a core with constant MAPQ still competes
    in the search but cannot accept a recruit.
-3. Leave ties, disagreements and vetoed queries unassigned. Never retry a
-   different core. Use the assembly-wide marker hits of both long and
-   short contigs. Recruits do not change the frozen centres or marker
-   sets, so they can share a marker absent from the original core.
+3. Resolve competition among eligible recruits carrying markers in order of
+   increasing joint distance, breaking ties by internal contig ID. Accept a
+   contig only if all its groups are still free in the target. Reserve all
+   its groups together. This includes hits on both long and short contigs.
+
+Ties in the nearest-core search, channel disagreements and marker conflicts
+leave the query unassigned. Recruitment never retries a different target.
+Core centres stay fixed throughout the pass.
 
 ## PMH representation validation
 

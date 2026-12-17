@@ -94,8 +94,8 @@ void verify_rules() {
   for (int n : {1, 4}) {
     Labels y(10, -1);
     recruit(q, y, frozen, n, marks, cores);
-    expect(y == Labels{-1, -1, -1, -1, 0, 0, 0, 1, 1, -1},
-           "ties, target veto without fallback, frozen markers, empty and threshold");
+    expect(y == Labels{-1, -1, -1, -1, 0, 0, -1, 1, 1, -1},
+           "ties, target veto without fallback, marker tie by ID, empty and threshold");
   }
 }
 
@@ -112,25 +112,37 @@ void check_dispersion() {
   q.names.nlong = 5;
   vector<float> weights;
   Labels ids(5, -1);
-  fit_bins(q, {{0, 1}, {2, 3, 4}}, ids, 1, marks, {}, weights);
+  fit_bins(q, {{0, 1}, {2, 3, 4}}, ids, 1, marks, weights);
   expect(weights.size() == 2 && weights[0] == weights[1] && weights[0] == 0.5f,
          "dispersion estimate");
-  // Only one informative Fisher group. Both channels vary equally.
+  // Large dispersion alone never breaks up a Fisher cluster.
+  auto units = fit_bins(q, {{0, 1}, {2}}, ids, 1, marks, weights);
+  expect(units.size() == 2 && units[0].bp == 5000 && units[1].bp == 2500 &&
+             ids[0] == ids[1] && ids[0] != ids[2] && units[0].markers == marks[0],
+         "intact cluster and singleton");
+}
+
+void exclusive_recruitment() {
+  const vector<float> weights{1, 1};
+  DepthBlocks centres(2, weights);
+  const float a[] = {1, 1}, b[] = {2, 2};
+  centres.set(0, a);
+  centres.set(1, b);
+  DepthFeatures q;
+  q.d = 2;
+  q.x = {1.25f, 1.25f, 1, 1, 1.375f, 1.375f, 2, 2, 1, 1};
+  vector<MarkerSet> marks(5);
+  marks[0].set(1).set(2);
   marks[1].set(1);
-  auto units = fit_bins(q, {{0, 1}}, ids, 1, marks, {}, weights);
-  expect(units.size() == 1, "single Fisher group edge case");
-  const vector<size_t> members{0, 1};
-  q.d = 6;
-  q.x = {0, 0, 0, 2, 2, 2, 4, 4, 4, 2, 2, 2};
-  const vector<float> mean(6, 2), metric(6, 1);
-  expect(!should_split(q, members, mean, false, metric) &&
-             should_split(q, members, mean, true, metric),
-         "marker support");
-  q.x = {0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4};
-  expect(should_split(q, members, mean, false, metric), "two-channel support");
-  q.x = vector<float>(12, 2);
-  expect(!should_split(q, members, mean, true, metric), "constant group");
-  expect(!should_split(q, {0}, mean, true, metric), "singleton");
+  marks[2].set(2);
+  marks[3].set(1);
+  // The nearer row 1 wins group 1 over row 0. The rejected proposal
+  // neither consumes group 2 nor falls back to the other eligible core.
+  for (int n : {1, 2, 4}) {
+    Labels ids(5, -1);
+    recruit(q, ids, centres, n, marks, vector<MarkerSet>(2));
+    expect(ids == Labels{-1, 0, 0, 1, 0}, "all-or-none claims per core");
+  }
 }
 
 void verify_mapq() {
@@ -173,6 +185,7 @@ void cross_block_tie() {
 int main() {
   cross_block_tie();
   verify_mapq();
+  exclusive_recruitment();
   check_dispersion();
   batch_reference();
   verify_rules();

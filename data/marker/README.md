@@ -9,8 +9,8 @@ marker groups and assigns the group IDs.
 * `marker.py` maps accessions to groups. RabbitBin reads it as text.
 
 A group can occur more than once in one genome. A repeat across contigs
-can support a split or block a merge. The panel is unsuitable for estimating
-genome completeness.
+blocks label moves, merges and recruitment that would place these contigs in
+the same bin. The panel is unsuitable for estimating genome completeness.
 
 The reference data and grouping are distributed under CC BY-SA 4.0.
 Rights to TIGRFAMs transferred from JCVI to NCBI in 2018. See the

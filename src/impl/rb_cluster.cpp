@@ -1,4 +1,8 @@
 // RabbitBin module: rb_cluster.cpp
+#include "../marker/pipeline.h"
+#include <array>
+#include <atomic>
+#include <numeric>
 
 // Closed-form CDF of a chi-squared distribution with 2·m degrees of freedom,
 // evaluated at x (here m = neighbour count, x = -2·Σlog(1-sim)).  For integer
@@ -127,38 +131,58 @@ struct alignas(64) FisherScores {
   }
 };
 
-static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &labels,
-                                      const std::vector<size_t> &order) {
-  const size_t n = labels.size();
-  // Orient every edge along the original sweep order. Only earlier neighbours
-  // have a nonzero level when we visit v. No two vertices at one level are
-  // adjacent, and each vertex sees the same neighbour labels as in serial.
-  std::vector<GraphNodeId> level(n, 0);
+// Orient dependencies by the seeded sweep order, without changing the graph.
+// Neighbours depend on each other's labels. Non-neighbours carrying a common
+// marker can compete for a label or release that marker for a later move.
+static void fisher_levels(const LpaCsr &csr, const std::vector<size_t> &order,
+                          const std::vector<rb_marker::MarkerSet> &marks,
+                          std::vector<size_t> &offsets, std::vector<GraphNodeId> &vertices) {
+  std::vector<GraphNodeId> level(order.size(), 0);
+  std::array<GraphNodeId, rb_marker::MarkerSet{}.size()> last{};
   size_t max_level = 0;
   for (size_t v : order) {
     if (csr.offsets[v] == csr.offsets[v + 1]) continue;
     GraphNodeId predecessor = 0;
     for (size_t e = csr.offsets[v]; e < csr.offsets[v + 1]; ++e)
       predecessor = std::max(predecessor, level[csr.arcs[e].neighbor]);
+    const auto &mask = marks[v];
+    if (mask.any()) {
+      for (size_t j = 0; j < last.size(); ++j)
+        if (mask[j]) predecessor = std::max(predecessor, last[j]);
+      for (size_t j = 0; j < last.size(); ++j)
+        if (mask[j]) last[j] = predecessor + 1;
+    }
     level[v] = predecessor + 1;
     max_level = std::max<size_t>(max_level, level[v]);
   }
 
-  std::vector<size_t> offsets(max_level + 2, 0);
+  offsets.assign(max_level + 2, 0);
   for (GraphNodeId k : level)
     if (k != 0) ++offsets[size_t(k) + 1];
   std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
-  std::vector<GraphNodeId> vertices(offsets.back());
-  std::vector<size_t> cursor = offsets;
-  for (size_t v = 0; v < n; ++v)
+  vertices.resize(offsets.back());
+  auto cursor = offsets;
+  for (size_t v = 0; v < level.size(); ++v)
     if (level[v] != 0) vertices[cursor[level[v]]++] = v;
+}
+
+static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &labels,
+                                      const std::vector<size_t> &order,
+                                      const std::vector<rb_marker::MarkerSet> &marks) {
+  const size_t n = labels.size();
+  // Each vertex starts in its own label. The veto preserves at most one
+  // owner per marker in a label, so removing a vertex can clear its bits.
+  std::vector<rb_marker::MarkerSet> occupied(marks.begin(), marks.begin() + n);
+  std::vector<size_t> offsets;
+  std::vector<GraphNodeId> vertices;
+  if (omp_get_num_threads() > 1) fisher_levels(csr, order, marks, offsets, vertices);
 
   std::vector<FisherScores> scores(omp_get_num_threads());
   std::vector<std::atomic<unsigned char>> active(n);
-  for (auto &flag : active) flag.store(1, std::memory_order_relaxed);
+  for (size_t v = 0; v < n; ++v)
+    active[v].store(csr.offsets[v] != csr.offsets[v + 1], std::memory_order_relaxed);
   std::vector<unsigned char> frozen(n, 0);
-  const auto initial = labels;
-  // The serial cycle guard remembers the initial label and every assignment.
+  // The cycle guard remembers the initial label and every assignment.
   // Store the first departed non-initial label inline to avoid an allocation
   // for vertices which change only once or twice.
   std::vector<GraphNodeId> first_departed(n, UINT32_MAX);
@@ -172,14 +196,34 @@ static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &la
     const GraphNodeId next = scratch.winner(first, last, labels, previous);
     if (next == previous) return;
 
+    const auto &mask = marks[v];
+    if (mask.any()) {
+      // Vertices at this level carry disjoint groups, but their updates
+      // can still write different bits of the same machine word.
+      bool allowed;
+#pragma omp critical(rb_fisher_markers)
+      {
+        allowed = rb_marker::markers_disjoint(occupied[next], mask);
+        if (allowed) {
+          occupied[previous] &= ~mask;
+          occupied[next] |= mask;
+        }
+      }
+      if (!allowed) {
+        // A non-neighbour may release a blocking group. Retry on the
+        // next sweep without recording a visit or trying another label.
+        active[v].store(1, std::memory_order_relaxed);
+        return;
+      }
+    }
     labels[v] = next;
     ++changed;
     auto &history = other_departed[v];
-    if (next == initial[v] || next == first_departed[v] ||
+    if (next == v || next == first_departed[v] ||
         std::find(history.begin(), history.end(), next) != history.end()) {
       frozen[v] = 1;
     }
-    if (previous != initial[v]) {
+    if (previous != v) {
       if (first_departed[v] == UINT32_MAX)
         first_departed[v] = previous;
       else
@@ -191,21 +235,19 @@ static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &la
       active[arc->neighbor].store(1, std::memory_order_relaxed);
   };
 
-  // All resolutions share one team. Synchronise only the tasks
-  // for the current level of this resolution. A task owns its local count
-  // and uses the executing worker's scratch, never a nested parallel team.
+  // Small tails can run directly in sweep order on the calling worker.
   const size_t parallel_cutoff = std::max<size_t>(256, vertices.size() / 150);
-  size_t changed = vertices.size();
+  size_t changed = n;
   while (changed) {
-    if (changed < parallel_cutoff) {
+    if (vertices.empty() || changed < parallel_cutoff) {
       changed = 0;
       auto &scratch = scores[omp_get_thread_num()];
-      for (GraphNodeId v : vertices) update(v, scratch, changed);
+      for (size_t v : order) update(v, scratch, changed);
       continue;
     }
     std::atomic<size_t> moved{0};
     constexpr size_t chunk = 256;
-    for (size_t k = 1; k <= max_level; ++k) {
+    for (size_t k = 1; k + 1 < offsets.size(); ++k) {
       const size_t last = offsets[k + 1];
 #pragma omp taskgroup
       {
@@ -225,126 +267,20 @@ static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &la
   }
 }
 
-static void rb_ordered_lpa(std::vector<size_t> &membership,
-                           const std::vector<size_t> &node_order, const LpaCsr &lpa_csr) {
-  const size_t no_of_nodes = membership.size();
-  if (no_of_nodes >= 25000 && numThreads > 1) {
-    rb_tasks::run(numThreads, [&] { propagate_fisher_in_order(lpa_csr, membership, node_order); });
-    return;
-  }
-  // Reusable dense per-cluster accumulators (cluster IDs ∈ [0, no_of_nodes)).
-  // Replaces the per-node unordered_map<cluster,(score,count)> — no hashing and
-  // no per-node allocation.  Only the `touched` clusters are reset each node.
-  std::vector<double>  nscore(no_of_nodes, 0.0);
-  std::vector<int32_t> ncount(no_of_nodes, 0);
-  std::vector<size_t>  touched;
-  touched.reserve(256);
-
-  // Active-set acceleration: a node's best cluster can only change when one of
-  // its neighbours changed label since the node was last processed; otherwise
-  // reprocessing it is a no-op (kPrev == best → no state change).  We therefore
-  // process only "active" nodes and re-activate a node's neighbours whenever it
-  // changes.  This is bit-identical to scanning every node each round (skipped
-  // nodes are provably no-ops) but avoids the wasted scans once most nodes have
-  // stabilised — which dominates the later rounds.
-  std::vector<char> active(no_of_nodes, 1);
-  // The common case is one or two moves. Keep the exact label history in
-  // one arena, with a per-node head, instead of allocating a hash set per
-  // changed vertex. A repeated assignment freezes a vertex permanently.
-  constexpr size_t unseen = std::numeric_limits<size_t>::max();
-  constexpr size_t locked = unseen - 1;
-  struct Visit { size_t label, previous; };
-  std::vector<size_t> head(no_of_nodes, unseen);
-  std::vector<Visit> visits;
-  visits.reserve(no_of_nodes);
-
-  while (true) {
-    size_t changed = 0;
-
-    /* In the prescribed order, loop over the vertices and reassign labels */
-    for (size_t i = 0; i < node_order.size();
-         i++) { // we reconsider all nodes regardless of its previous status,
-                // but is it better?
-      size_t v1 = node_order[i];
-      if (!active[v1]) continue;   // unchanged neighbourhood → guaranteed no-op
-      active[v1] = 0;              // consume; re-activated if a neighbour changes
-
-      // Accumulate summed log-p-value and neighbour count per neighbouring
-      // cluster into the reusable dense arrays (only `touched` ones are live).
-      touched.clear();
-      const LpaArc *arc = lpa_csr.arcs.data() + lpa_csr.offsets[v1];
-      const LpaArc *end = lpa_csr.arcs.data() + lpa_csr.offsets[v1 + 1];
-      for (; arc != end; ++arc) {
-        size_t k = membership[arc->neighbor];
-        if (ncount[k] == 0) touched.push_back(k);
-        nscore[k] += arc->weight;
-        ncount[k]++;
-      }
-
-      if (!touched.empty()) {
-        // Use the Fisher score. If the current label is tied for
-        // best within LPA_SCORE_EPS, retain it and avoid a meaningless update.
-        const size_t current_k = membership[v1];
-        bool current_is_candidate = false;
-        double current_val = -std::numeric_limits<double>::infinity();
-        double best_val = -std::numeric_limits<double>::infinity();
-        size_t best_k = touched[0];
-        for (size_t k : touched) {
-          double val = lpa_combine((int)ncount[k], nscore[k]);
-          if (k == current_k) {
-            current_is_candidate = true;
-            current_val = val;
-          }
-          if (val > best_val) { best_val = val; best_k = k; }
-          nscore[k] = 0.0; ncount[k] = 0;   // reset for the next node
-        }
-        if (current_is_candidate &&
-            current_val >= best_val - LPA_SCORE_EPS)
-          best_k = current_k;
-
-        size_t kPrev = membership[v1];
-        if (kPrev != best_k && head[v1] != locked) {
-          membership[v1] = best_k;
-          ++changed;
-
-          // v1 changed → its neighbours must reconsider (re-activate them).
-          const LpaArc *arc = lpa_csr.arcs.data() + lpa_csr.offsets[v1];
-          const LpaArc *end = lpa_csr.arcs.data() + lpa_csr.offsets[v1 + 1];
-          for (; arc != end; ++arc) active[arc->neighbor] = 1;
-
-          // Label retention removes score ties, but strict Fisher preferences
-          // can still form a cycle. Record every assigned label and freeze only
-          // a node that actually returns to one, guaranteeing that a later full
-          // sweep can reach changed == 0 without a patience heuristic.
-          size_t &last = head[v1];
-          if (last == unseen) {
-            visits.push_back({kPrev, unseen});
-            last = visits.size() - 1;
-          }
-          size_t pos = last;
-          while (pos != unseen && visits[pos].label != best_k) pos = visits[pos].previous;
-          if (pos != unseen) {
-            last = locked;
-          } else {
-            visits.push_back({best_k, last});
-            last = visits.size() - 1;
-          }
-        }
-      }
-    }
-    if (changed == 0) break;
-  }
-}
-
-int cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
-                      std::vector<size_t> &node_order) {
+static void cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
+                                   const std::vector<size_t> &node_order,
+                                   const std::vector<rb_marker::MarkerSet> &marks) {
   size_t no_of_nodes = g.getNodeCount();
   size_t no_of_edges = g.getEdgeCount();
 
+  if (marks.size() < no_of_nodes || node_order.size() != no_of_nodes)
+    throw std::runtime_error("incomplete Fisher inputs");
+  membership.resize(no_of_nodes);
+  std::iota(membership.begin(), membership.end(), 0);
   if (no_of_nodes == 0 || no_of_edges == 0) {
     cerr << "There were " << no_of_nodes << " nodes and " << no_of_edges
          << " edges -- skipping cluster_by_propagation" << endl;
-    return 0;
+    return;
   }
 
   if (g.edgeScore.size() != no_of_edges) {
@@ -363,8 +299,10 @@ int cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
     cerr << "edgeScore must be non-negative" << endl;
     exit(1);
   }
-  rb_ordered_lpa(membership, node_order, build_lpa_csr(g, logsscr));
-  return 0;
+  const auto csr = build_lpa_csr(g, logsscr);
+  rb_tasks::run(numThreads, [&] {
+    propagate_fisher_in_order(csr, membership, node_order, marks);
+  });
 }
 
 // ── Per-node assignment confidence + soft (second-choice) assignment ─────────

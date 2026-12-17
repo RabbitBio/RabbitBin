@@ -1,4 +1,5 @@
 #pragma once
+#include <bitset>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -7,9 +8,9 @@
 
 namespace rb_marker {
 using Labels = std::vector<int32_t>;
-// Nonempty, disjoint bins in split traversal order. Each bin keeps its
+// Nonempty, disjoint bins in Fisher traversal order. Each bin keeps its
 // original ascending contig row IDs for reproducible depth accumulation.
-using SplitBins = std::vector<std::vector<size_t>>;
+using FisherBins = std::vector<std::vector<size_t>>;
 
 // Frozen after the FASTA/depth join. The pipeline joins its tasks before
 // the caller releases the row-major dual depths and contig names.
@@ -33,12 +34,11 @@ struct Inputs {
   }
 };
 
-// Read-only view of the original contig graph, valid through refine().
-struct ContigEdges {
-  const uint32_t *from = nullptr, *to = nullptr;
-  const float *weight = nullptr;
-  size_t size = 0;
-};
+using MarkerSet = std::bitset<120>;
+
+inline bool markers_disjoint(const MarkerSet &a, const MarkerSet &b) {
+  return (a & b).none();
+}
 
 struct DepthFeatures;
 
@@ -49,7 +49,8 @@ public:
   ~Pipeline();
   rb_tasks::InputPool &pool();
   const DepthFeatures &prepare(Inputs input);
-  Labels refine(SplitBins split, ContigEdges graph);
+  const std::vector<MarkerSet> &markers();
+  Labels refine(FisherBins bins);
 private:
   struct State;
   std::unique_ptr<State> s;

@@ -337,8 +337,7 @@ static int rb_cmd_amber(int ac, char *av[]) {
     // ── 5. Recovered-bin counts (AMBER strict >) + averages ─────────────────
     // Optional predicted-bin size gate: drop bins whose summed GS contig length
     // is below --min-bin-size BEFORE HQ/MQ/LQ / average purity are counted.
-    // This is independent of RabbitBin's output --min-bin-size (which may be
-    // relaxed after split/recruit) and matches the academic ">=200kb MAG" rule.
+    // This evaluation gate is independent of the output size gate used in binning.
     long hq = 0, mq = 0, lq = 0, nonempty = 0, dropped_small = 0;
     double sum_prec = 0.0, sum_tp = 0.0, sum_total = 0.0;
     std::vector<char> bin_keep(nbins, 0);

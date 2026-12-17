@@ -1,7 +1,7 @@
 # Native marker-guided binning
 
 A standard Linux [source build](../../INSTALL.md) compiles the scanner,
-HMMER scoring, depth modelling, marker-constrained merging and depth-only recruitment
+HMMER scoring, depth modelling and marker-constrained binning
 into `rabbitbin`. The [reference files](../../data/marker/README.md)
 are installed in `share/rabbitbin/marker/`. The executable resolves them
 relative to its own location. An explicit `RABBITBIN_MARKER_HOME` may point
@@ -71,10 +71,10 @@ profile's curated TC or GA cutoff.
 
 ## Implementation
 
-The [pipeline](../../src/marker/pipeline.cpp) connects the scanner and
-[dual-depth transform](../../src/marker/prepare.cpp) to the split partition.
+The [pipeline](../../src/marker/pipeline.cpp) maps detected groups to long
+and short contigs once. [Fisher propagation](../../src/impl/rb_cluster.cpp)
+checks each proposed move against the groups in the destination label.
 The [model](../../src/marker/model.cpp) pools within-cluster variation and
-uses the same abundance distance for merging and recruitment. A repeated group
-on distinct members can support splitting a heterogeneous cluster. Shared
-groups block merging. Recruitment uses depth alone and can introduce
-duplicate groups. The installed `marker.py` is read as reference data.
+uses the same abundance distance for merging and recruitment. A shared
+group blocks a merge or a recruitment, including conflicts among new
+recruits. RabbitBin reads the installed `marker.py` as reference data.

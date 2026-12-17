@@ -331,9 +331,6 @@ double getUsedPhysMem() {
   return (getTotalPhysMem() - getFreeMem()) / 1024. / 1024.;
 }
 
-int cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
-                      std::vector<size_t> &node_order);
-
 void compute_node_confidence(Graph &g,
                              const std::vector<size_t> &membership,
                              std::vector<float> &confidence,

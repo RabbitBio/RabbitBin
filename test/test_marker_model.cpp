@@ -84,66 +84,24 @@ static void check_depth() {
   pool.finish();
 }
 
-// Distinct markers are measured on contigs, not repeated calls on one row.
-// Extra compact bins supply independent, known zero scatter in this fixture.
-static void check_supported_split() {
-  const std::string names[] = {"a", "b", "c", "d", "e", "f", "g", "h", "i"};
-  DepthFeatures m{2,
-                  {names, nullptr, 9},
-                  std::vector<uint64_t>(9, 2500),
-                  {1, 1, 1, 1, 1, 1, 11, 11, 11, 11, 21, 21, 21, 21, 31, 31, 31, 31},
-                  {1.}};
-  const SplitBins groups{{0, 1, 2}, {3, 4}, {5, 6}, {7, 8}};
-  const std::string dup = "a 7\nc 7\n";
-  for (int threads : {1, 4}) {
-    auto check = [&](const DepthFeatures &depth, const std::string &hits, ContigEdges graph,
-                     const Labels &expected) {
-      if (refine_partition(depth, groups, 2500, threads, hits, graph) != expected)
-        throw std::runtime_error("marker-supported graph split");
-    };
-    check(m, dup, {}, {0, 0, 0, 1, 1, 2, 2, 3, 3});
-    auto level = m;
-    level.x[4] = level.x[5] = 5;
-    check(level, "a 7 7\na 7\n", {}, {0, 0, 0, 1, 1, 2, 2, 3, 3});
-    check(level, dup, {}, {0, 0, 1, 2, 2, 3, 3, 4, 4});
-    // A bridge can join either side but not both. Strongest edge first,
-    // then by endpoint IDs for equal weights, independently of edge storage.
-    DepthFeatures q{2,
-                    {names, nullptr, 5},
-                    std::vector<uint64_t>(5, 2500),
-                    {1, 1, 2, 2, 3, 3, 9.5f, 9.5f, 10.5f, 10.5f},
-                    {1.}};
-    uint32_t from[] = {1, 0}, to[] = {2, 1};
-    float weights[] = {.95f, .8f};
-    auto probe = [&](Labels expected) {
-      if (refine_partition(q, {{0, 1, 2}, {3, 4}}, 2500, threads, dup, {from, to, weights, 2}) !=
-          expected)
-        throw std::runtime_error("sparse edge order or component marker update");
-    };
-    probe({0, 1, 1, 2, 2});
-    weights[1] = weights[0];
-    probe({0, 0, 1, 2, 2});
-  }
-}
-
 static void check_cores_and_queries() {
   const std::string lg[] = {"a", "b", "c", "d"};
   const std::string sm[] = {"e", "f", "g", "h", "i", "j", "k", "l", "m"};
   // Means (2,2), (4,4). Marker 9 keeps the two roots separate.
-  // Two simultaneous queries with marker 11 can both join the first core.
+  // Equal-distance queries f and k compete for group 11. The lower row ID wins.
   const DepthFeatures depth{
       2,
       {lg, sm, 4, 9},
       {2500, 2500, 2500, 2500, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000},
       {1, 1, 3, 3, 3, 3, 5, 5, 2, 2, 2, 2, 3, 2, 2, 4, 4, 4, 0, 0, 2, 2, 2, 0, 10, 10},
       {1.}};
-  const std::string hits = "a 9 7\nc 9\ne 7\nf 11\nk 11\n";
+  const auto marks = marker_presence(depth.names, "a 9 7\nc 9\ne 7\nf 11\nk 11\n");
   for (int n : {1, 4}) {
-    const auto ids = refine_partition(depth, {{0, 1}, {2, 3}}, 5000, n, hits);
-    if (ids != Labels{0, 0, 1, 1, -1, 0, -1, -1, 1, -1, 0, 0, -1})
+    const auto ids = refine_partition(depth, {{0, 1}, {2, 3}}, 5000, n, marks);
+    if (ids != Labels{0, 0, 1, 1, -1, 0, -1, -1, 1, -1, -1, 0, -1})
       throw std::runtime_error("frozen cores, veto, tied or conflicting channel");
-    if (refine_partition(depth, {}, 5000, n, hits) != Labels(13, -1) ||
-        refine_partition(depth, {{0, 1}, {2, 3}}, 5001, n, hits) != Labels(13, -1))
+    if (refine_partition(depth, {}, 5000, n, marks) != Labels(13, -1) ||
+        refine_partition(depth, {{0, 1}, {2, 3}}, 5001, n, marks) != Labels(13, -1))
       throw std::runtime_error("empty core set");
   }
   Bin a{5000, {}, {1, 2}}, b{10000, {}, {4, 5}};
@@ -171,11 +129,11 @@ static void check_ordered_merges() {
     depth.factors.assign(samples, .8);
     std::vector<std::string> names;
     std::string hits;
-    SplitBins split(n);
+    FisherBins groups(n);
     for (size_t i = 0; i < n; ++i) {
       names.push_back(std::to_string(i));
       if (i % 3) hits += names.back() + " " + std::to_string(i % 11) + "\n";
-      split[i].push_back(i);
+      groups[i].push_back(i);
       depth.lengths.push_back(2500 + i * 89 % 1500);
       for (int j = 0; j < samples; ++j)
         depth.x.push_back(.01f * (30 + (47 * i + j * i) % 97));
@@ -183,9 +141,10 @@ static void check_ordered_merges() {
         depth.x.push_back(1.f + j + .1f * ((i * j + 3 * i) % 15));
     }
     depth.names = {names.data(), nullptr, n};
-    auto expected = refine_partition(depth, split, 2500, 1, hits);
+    const auto marks = marker_presence(depth.names, hits);
+    auto expected = refine_partition(depth, groups, 2500, 1, marks);
     for (int workers : {2, 3, 4, 7})
-      if (refine_partition(depth, split, 2500, workers, hits) != expected)
+      if (refine_partition(depth, groups, 2500, workers, marks) != expected)
         throw std::runtime_error("ordered merge changed when a root or marker was updated");
   }
 }
@@ -194,8 +153,7 @@ int main() {
   check_ungapped_match_bits();
   check_shared_workers();
   check_depth();
-  check_supported_split();
   check_cores_and_queries();
   check_ordered_merges();
-  std::cout << "Checked input, split, merge, and frozen recruitment\n";
+  std::cout << "Checked input, merging and exclusive recruitment\n";
 }

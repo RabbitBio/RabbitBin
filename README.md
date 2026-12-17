@@ -3,14 +3,14 @@
 RabbitBin groups assembled metagenomic contigs into genome bins using sequence
 composition, coverage and marker genes. `rabbitbin bin` reads
 an assembly FASTA and coordinate-sorted BAMs. It builds one sparse graph
-from ProbMinHash sketches and dual-channel depth, then runs Fisher label
-propagation once. [Post-clustering](docs/pipeline.md#post-clustering)
-estimates a depth scale for each sample and channel from the Fisher clusters.
-It reuses edges inside heterogeneous clusters to split them, merges compatible
-groups, then recruits unassigned contigs into frozen cores. All three steps
-use the same scaled depth distance. A shared marker blocks a join or a
-recruitment. When both channels are observed, recruitment also requires
-their unique nearest cores to agree.
+from ProbMinHash sketches and dual-channel depth. During Fisher label
+propagation, a contig can move only if its marker groups are absent from
+the target label. [Post-clustering](docs/pipeline.md#post-clustering)
+estimates a depth scale for each sample and channel from the intact Fisher
+clusters, merges compatible groups and recruits unassigned contigs into
+fixed cores. When both channels are observed, their unique nearest cores
+must agree. Merging and recruitment preserve marker exclusivity across
+contigs, including those recruited in the same pass.
 Binning works offline without Python or external `samtools`.
 
 [Install](#installation) · [Prepare inputs](#input-requirements) ·

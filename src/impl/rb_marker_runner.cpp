@@ -53,13 +53,13 @@ static rb_marker::Inputs rb_marker_inputs() {
 
 // Map traversal order breaks equal-distance ties. Propagation already emits
 // each bin's rows in input order, so transfer the lists intact.
-static rb_marker::SplitBins rb_take_split_bins(BinMap &bins) {
-  rb_marker::SplitBins split;
-  split.reserve(bins.size());
+static rb_marker::FisherBins rb_take_fisher_bins(BinMap &bins) {
+  rb_marker::FisherBins groups;
+  groups.reserve(bins.size());
   for (auto &bin : bins)
-    if (!bin.second.empty()) split.push_back(std::move(bin.second));
+    if (!bin.second.empty()) groups.push_back(std::move(bin.second));
   bins.clear();
-  return split;
+  return groups;
 }
 
 static void rb_assign_bins(BinMap &bins, const std::vector<int32_t> &labels) {
