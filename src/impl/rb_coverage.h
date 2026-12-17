@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <numeric>
 #include <vector>
 
@@ -13,9 +14,11 @@ inline constexpr double cutoff = 0.7153318629591614;
 
 // Project the MAPQ half for graph screening and scoring. Post-clustering
 // uses the original coordinates kept in the depth matrix.
-inline void project(const float *row, float *out, int samples) {
+// Return the inverse rank norm. For at most 128 samples, twice each
+// centred rank (including a tied rank) fits exactly in a signed byte.
+inline double project(const float *row, float *out, int samples, int8_t *twice = nullptr) {
   std::copy_n(row, 2 * samples, out);
-  if (samples <= 2) return;
+  if (samples <= 2) return 0.;
   row += samples;
   out += samples;
   std::vector<int> order(samples);
@@ -30,6 +33,7 @@ inline void project(const float *row, float *out, int samples) {
     const double rank = (i + j - samples) * .5;
     for (int k = i; k < j; ++k) {
       out[order[k]] = float(rank);
+      if (twice) twice[order[k]] = int8_t(i + j - samples);
       norm += rank * rank;
     }
     i = j;
@@ -37,7 +41,9 @@ inline void project(const float *row, float *out, int samples) {
   if (norm > 0.) {
     const double inv = 1. / std::sqrt(norm);
     for (int j = 0; j < samples; ++j) out[j] = float(out[j] * inv);
+    return inv;
   }
+  return 0.;
 }
 
 inline double absolute_term(float x, float y, double factor) {

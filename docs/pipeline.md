@@ -50,6 +50,14 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    Screening before admission can change which pairs fill the available
    slots. With one or two samples the same mutual PMH search runs without
    a rank screen. The candidate rule is independent of assembly size.
+
+   The portable screen batches dot products of normalized ranks. On CPUs
+   supporting AVX-512 VNNI, the program can also use exact integer dot
+   products when twice the centered ranks fit in signed bytes. This works
+   through 128 samples, including tied ranks. Both paths recheck uncertain
+   comparisons in double precision before PMH selection. Edge scoring always
+   uses the original normalized ranks. The sample count limit for byte
+   encoding places no restriction on the number of worker threads.
 3. **Coverage-only edge weighting.** For $m$ samples let $A$ and $U$ denote
    all-read and MAPQ-filtered depths. Let $a_j$ be the mean all-read depth
    among large contigs in sample $j$. Store $x_j=\sqrt{A_j}$ and use the

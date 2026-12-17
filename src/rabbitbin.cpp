@@ -39,6 +39,7 @@
 #include "impl/rb_threads.h"
 #include "impl/rb_tasks.h"
 #include "impl/rb_input_pool.h"
+#include "impl/rb_mapq_screen.h"
 // ── mmap parallel FASTA reader ───────────────────────────────────────────
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -697,7 +698,8 @@ static void mge_write_table(const std::vector<size_t> &contig_binnum) {
 }
 
 // Graph construction runs on the shared input worker pool.
-static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const float *profiles);
+static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const float *profiles,
+                                  const rb_coverage::PackedRanks &ranks);
 
 // ═══════════════════════════════════════════════════════════════════════════
 // filesize  (unchanged)
@@ -2758,14 +2760,17 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     // once for both candidate selection and final graph scoring.
     std::vector<float> projected;
     const float *rows = depth.x.data();
-    if (g_coverage_samples >= 3) {
-      projected.resize(nobs * depth.d);
+    {
+      rb_coverage::PackedRanks ranks(nobs, g_coverage_samples);
+      if (g_coverage_samples >= 3) {
+        projected.resize(nobs * depth.d);
 #pragma omp parallel for schedule(dynamic, 64)
-      for (size_t i = 0; i < nobs; ++i)
-        rb_coverage::project(depth.row(i), projected.data() + i * depth.d, g_coverage_samples);
-      rows = projected.data();
+        for (size_t i = 0; i < nobs; ++i)
+          ranks.project_row(i, depth.row(i), projected.data() + i * depth.d);
+        rows = projected.data();
+      }
+      build_candidate_graph(g, *input_pool, rows, ranks);
     }
-    build_candidate_graph(g, *input_pool, rows);
 
     // PMH winner arrays fed only graph construction and can be released
     // before edge scoring, clustering, and refinement.

@@ -59,7 +59,7 @@ rabbitbin amber \
 | `-a, --assembly` / `--fasta` | — | Input contig FASTA (gzip ok) |
 | `-o, --output` | — | Output path prefix |
 | `--bam` / `--bam-list` | — | Sorted BAM input (compute depth in-process) |
-| `-t, --threads` | 0 (all) | Worker threads |
+| `-t, --threads` | 0 (all) | Use available CPUs by default. An explicit request is capped by CPU affinity, CPU quota and the OpenMP thread limit. |
 | `-m, --min-contig` | 2500 | Minimum length of a clustered contig (must be ≥1500) |
 | `--min-small-contig` | 1000 | Minimum length of a recruitable short contig (must be ≥1000); shorter contigs are discarded |
 | `-s, --min-bin-size` | 200000 | Minimum merged core length before recruitment (bp) |

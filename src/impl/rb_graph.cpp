@@ -7,7 +7,8 @@
 // A tiled N²/2 pass accumulates the top-maxEdges PMH neighbours for every
 // contig. Candidate pairs must pass the coverage feasibility checks below;
 // graph emission subsequently applies the mutual-neighbour rule.
-static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const float *profiles) {
+static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const float *profiles,
+                                  const rb_coverage::PackedRanks &ranks) {
 
   // Per-contig neighbor heap (min-heap of size ≤ maxEdges; top = weakest kept).
   const bool win16 = (g_win_bits == 16);
@@ -439,9 +440,7 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
     // MAPQ eligibility is independent of PMH and of the (monotone)
     // top-N heap thresholds. Test it once before reading winner bytes.
     if (g_coverage_samples >= 3) {
-      const rb_coverage::MapqTile tile(profiles + jj * num_depth_samples,
-                                       g_coverage_samples, j_stop - jj);
-      tile.visit(profiles, ii, std::min(i_stop, j_stop - 1), jj, process_pair);
+      ranks.visit(profiles, ii, std::min(i_stop, j_stop - 1), jj, j_stop, process_pair);
     } else {
       for (size_t i = ii; i < i_stop; ++i)
         for (size_t j = std::max(jj, i + 1); j < j_stop; ++j)
