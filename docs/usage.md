@@ -20,12 +20,15 @@ configured with `-DRABBITBIN_ENABLE_MAP=ON`.
 ## Dual-channel coverage
 
 Each sample contributes an all-read channel and a MAPQ-filtered channel.
-During [post-clustering](pipeline.md#post-clustering), merging and recruitment
-use the same distance between whole-contig depth profiles or their means.
-Repeated marker groups can support a split and prevent a merge. Recruitment
-uses depth alone. With MAPQ support, both channels must select the same
-unique nearest core within the shared radius. Without MAPQ support, the
-joint distance selects the nearest core and the same radius applies.
+During [post-clustering](pipeline.md#post-clustering), RabbitBin estimates
+depth variation from the Fisher clusters. The same distance applies to
+local splits, global merges and recruitment. The two channels must select
+the same unique nearest core when the query has MAPQ signal. With one or
+two samples and no MAPQ signal, the query uses joint distance. With three
+or more samples, constant MAPQ profiles cannot form new links. A shared
+marker vetoes recruitment after the target is chosen. Core membership
+and marker sets stay fixed throughout this pass.
+
 Binning requires sorted BAMs, including when marker hits are cached. A depth
 TSV can still be exported for use by other tools.
 

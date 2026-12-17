@@ -2859,16 +2859,19 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     for (size_t i = 0; i < nobs; ++i)
       if (!g.incs[i].empty()) cls[membership[i]].push_back(i);
 
-    // Only the optional final confidence report needs the graph again.
+    // Local splits reuse edge endpoints and the weights seen by Fisher. Only the optional
+    // final confidence pass also needs the incidence lists.
     std::vector<size_t>().swap(node_order);
     if (!g_emit_confidence) {
-      g = Graph(0);
+      decltype(g.incs)().swap(g.incs);
       std::vector<size_t>().swap(membership);
     }
 
     // Give refinement the complete Fisher partition, including unlinked long contigs.
     promote_singleton_bins(cls, 1);
-    auto labels = marker.refine(rb_take_split_bins(cls));
+    auto labels = marker.refine(rb_take_split_bins(cls),
+                                {g.from.data(), g.to.data(), g.edgeScore.data(), g.getEdgeCount()});
+    if (!g_emit_confidence) g = Graph(0);
     rb_assign_bins(cls, labels);
     if (g_emit_confidence) {
       // Final IDs differ from the original propagation labels.

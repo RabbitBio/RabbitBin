@@ -32,10 +32,10 @@ const DepthFeatures &Pipeline::prepare(Inputs input) {
   return s->depth;
 }
 
-Labels Pipeline::refine(SplitBins split) {
+Labels Pipeline::refine(SplitBins split, ContigEdges graph) {
   auto hits = s->hits.get();
   s->pool.finish();
   fprintf(stderr, "[marker] %s (PMH + dual depth + marker)\n", hits.cached ? "hit" : "computed");
-  return refine_partition(s->depth, std::move(split), s->minimum, s->threads, hits.table);
+  return refine_partition(s->depth, std::move(split), s->minimum, s->threads, hits.table, graph);
 }
 } // namespace rb_marker

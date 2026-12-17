@@ -3,13 +3,14 @@
 RabbitBin groups assembled metagenomic contigs into genome bins using sequence
 composition, coverage and marker genes. `rabbitbin bin` reads
 an assembly FASTA and coordinate-sorted BAMs. It builds one sparse graph
-from ProbMinHash sketches and dual-channel depth, runs Fisher label
+from ProbMinHash sketches and dual-channel depth, then runs Fisher label
 propagation once. [Post-clustering](docs/pipeline.md#post-clustering)
-uses repeated markers to support splitting heterogeneous clusters and
-prevents merges between clusters that share markers. Recruitment requires
-agreement between the unique nearest cores in both channels when MAPQ is
-observed. The selected core must lie within the merge radius and share no
-marker group with the contig. Core centres and marker sets stay frozen.
+estimates a depth scale for each sample and channel from the Fisher clusters.
+It reuses edges inside heterogeneous clusters to split them, merges compatible
+groups, then recruits unassigned contigs into frozen cores. All three steps
+use the same scaled depth distance. A shared marker blocks a join or a
+recruitment. When both channels are observed, recruitment also requires
+their unique nearest cores to agree.
 Binning works offline without Python or external `samtools`.
 
 [Install](#installation) · [Prepare inputs](#input-requirements) ·
@@ -161,8 +162,8 @@ rabbitbin bin --assembly contigs.fa --bam-list bams.txt \
 | `results/out.unbinned.fa` | Unbinned contigs, only with `--unbinned` |
 
 Without `--bin-fasta`, the membership and statistics tables are still written.
-Every nonempty cluster can merge, including singletons. A merged
-cluster must reach `--min-bin-size` (default 200,000 bp) to become a core.
+Singletons participate in the global merge. A cluster must reach
+`--min-bin-size` (default 200,000 bp) to become a core.
 If none does, both tables contain only their headers.
 
 For reproducibility, save the command, `rabbitbin --version`, compiler and

@@ -23,5 +23,5 @@ struct Bin {
 DepthFeatures prepare_depth(Inputs in, rb_tasks::InputPool &pool);
 std::vector<MarkerSet> marker_presence(const Names &names, const std::string &hits);
 Labels refine_partition(const DepthFeatures &m, SplitBins split, size_t minimum, int threads,
-                        const std::string &hits = {});
+                        const std::string &hits = {}, ContigEdges graph = {});
 } // namespace rb_marker

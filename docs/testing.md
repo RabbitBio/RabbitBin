@@ -27,9 +27,10 @@ prints its temporary directory so the files can be inspected.
 
 The regression suite also builds a 200,000 bp core to verify inclusive
 output filtering and bin FASTA emission. The marker tests also check the
-5,404 bp singleton on either side of the output threshold, zero-depth
-and zero-variance inputs, tied distances, marker conflicts after a join,
-frozen core centres, cross-block ties, partial blocks, cache repair and
+5,404 bp singleton on either side of the output threshold, equal weighting
+of Fisher clusters, local edge ordering, marker conflicts after a join,
+constant MAPQ profiles, frozen cores, scalar and blocked distances,
+cross-block ties, partial blocks, cache repair and
 rejection of retired options. No CAMI run is launched by CTest.
 
 ## Full regression suite (for development)

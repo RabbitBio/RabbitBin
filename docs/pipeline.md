@@ -6,8 +6,9 @@
 
 RabbitBin estimates dual-channel depth from the sorted BAMs and sketches the
 assembly. It constructs a single sparse graph and runs Fisher-style label
-propagation once. Edge scoring and post-clustering share both depth
-similarities. Markers can support splits and block merges. The [native marker
+propagation once. The graph and post-clustering use the same depth
+coordinates. Post-clustering estimates the variation within Fisher clusters
+to scale distances for splitting, merging and recruitment. The [native marker
 scanner](../scripts/marker/README.md) can run concurrently with the graph
 work. No reference genome labels are needed.
 
@@ -44,7 +45,7 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    therefore use `e_c(x)=P_c(x)` rather than `2P_c(x)`. A denominator at or
    below `1e-14` gives zero weight.
 2. **Bounded candidate graph.** The tiled graph builder uses mutual top-`--max-edges` PMH neighbourhoods
-   (default 200). With at least three samples, a positive PMH pair must satisfy $s_U \\ge \\tau$ before it can
+   (default 200). With at least three samples, a positive PMH pair must satisfy $s_U \ge \tau$ before it can
    enter either endpoint's top-N heap. Here $s_U$ is the same MAPQ rank
    similarity used for final coverage edge weights.
    Screening before admission can change which pairs fill the available
@@ -96,68 +97,80 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
 
 ## Post-clustering
 
-### Shared abundance distance
+### A shared distance for refinement
 
-Use the same two similarities as edge scoring. Form centres $\mu_B$ by
-averaging the stored coordinates with contig length as the weight.
-For three or more samples, rank the MAPQ channel after averaging.
-For each channel $c$ use the edge cutoff $\tau$ to define its distance.
+Use the two stored depth channels described above, before the rank projection
+used in graph construction. For cluster $B$, contig lengths $L_i$ and
+coordinate $j$ in either channel, form the length-weighted centre
 
-$$D_c(x,y)=\frac{1-s_c(x,y)}{1-\tau},\qquad D=(D_A+D_U)/2.$$
+$$\mu_{Bj}=\frac{\sum_{i\in B}L_i x_{ij}}{\sum_{i\in B}L_i}.$$
 
-### A single marker-supported split decision
+Let $\mathcal F$ contain all Fisher clusters with at least two members.
+Estimate each coordinate's scale once, before any split. Each cluster
+contributes equally, regardless of how many contigs it contains.
 
-For each Fisher cluster of $n\ge2$ contigs, measure dispersion in each channel.
+$$v_j = \frac{1}{|\mathcal F|}\sum_{B\in\mathcal F}
+\frac{\sum_{i\in B}(x_{ij}-\mu_{Bj})^2}{|B|-1}.$$
 
-$$S_c(B)=\frac{2}{n-1}\sum_{i\in B} D_c(x_i,\mu_B).$$
+Use $10^{-8}$ for a zero estimate or when there are no multi-member clusters.
+For $m$ samples, define a distance for each channel $c$ and a joint distance
 
-* If distinct contigs carry the same marker, split when $(S_A+S_U)/2>1$.
+$$D_c(x,y)=\frac{1}{m}\sum_{j\in c}\frac{(x_j-y_j)^2}{2v_j},
+\qquad D(x,y)=\frac{D_A(x,y)+D_U(x,y)}{2}.$$
+
+The implementation stores $1/(2v_j)$ and accumulates the joint sum in
+coordinate order over all $2m$ terms. The graph cutoff $\tau$ applies
+during graph construction. Refinement uses an inclusive unit radius.
+
+### Marker-supported splitting on the existing graph
+
+For each cluster with $n\ge 2$ members, compute
+
+$$S_c(B)=\frac{2}{n-1}\sum_{i\in B}D_c(x_i,\mu_B).$$
+
+* If distinct contigs carry the same marker group, split when $(S_A+S_U)/2>1$.
 * Otherwise, split only with at least three samples and both scores above 1.
 
-A qualifying cluster releases its members as singletons. Other clusters
-remain intact. All units enter a single global merge, preserving Fisher
-traversal order and member input order. The merge can reunite released
-members or group them with members of other clusters.
+Keep other clusters intact. In each cluster selected for splitting,
+start with one component per contig. Visit the positive internal edges
+of the Fisher graph in decreasing weight order, breaking ties by the pair
+of endpoint IDs. For each edge, try to join the current components of its
+endpoints. Only these internal edges can propose local joins. Number the
+resulting components by first member and pass them to the global merge
+with intact clusters and isolated long contigs.
 
-### Marker-constrained cluster merging
+### Marker-constrained joins
 
-Each cluster carries the union of its members' marker groups. Generate pairs
-of clusters with observed depth once, including singletons. Keep pairs with
-$D(\mu_A,\mu_B)\le1$ and disjoint marker sets. Sort by distance and then
-by the two cluster IDs. Before each join, recheck the current roots, marker
-sets and distance. Combine marker sets and update the centre by weighting
-each cluster by its total length. The candidate list stays fixed.
-Refresh the MAPQ ranks after each join when using Spearman correlation.
+Both local and global joins require distinct roots within $D\le 1$ and
+disjoint marker sets. With at least three samples, each current centre
+must also have a nonconstant MAPQ channel. A successful join updates the
+length-weighted centre and unions the marker sets. Recheck the current
+roots before each join, since earlier joins can change either condition.
+
+For the global merge, generate candidate pairs once over all observed
+eligible centres, including singletons. Keep pairs within the radius
+with disjoint marker sets. Process them in increasing distance order,
+breaking ties by the pair of component IDs. The blocked search evaluates
+up to 32 centres at once and covers the full radius.
 
 ### Nearest-centre recruitment
 
-Freeze the centres and marker unions of clusters reaching `--min-bin-size` (default 200,000 bp).
-For each unassigned contig, including members of smaller clusters, find
-the unique nearest core in each depth channel using that channel's terms
-of $D$. Both channels must choose the same core. If the contig has no MAPQ
-signal, use the unique minimum of the joint distance instead.
+Freeze all cores reaching the minimum output length (default 200,000 bp),
+including those with constant MAPQ. Short contigs and members of smaller
+components enter one parallel recruitment pass. Queries with no depth
+are ineligible. For three or more samples, queries with constant MAPQ
+are also ineligible.
 
-Merging and recruitment share the compatibility test
-$D(X,Y)\\le1$ and $M_X\\cap M_Y=\\varnothing$. The radius is mathematically
-equivalent to $(s_A+s_U)/2\\ge\\tau$. Both paths use the original mean of
-the two normalized distances for the floating-point comparison. Search
-all observed centres before testing the chosen core. A tie or a marker
-conflict leaves the query unassigned. All-zero dual profiles cannot
-establish a match. With at least three samples a constant MAPQ profile
-has zero rank similarity and cannot pass the joint radius even at $s_A=1$.
-
-Recruitment reads assembly-wide marker hits for long and short contigs,
-including released members. The parallel pass uses frozen core marker
-sets throughout, so two recruits may share a marker absent from the core.
-
-### Exact batched search
-
-The search evaluates up to 32 centres together. The block width does
-not limit the search. The merge and recruitment radius includes equality.
-
-Recruitment visits centres in increasing ID order. Merging sorts the full
-distance and ID keys and processes joins sequentially. Each join rechecks
-the current roots because earlier joins can change both centres and markers.
+1. Search all observed cores. Require the same unique nearest core in
+   each channel. With one or two samples and no MAPQ signal in the query,
+   use the unique minimum of the joint distance instead.
+2. Test only that target. Require $D\le 1$ and disjoint marker groups.
+   With three or more samples a core with constant MAPQ still competes
+   in the search but cannot accept a recruit.
+3. Leave ties, disagreements and vetoed queries unassigned. Never retry a
+   different core. Use the assembly-wide marker hits of both long and
+   short contigs. Recruits do not change the frozen centres or marker
+   sets, so they can share a marker absent from the original core.
 
 ## PMH representation validation
 

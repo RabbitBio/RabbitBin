@@ -1,39 +1,180 @@
-// Exercise the private centre index without adding a production inspection API.
+// Exercise the same blocked searches and component updates as refinement.
 #include "src/marker/model.cpp"
-#include <random>
+#include <iostream>
 #include <stdexcept>
 
-int main() {
-  std::mt19937 rng(42);
-  for (int samples : {1, 2, 3, 17}) {
-    constexpr int count = 67;
-    std::vector<double> factors(samples, .25);
-    rb_marker::DepthBlocks index(count, factors);
-    std::vector<std::vector<float>> rows(count, std::vector<float>(2 * samples));
-    for (int i = 0; i < count; ++i) {
-      std::vector<float> raw(2 * samples);
-      for (auto &x : raw) x = (rng() % 13) * .25f;
-      if (i % 9 == 0) std::fill(raw.begin() + samples, raw.end(), 0.f);
-      rb_coverage::project(raw.data(), rows[i].data(), samples);
-      if (i % 11 != 0) index.set(i, rows[i].data());
-    }
-    for (const auto &query : rows) {
-      std::vector<int> expected, actual;
-      int visits = 0;
-      for (int start = 0; start < count; start += index.width) {
-        index.visit<true>(query.data(), start, std::numeric_limits<float>::infinity(),
-                          [&](int i, float d, float a, float u) {
-          const auto sim = rb_coverage::compare(query.data(), rows[i].data(), factors);
-          if (i % 11 == 0 || a != rb_coverage::distance(sim.absolute) ||
-              u != rb_coverage::distance(sim.relative) || d != sim.joint_distance())
-            throw std::runtime_error("centre block disagrees with scalar channel distances");
-          if (d <= 1.f) expected.push_back(i);
-          ++visits;
-        });
-        index.visit(query.data(), start, 1.f, [&](int i, float) { actual.push_back(i); });
+using namespace std;
+using namespace rb_marker;
+
+namespace {
+int checks = 0;
+void expect(bool value, const char *name) {
+  if (!value) throw runtime_error(name);
+  ++checks;
+}
+
+void batch_reference() {
+  for (int m : {1, 2, 3, 4, 17, 23}) {
+    vector<float> weights(2 * m);
+    for (int j = 0; j < 2 * m; ++j) weights[j] = float(1 + 19 * j % 7) / 7;
+    for (int n : {0, 1, 31, 32, 33, 64, 65, 97}) {
+      DepthBlocks table(n, weights);
+      vector<vector<float>> y(n, vector<float>(2 * m));
+      for (int i = 0; i < n; ++i) {
+        if (i % 23 != 14)
+          for (int j = 0; j < 2 * m; ++j) y[i][j] = float((13 * i + 23 * j + i * j) % 17) / 4;
+        table.set(i, y[i].data());
       }
-      if (visits != 60 || expected != actual)
-        throw std::runtime_error("centre mask or inclusive radius changed the candidates");
+      for (int q = 0; q < 8; ++q) {
+        vector<float> x(2 * m);
+        for (int j = 0; j < 2 * m; ++j) x[j] = .25f * ((q * 9 + j * 7) % 11);
+        vector<int> good, want, all;
+        for (int k = 0; k < n; k += DepthBlocks::width) {
+          table.visit(x.data(), k, 1, [&](int j, float d) {
+            expect(d == rb_marker::depth_distance(x.data(), y[j].data(), weights), "radius");
+            good.push_back(j);
+          });
+          table.visit<true>(x.data(), k, numeric_limits<float>::infinity(),
+                            [&](int j, float d, float a, float b) {
+                              float u = 0, v = 0, joint = 0;
+                              for (int r = 0; r < 2 * m; ++r) {
+                                float diff = x[r] - y[j][r];
+                                float t = (diff * diff) * weights[r];
+                                (r < m ? u : v) += t;
+                                joint += t;
+                              }
+                              expect(a == u / m && b == v / m && d == joint / (2 * m), "channels");
+                              all.push_back(j);
+                            });
+        }
+        vector<int> seen;
+        for (int i = 0; i < n; ++i)
+          if (observed(y[i].data(), 2 * m)) {
+            if (mapq_informative(y[i].data(), 2 * m) &&
+                rb_marker::depth_distance(x.data(), y[i].data(), weights) <= 1)
+              want.push_back(i);
+            seen.push_back(i);
+          }
+        expect(good == want && all == seen, "mask, tail or traversal");
+      }
     }
   }
+}
+
+void verify_rules() {
+  vector<float> w{1, 1};
+  MarkerSet a, b;
+  expect(compatible(1, a, b) && !compatible(nextafterf(1, 2), a, b), "radius boundary");
+  a.set(1);
+  b.set(1);
+  expect(!compatible(0, a, b), "marker intersection");
+  b.reset();
+  b.set(2);
+  vector<Bin> bins{{1, a, {1, 1}}, {3, b, {2, 2}}, {1, b, {2, 2}}, {1, {}, {3, 3}}};
+  Labels parent{0, 1, 2, 3};
+  expect(try_join(bins, parent, 0, 1, w), "admit equal radius");
+  expect(bins[0].bp == 4 && bins[0].mean[0] == 1.75f && bins[0].markers.count() == 2,
+         "weighted centre and union");
+  expect(!try_join(bins, parent, 1, 2, w), "current marker veto");
+  expect(!try_join(bins, parent, 1, 3, w), "current distance veto");
+  expect(!try_join(bins, parent, 1, 0, w), "same component");
+  vector<float> a0{1, 1}, a1{2, 2};
+  DepthBlocks frozen(2, w);
+  frozen.set(0, a0.data());
+  frozen.set(1, a1.data());
+  DepthFeatures q;
+  q.d = 2;
+  q.x = {1, 1, 1, 2, 1.5f, 1, 0, 0, 1, 0, 1, 1, 1, 1, 2, 2, 3, 3, 5, 5};
+  q.lengths.assign(10, 1000);
+  vector<MarkerSet> marks(10);
+  marks[0].set(1);
+  marks[5].set(7);
+  marks[6].set(7);
+  const vector<MarkerSet> cores{a, b};
+  for (int n : {1, 4}) {
+    Labels y(10, -1);
+    recruit(q, y, frozen, n, marks, cores);
+    expect(y == Labels{-1, -1, -1, -1, 0, 0, 0, 1, 1, -1},
+           "ties, target veto without fallback, frozen markers, empty and threshold");
+  }
+}
+
+void check_dispersion() {
+  DepthFeatures q;
+  q.d = 2;
+  vector<MarkerSet> marks(5);
+  marks[0].set(1);
+  // Closed form. Two high-contrast members in the first bin and three
+  // identical members in the second. The mean of the two within-bin
+  // dispersions is (2 + 0) / 2 = 1, so both weights are 1/2.
+  q.x = {1, 1, 3, 3, 10, 10, 10, 10, 10, 10};
+  q.lengths.assign(5, 2500);
+  q.names.nlong = 5;
+  vector<float> weights;
+  Labels ids(5, -1);
+  fit_bins(q, {{0, 1}, {2, 3, 4}}, ids, 1, marks, {}, weights);
+  expect(weights.size() == 2 && weights[0] == weights[1] && weights[0] == 0.5f,
+         "dispersion estimate");
+  // Only one informative Fisher group. Both channels vary equally.
+  marks[1].set(1);
+  auto units = fit_bins(q, {{0, 1}}, ids, 1, marks, {}, weights);
+  expect(units.size() == 1, "single Fisher group edge case");
+  const vector<size_t> members{0, 1};
+  q.d = 6;
+  q.x = {0, 0, 0, 2, 2, 2, 4, 4, 4, 2, 2, 2};
+  const vector<float> mean(6, 2), metric(6, 1);
+  expect(!should_split(q, members, mean, false, metric) &&
+             should_split(q, members, mean, true, metric),
+         "marker support");
+  q.x = {0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4};
+  expect(should_split(q, members, mean, false, metric), "two-channel support");
+  q.x = vector<float>(12, 2);
+  expect(!should_split(q, members, mean, true, metric), "constant group");
+  expect(!should_split(q, {0}, mean, true, metric), "singleton");
+}
+
+void verify_mapq() {
+  const vector<float> metric(6, 1.f);
+  const float a[] = {1, 1, 1, 0, 0, 0};
+  const float b[] = {1, 1, 1, 1, 1, 1};
+  const float c[] = {2, 2, 2, 1, 1, 2};
+  expect(!mapq_informative(a, 6) && !mapq_informative(b, 6) && mapq_informative(c, 6), "flat MAPQ");
+  expect(mapq_informative(a, 4) && mapq_informative(b, 2), "small profiles");
+  vector<Bin> bins{{5000, {}, vector<float>(b, b + 6)}, {5000, {}, vector<float>(c, c + 6)}};
+  Labels ids{0, 1};
+  vector<MarkerSet> masks;
+  auto table = merge_bins(bins, metric, ids, 5000, 4, masks);
+  expect(table.size() == 2 && !table.accepts(0) && table.accepts(1), "retain constant core");
+  DepthFeatures m;
+  m.d = 6;
+  m.x = {1, 1, 1, 1, 1, 1.1f, 2, 2, 2, 1, 1, 1, 2, 2, 2, 1, 1, 2, 1, 1, 1, 1, 1, 2};
+  Labels y(4, -1);
+  recruit(m, y, table, 4, vector<MarkerSet>(4), masks);
+  expect(y == Labels{-1, -1, 1, -1}, "no fallback and constant core competes on absolute depth");
+}
+// An equal minimum in the tail block vetoes a match in the first block.
+void cross_block_tie() {
+  const vector<float> weights{1, 1};
+  const int n = DepthBlocks::width + 1;
+  DepthBlocks cores(n, weights);
+  const float first[] = {1, 1}, last[] = {3, 3};
+  cores.set(0, first);
+  cores.set(n - 1, last);
+  DepthFeatures query;
+  query.d = 2;
+  query.x = {2, 2, 1, 1, 3, 3};
+  query.lengths.assign(3, 1000);
+  Labels assigned(3, -1);
+  recruit(query, assigned, cores, 4, vector<MarkerSet>(3), vector<MarkerSet>(n));
+  expect(assigned == Labels{-1, 0, n - 1}, "cross-block tie or partial block");
+}
+} // namespace
+
+int main() {
+  cross_block_tie();
+  verify_mapq();
+  check_dispersion();
+  batch_reference();
+  verify_rules();
+  cout << "PASS " << checks << " checks\n";
 }

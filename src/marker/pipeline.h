@@ -33,6 +33,13 @@ struct Inputs {
   }
 };
 
+// Read-only view of the original contig graph, valid through refine().
+struct ContigEdges {
+  const uint32_t *from = nullptr, *to = nullptr;
+  const float *weight = nullptr;
+  size_t size = 0;
+};
+
 struct DepthFeatures;
 
 class Pipeline {
@@ -42,7 +49,7 @@ public:
   ~Pipeline();
   rb_tasks::InputPool &pool();
   const DepthFeatures &prepare(Inputs input);
-  Labels refine(SplitBins split);
+  Labels refine(SplitBins split, ContigEdges graph);
 private:
   struct State;
   std::unique_ptr<State> s;

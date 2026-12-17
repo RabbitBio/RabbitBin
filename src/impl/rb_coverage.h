@@ -11,8 +11,8 @@ namespace rb_coverage {
 // Neutral point of two equal-weight Fisher supports.
 inline constexpr double cutoff = 0.7153318629591614;
 
-// Keep means in the original feature space. Project the MAPQ half only
-// after forming a centre, and again whenever a join changes that centre.
+// Project the MAPQ half for graph screening and scoring. Post-clustering
+// uses the original coordinates kept in the depth matrix.
 inline void project(const float *row, float *out, int samples) {
   std::copy_n(row, 2 * samples, out);
   if (samples <= 2) return;
@@ -63,15 +63,8 @@ struct Ratios {
   double similarity() const { return count ? sum / count : 1.; }
 };
 
-inline float distance(double similarity) {
-  return float((1. - std::clamp(similarity, 0., 1.)) / (1. - cutoff));
-}
-
 struct Similarity {
   double absolute, relative;
-  float joint_distance() const {
-    return .5f * (distance(absolute) + distance(relative));
-  }
 };
 
 // The second half of each projected multi-sample row holds unit MAPQ ranks.
