@@ -12,13 +12,26 @@ namespace rb_coverage {
 // Neutral point of two equal-weight Fisher supports.
 inline constexpr double cutoff = 0.7153318629591614;
 
+// Ranks supply the trend for three or more samples. Otherwise retain
+// MAPQ depths for ratios and use PMH support after neighbour selection.
+inline constexpr bool uses_ranks(size_t samples) { return samples >= 3; }
+
+// Reject by depth before reading any PMH registers. With ranks there is
+// no adjustment: returning w directly preserves its original rounding.
+template<class PmhSimilarity>
+inline float fisher_weight(double w, size_t samples, PmhSimilarity pmh) {
+  if (!std::isfinite(w) || w < cutoff) return 0.f;
+  if (uses_ranks(samples)) return float(w);
+  return float(cutoff + pmh() * (w - cutoff));
+}
+
 // Project the MAPQ half for graph screening and scoring. Post-clustering
 // uses the original coordinates kept in the depth matrix.
 // Return the inverse rank norm. For at most 128 samples, twice each
 // centred rank (including a tied rank) fits exactly in a signed byte.
 inline double project(const float *row, float *out, int samples, int8_t *twice = nullptr) {
   std::copy_n(row, 2 * samples, out);
-  if (samples <= 2) return 0.;
+  if (!uses_ranks(samples)) return 0.;
   row += samples;
   out += samples;
   std::vector<int> order(samples);
@@ -87,7 +100,7 @@ inline Similarity compare(const float *x, const float *y, const std::vector<doub
   double sum = 0.;
   for (int j = 0; j < m; ++j) sum += absolute_term(x[j], y[j], factors[j]);
   const double absolute = absolute_similarity(sum, m);
-  if (m <= 2) {
+  if (!uses_ranks(m)) {
     Ratios ratios;
     for (int j = m; j < 2 * m; ++j) ratios.add(x[j], y[j]);
     return {absolute, ratios.similarity()};
@@ -98,7 +111,7 @@ inline Similarity compare(const float *x, const float *y, const std::vector<doub
 inline double edge_weight(const float *x, const float *y, const std::vector<double> &factors) {
   const auto sim = compare(x, y, factors);
   const int m = int(factors.size());
-  if (m >= 3) return std::min(sim.absolute, sim.relative);
+  if (uses_ranks(m)) return std::min(sim.absolute, sim.relative);
   int a = 0, u = 0;
   for (int j = 0; j < m; ++j) {
     a += x[j] > 0 || y[j] > 0;

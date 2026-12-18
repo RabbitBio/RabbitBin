@@ -108,9 +108,6 @@ static std::string g_audit_graph_out;
 // Independent input samples, before BAM dual-depth or auxiliary columns are
 // appended. The ordinary coverage block occupies the first of these columns.
 static size_t g_coverage_samples = 0;
-static inline bool low_sample_coverage() {
-  return g_coverage_samples > 0 && g_coverage_samples <= 2;
-}
 // Contig-specific enrichment of canonical 4-mers feeds ProbMinHash4.
 static constexpr int g_pmh_k = 4;
 static uint32_t g_pmh_m    = 0;           // = sketch_size (registers)
@@ -229,12 +226,6 @@ static void rb_apply_edge_weight_schedule() {
     }
   }
   omp_set_schedule(kind, chunk);
-}
-
-static inline StoredDistance rb_apply_depth_weight(double w) {
-  if (num_depth_samples > 0 &&
-      (!std::isfinite(w) || w < (double)min_edge_weight)) return 0.0f;
-  return (StoredDistance)w;
 }
 
 #ifdef RB_TEST_HOOKS
@@ -393,22 +384,6 @@ static inline double pmh_match_frac(const uint32_t *__restrict__ a,
                                              : (double)cnt / (double)m;
 }
 
-static inline double pmh_sim_rows(const uint32_t *__restrict__ a,
-                                  const uint32_t *__restrict__ b, uint32_t m) {
-  // count→fraction via precomputed 1/m (no division in the hot loop).
-  double j = (double)pmh_match_count(a, b, m) * g_inv_pmh_m;
-  // Baseline correction: stretch [b0, 1] → [0, 1] so composition differences
-  // regain dynamic range (analogous to b-bit MinHash's (p-2^-b)/(1-2^-b)).
-  // Multiply by precomputed 1/(1-b0) instead of dividing.
-  if (g_pmh_baseline > 0.0 && g_pmh_baseline < 1.0) {
-    j = (j - g_pmh_baseline) * g_inv_one_minus_b0;
-    if (j < 0.0) j = 0.0;
-  }
-  // Clamp into (0, 1): downstream label propagation evaluates LOG(1 - sim).
-  if (j > 1.0 - 1e-6) j = 1.0 - 1e-6;
-  return j;
-}
-
 // Estimate the chance-collision baseline b0 = median raw winner-match over
 // random (mostly unrelated) contig pairs.  With ~10^3 genomes the chance two
 // random contigs share a genome is <1%, so the median is firmly the unrelated
@@ -452,7 +427,7 @@ static inline double graph_sim(size_t i, size_t j) {
   }
   const uint32_t *a = g_win_flat.data() + (size_t)i * g_pmh_m;
   const uint32_t *b = g_win_flat.data() + (size_t)j * g_pmh_m;
-  return pmh_sim_rows(a, b, g_pmh_m);
+  return pmh_sv_from_count(pmh_match_count(a, b, g_pmh_m));
 }
 
 // Each call starts a new contig, so no 4-mer crosses a sequence boundary.
@@ -1926,6 +1901,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
   // Marker tasks share the input pool with the single BAM scan and FASTA reader.
   g_coverage_samples = fuse_bams.size();
+  const bool rank_mapq = rb_coverage::uses_ranks(g_coverage_samples);
   g_dual_q = fuse_dual_depth;
   num_depth_samples = 2 * g_coverage_samples;
   {
@@ -2094,7 +2070,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       const int pmh_k_mmap = g_pmh_k;
       const uint32_t pmh_m_mmap = sketch_size;
       // One or two samples need sequence views to pool the Fisher and core sketches.
-      const bool no_store_seqs_mmap = labels_only_mmap && !low_sample_coverage();
+      const bool no_store_seqs_mmap = labels_only_mmap && rank_mapq;
       if (labels_only_mmap) onlyLabel = true;
 
       // FASTA parsing uses the requested thread count, including while fused
@@ -2311,7 +2287,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         return stream_pmh && noBinOut && !outUnbinned &&
                !g_mge_scan;
       }();
-      const bool no_store_seqs = labels_only && !low_sample_coverage();
+      const bool no_store_seqs = labels_only && rank_mapq;
       if (labels_only) onlyLabel = true;
       const uint32_t s_pmh_m = sketch_size;
       const int s_pmh_k = g_pmh_k;
@@ -2665,12 +2641,12 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
   // ── Build composition sketches ────────────────────────────────────────
   verbose_message("Building composition sketches%s. nobs=%zd k=%d m=%d\n",
-                  (g_coverage_samples >= 3 ? " + MAPQ screening" : ""),
+                  (rank_mapq ? " + MAPQ screening" : ""),
                   nobs, g_pmh_k, sketch_size);
 
   verbose_message("Edge weighting: S=%zu; %s; coverage columns=%zu; "
                     "PMH selects candidate neighbours\n", g_coverage_samples,
-                    low_sample_coverage() ? "PMH-weighted absolute depth + MAPQ ratios" :
+                    !rank_mapq ? "PMH-weighted absolute depth + MAPQ ratios" :
                                             "absolute depth + MAPQ ranks",
                     num_depth_samples);
   {
@@ -2775,7 +2751,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     const float *rows = depth.x.data();
     {
       rb_coverage::PackedRanks ranks(nobs, g_coverage_samples);
-      if (g_coverage_samples >= 3) {
+      if (rank_mapq) {
         projected.resize(nobs * depth.d);
 #pragma omp parallel for schedule(dynamic, 64)
         for (size_t i = 0; i < nobs; ++i)
@@ -2790,7 +2766,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       if (!g_win16.empty()) std::vector<uint16_t>().swap(g_win16);
       if (!g_win_flat.empty()) std::vector<uint32_t>().swap(g_win_flat);
     };
-    if (!low_sample_coverage()) release_winners();
+    if (rank_mapq) release_winners();
     if (!g_gfa_file.empty()) inject_gfa_edges(g);
 
     // Score the shared graph once at the Fisher neutral threshold.
@@ -2811,14 +2787,9 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         }
         const double w = rb_coverage::edge_weight(rows + i * depth.d, rows + j * depth.d,
                                                    depth.factors);
-        // Test the original depth threshold first. Use full precision here,
-        // since the candidate heap stores rounded float similarities.
-        if (low_sample_coverage() && w >= min_edge_weight) {
-          const double p = graph_sim(i, j);
-          g.edgeScore[e] = StoredDistance(min_edge_weight + p * (w - min_edge_weight));
-        } else {
-          g.edgeScore[e] = rb_apply_depth_weight(w);
-        }
+        // Graph PMH uses the full score, not the rounded top-N heap key.
+        g.edgeScore[e] = rb_coverage::fisher_weight(w, g_coverage_samples,
+                                                   [&] { return graph_sim(i, j); });
       }
 #ifdef RB_TEST_HOOKS
       dump_coverage_edge_scores(g, rows, depth.factors);
@@ -2826,7 +2797,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     }
 
 
-    if (low_sample_coverage()) release_winners();
+    if (!rank_mapq) release_winners();
     if (!g_audit_graph_gold.empty()) {
       const std::string report = g_audit_graph_out.empty()
                                      ? outFile + ".graph_audit.tsv"
@@ -2904,9 +2875,9 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
     promote_singleton_bins(cls, 1);
     const rb_marker::Pmh pmh{pooled_pmh, g_pmh_baseline};
-    if (low_sample_coverage() && (seqs.size() != nobs || small_seqs.size() != nobs1))
+    if (!rank_mapq && (seqs.size() != nobs || small_seqs.size() != nobs1))
       throw std::runtime_error("missing contig sequences for pooled sketches");
-    auto labels = marker.refine(rb_take_fisher_bins(cls), low_sample_coverage() ? &pmh : nullptr);
+    auto labels = marker.refine(rb_take_fisher_bins(cls), rank_mapq ? nullptr : &pmh);
     rb_assign_bins(cls, labels);
     if (g_emit_confidence) {
       // Final IDs differ from the original propagation labels.

@@ -11,6 +11,7 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
                                   const rb_coverage::PackedRanks &ranks) {
 
   // Per-contig neighbor heap (min-heap of size ≤ maxEdges; top = weakest kept).
+  const bool rank_mapq = rb_coverage::uses_ranks(g_coverage_samples);
   const bool win16 = (g_win_bits == 16);
   const bool comp_ee = g_pmh_m >= 16 &&
                        (!g_win8.empty() || (win16 ? !g_win16.empty() : !g_win_flat.empty())) &&
@@ -227,7 +228,7 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
     // A cache-sized square can leave the dense triangle with fewer
     // tasks than workers. Cap its side using the same tile budget as
     // the height below: b blocks per axis give b*(b+1)/2 tasks.
-    if (low_sample_coverage() && !getenv("RABBIT_TILE") && !getenv("RABBIT_JTILE")) {
+    if (!rank_mapq && !getenv("RABBIT_TILE") && !getenv("RABBIT_JTILE")) {
       const size_t blocks_per_axis = size_t(std::ceil(std::sqrt(2.0 * want_tiles)));
       const size_t side = (nobs + blocks_per_axis - 1) / blocks_per_axis;
       J_TILE = std::min(J_TILE, std::max<size_t>(10, side));
@@ -254,7 +255,7 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
     // Traverse diagonals on dense graphs so concurrent tiles do not
     // all contend for the same first rows. Screening makes updates
     // sparse for larger sample counts, where row reuse is preferable.
-    if (low_sample_coverage()) {
+    if (!rank_mapq) {
       for (size_t offset = 0; offset < nj_tiles; ++offset) {
         for (size_t ii = 0; ii < nobs; ii += I_TILE) {
           const size_t jj = ((ii + 1) / J_TILE + offset) * J_TILE;
@@ -422,7 +423,7 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
     const size_t j_stop = std::min(jj + J_TILE, nobs);
     // MAPQ eligibility is independent of PMH and of the (monotone)
     // top-N heap thresholds. Test it once before reading winner bytes.
-    if (g_coverage_samples >= 3) {
+    if (rank_mapq) {
       ranks.visit(profiles, ii, std::min(i_stop, j_stop - 1), jj, j_stop, process_pair);
     } else {
       for (size_t i = ii; i < i_stop; ++i)
@@ -434,7 +435,7 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
   };
   pool.submit(rb_tasks::InputPool::graph, tilepairs.size(), pass).get();
 
-  if (low_sample_coverage() && !packed.empty()) {
+  if (!rank_mapq && !packed.empty()) {
     g_win8 = std::move(packed);
     g_win_bits = 8;
   } else {

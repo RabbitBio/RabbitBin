@@ -8,10 +8,17 @@ static void dump_coverage_edge_scores(const Graph &g, const float *rows,
   const char *path = rb_getenv("RB_PAIR_DUMP");
   if (!path || !*path) return;
   const double tau = rb_coverage::cutoff;
-  if (rb_apply_depth_weight(std::nextafter(tau, 0.)) != 0.f ||
-      rb_apply_depth_weight(tau) != StoredDistance(tau) ||
-      rb_apply_depth_weight(std::nextafter(tau, 1.)) == 0.f)
-    throw std::runtime_error("Fisher edge threshold must include equality at double precision");
+  for (size_t m : {1u, 2u, 3u, 23u}) {
+    int calls = 0;
+    auto score = [&](double w) {
+      return rb_coverage::fisher_weight(w, m, [&] { ++calls; return .25; });
+    };
+    if (score(std::nextafter(tau, 0.)) != 0.f || score(NAN) != 0.f || calls ||
+        score(tau) != StoredDistance(tau) || score(std::nextafter(tau, 1.)) == 0.f ||
+        score(.9) != StoredDistance(m < 3 ? tau + .25 * (.9 - tau) : .9) ||
+        calls != (m < 3 ? 3 : 0))
+      throw std::runtime_error("Fisher cutoff, composition weighting or lazy PMH lookup");
+  }
   FILE *f = fopen(path, "w");
   if (!f) {
     cerr << "[Warn] RB_PAIR_DUMP: cannot open " << path << "\n";

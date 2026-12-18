@@ -1,4 +1,5 @@
 #include "model.h"
+#include "../impl/rb_coverage.h"
 #include "../phmap.h"
 #include <algorithm>
 #include <cmath>
@@ -26,8 +27,9 @@ DepthFeatures prepare_depth(Inputs in, rb_tasks::InputPool &pool) {
   m.factors = std::move(in.factors);
   m.lengths = std::move(in.lengths);
   m.x.resize(n * d);
+  const bool rank_mapq = rb_coverage::uses_ranks(samples);
   double prior = 0.;
-  if (samples >= 3) {
+  if (rank_mapq) {
     for (size_t i = 0; i < nlong; ++i)
       for (size_t j = samples; j < d; ++j)
         prior += in.depth_row(i)[j];
@@ -46,7 +48,7 @@ DepthFeatures prepare_depth(Inputs in, rb_tasks::InputPool &pool) {
       out[j] = sqrt(a);
       total += u;
     }
-    if (samples <= 2) std::copy(row + samples, row + d, out + samples);
+    if (!rank_mapq) std::copy(row + samples, row + d, out + samples);
     else if (total > 0.)
       for (size_t j = samples; j < d; ++j) out[j] = sqrt(row[j] / total);
   });

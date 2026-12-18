@@ -183,7 +183,7 @@ class PackedRanks {
 public:
   PackedRanks(size_t n, size_t m) : samples(m), words((m + 3) / 4) {
 #if defined(RB_GRAPH_DISPATCH) || defined(__AVX512VNNI__)
-    if (m < 3 || m > 128 || !n) return;
+    if (!uses_ranks(m) || m > 128 || !n) return;
 #ifdef RB_GRAPH_DISPATCH
     if (!__builtin_cpu_supports("avx512f") || !__builtin_cpu_supports("avx512vnni")) return;
 #endif
