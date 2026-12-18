@@ -14,12 +14,12 @@ inline constexpr double cutoff = 0.7153318629591614;
 
 // Ranks supply the trend for three or more samples. Otherwise retain
 // MAPQ depths for ratios and use PMH support after neighbour selection.
-inline constexpr bool uses_ranks(size_t samples) { return samples >= 3; }
+inline constexpr bool uses_ranks(std::size_t samples) { return samples >= 3; }
 
 // Reject by depth before reading any PMH registers. With ranks there is
 // no adjustment: returning w directly preserves its original rounding.
 template<class PmhSimilarity>
-inline float fisher_weight(double w, size_t samples, PmhSimilarity pmh) {
+inline float fisher_weight(double w, std::size_t samples, PmhSimilarity pmh) {
   if (!std::isfinite(w) || w < cutoff) return 0.f;
   if (uses_ranks(samples)) return float(w);
   return float(cutoff + pmh() * (w - cutoff));

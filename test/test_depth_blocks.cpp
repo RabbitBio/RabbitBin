@@ -191,6 +191,52 @@ void verify_pmh_ranking() {
   }
 }
 
+
+// Compare the two recruitment search domains with the same closest
+// all-read competitor outside the joint unit radius.
+void ranking_boundaries() {
+  const Pmh pmh{[](const vector<size_t> &) -> Pmh::Signature { return {1}; }, 0.};
+  const Ranking composition{&pmh, {{1}, {1}}};
+  const Ranking depth;
+  const vector<MarkerSet> marks(1), cores(2);
+  auto decide = [&](const Ranking &rank, const vector<float> &weights,
+                    vector<float> x, vector<float> a, vector<float> b) {
+    DepthFeatures m;
+    m.d = weights.size();
+    m.x = std::move(x);
+    m.lengths = {1000};
+    DepthBlocks index(2, weights);
+    index.set(0, a.data());
+    index.set(1, b.data());
+    Labels label(1, -1);
+    recruit(m, label, index, 1, marks, cores, rank);
+    return label[0];
+  };
+
+  expect(decide(composition, {1,1}, {1,1}, {1.25f,1}, {1,3}) == 0,
+         "PMH ranking searches within the joint radius");
+  expect(decide(composition, {1,1}, {1,0}, {1,1}, {0,0}) == 0,
+         "no MAPQ signal uses joint support");
+  expect(decide(composition, {1,1}, {1,1}, {2,2}, {0,0}) == -1,
+         "PMH score must be strictly positive");
+
+  const vector<float> w{1,1,1,64,64,64}, x{1,1,1,.125f,.25f,.375f}, empty(6);
+  expect(decide(depth, w, x, {1.25f,1,1,.125f,.25f,.375f}, {1,1,1,.625f,.25f,.375f}) == -1,
+         "a core outside the radius can veto the nearest-core consensus");
+  expect(decide(depth, w, x, {2,2,2,.25f,.375f,.5f}, empty) == 0,
+         "depth-only recruitment includes unit distance");
+  expect(decide(depth, w, x, {2.25f,2.25f,2.25f,.125f,.25f,.375f}, empty) == 0,
+         "depth-only ranking has no separate channel cutoff");
+
+  // On both channels this difference survives in d but disappears in 1-d.
+  auto close = x;
+  close[0] += 0x1p-14f;
+  close[3] += 0x1p-17f;
+  const float d = depth_distance(x.data(), close.data(), w);
+  expect(d > 0 && 1.f - d == 1.f && decide(depth, w, x, close, x) == 1,
+         "subtracting a small distance from one would create a false tie");
+}
+
 void verify_mapq() {
   const vector<float> metric(6, 1.f);
   const float a[] = {1, 1, 1, 0, 0, 0};
@@ -231,6 +277,7 @@ void cross_block_tie() {
 int main() {
   cross_block_tie();
   verify_mapq();
+  ranking_boundaries();
   verify_pmh_ranking();
   exclusive_recruitment();
   check_dispersion();

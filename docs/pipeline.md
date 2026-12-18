@@ -84,7 +84,9 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    $$w'=\tau+p(w-\tau).$$
 
    PMH scales the margin above the cutoff, leaving the retained edge set
-   unchanged. Optional GFA links keep their fixed weight.
+   unchanged. Compute the PMH support for this step in double precision.
+   The single-precision values in the neighbour heaps can round differently.
+   Optional GFA links keep their fixed weight.
 
    For **three or more samples**, store $\sqrt{U_j/(\lambda+\sum_t U_t)}$,
    where $\lambda$ is the mean MAPQ depth over large contigs and samples.
@@ -153,22 +155,40 @@ The implementation stores $1/(2v_j)$ and accumulates the joint sum in
 coordinate order over all $2m$ terms. The graph cutoff $\tau$ applies
 during graph construction. Refinement uses an inclusive unit radius.
 
-### Composition support for one or two samples
+### Common ranking for merging and recruitment
 
-For each Fisher cluster, pool canonical 4-mer counts and base counts
-across its contigs, without counting across sequence boundaries. Sketch
+For one or two samples, pool canonical 4-mer counts and base counts for
+each Fisher cluster without counting across contig boundaries. Sketch
 the pooled counts with the same background correction and register count
 as in graph construction. Repeat for the frozen cores after merging.
 Even for label-only output, these runs retain the sequence views for
 pooling. With three or more samples, refinement requires no sketches.
 
-For one or two samples, rank a candidate at distance $d$ by
+Let $P=p$ (the background-corrected PMH similarity) for one or two
+samples and $P=1$ otherwise. Depth supplies the margin, and $P$ scales
+it. On the graph the margin above the cutoff is $W-\tau$, for depth
+weight $W$. After the depth test, the Fisher weight can be written as
+$\tau+P(W-\tau)$. For three or more samples this is implemented as $W$
+directly, without reading PMH again.
 
-$$S(p,d)=p\max(0,1-d).$$
+For a refinement distance $d$, rank by decreasing support
 
-Use only strictly positive scores. If the background is one, there is
-no positive composition evidence. An empty register never contributes
-a match. Graph weighting and refinement use different distance scales.
+$$S(P,d)=P(1-d).$$
+
+Merging uses the joint distance. Recruitment compares the two channel
+distances separately when both are observed. The search domains differ.
+
+| Samples | Refinement ranking key (higher wins) | Recruitment search | Score requirement |
+|---|---|---|---|
+| One or two | $p(1-d)$ | Observed cores within $D\le 1$ | Strictly positive |
+| Three or more | $-d$ | All observed cores | No per-channel cutoff |
+
+With PMH, nonpositive scores cannot win, so clipping to zero is unnecessary.
+Empty registers never match, and a background of one gives no support in
+refinement. For depth alone the implementation drops the constant one from
+$1-d$ to avoid rounding distinct distances to a tie. In both modes, the
+final joint radius and marker veto still apply. The graph and refinement
+use different depth scales.
 
 ### Marker-constrained merging
 

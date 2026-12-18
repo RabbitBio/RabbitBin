@@ -25,7 +25,7 @@ namespace {
 constexpr float max_distance = 1.f;
 
 // Both searches maximize the same score. Only the composition-assisted
-// path needs pooled sketches, a positive floor and a pre-search radius.
+// path requires pooled sketches and a strictly positive score.
 struct Ranking {
   const Pmh *pmh = nullptr;
   vector<Pmh::Signature> rows;
@@ -52,12 +52,13 @@ struct Ranking {
   }
 
   float score(float p, float distance) const {
-    // For depth alone, dropping the constant 1 preserves close float
-    // distances that would otherwise round to the same value.
-    return pmh ? p * max(0.f, max_distance - distance) : -distance;
+    // Nonpositive PMH scores cannot win, so no clipping is needed.
+    // With depth alone, drop the constant 1 to avoid rounding distinct distances to a tie.
+    return pmh ? p * (max_distance - distance) : -distance;
   }
 
-  float floor() const { return pmh ? 0.f : -numeric_limits<float>::infinity(); }
+  float minimum_score() const { return pmh ? 0.f : -numeric_limits<float>::infinity(); }
+  // Depth-only recruitment applies the radius after both nearest-core votes.
   float search_radius() const { return pmh ? max_distance : numeric_limits<float>::infinity(); }
 };
 
@@ -279,7 +280,7 @@ vector<Edge> merge_edges(const vector<Bin> &bins, const vector<float> &weights, 
           if (j <= i || !markers_disjoint(bins[i].markers, bins[j].markers)) return;
           const float p = ranking.pmh ? ranking.similarity(ranking.rows[i], j) : 1.f;
           const float score = ranking.score(p, d);
-          if (score > ranking.floor()) rows[r].emplace_back(-score, i, j);
+          if (score > ranking.minimum_score()) rows[r].emplace_back(-score, i, j);
         });
       }
     }
@@ -350,7 +351,7 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
     if (!observed(x, m.d) || !mapq_informative(x, m.d)) return;
     const bool dual = observed(x + m.d / 2, m.d / 2);
     const bool bound_by_depth = dual && !ranking.pmh;
-    UniqueBest first{ranking.floor()}, mapped{ranking.floor()};
+    UniqueBest first{ranking.minimum_score()}, mapped{ranking.minimum_score()};
     float distance = numeric_limits<float>::infinity();
     Pmh::Signature query;
     for (int k = 0; k < centres.size(); k += DepthBlocks::width) {
@@ -401,8 +402,7 @@ Labels refine_partition(const DepthFeatures &m, FisherBins groups, size_t minimu
   Ranking ranking{pmh, {}};
   ranking.build(groups, threads);
   auto bins = fit_bins(m, std::move(groups), labels, threads, marks, weights);
-  const auto centres = merge_bins(std::move(bins), weights, labels, minimum, threads,
-                                  core_marks, ranking);
+  const auto centres = merge_bins(std::move(bins), weights, labels, minimum, threads, core_marks, ranking);
   if (pmh) {
     // The initial order is fixed during merging. Re-pool only the frozen cores.
     FisherBins cores(centres.size());

@@ -10,7 +10,6 @@
 static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const float *profiles,
                                   const rb_coverage::PackedRanks &ranks) {
 
-  // Per-contig neighbor heap (min-heap of size ≤ maxEdges; top = weakest kept).
   const bool rank_mapq = rb_coverage::uses_ranks(g_coverage_samples);
   const bool win16 = (g_win_bits == 16);
   const bool comp_ee = g_pmh_m >= 16 &&
@@ -76,6 +75,7 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
   // replace_top: a kept candidate on a FULL heap used to cost pop()+push()
   // (sift-down then sift-up); overwriting the root and sifting down once does
   // the same job.  Element set and pop order are unchanged (strict total order).
+  // Each row keeps at most maxEdges neighbours, weakest at the heap top.
   struct Heap {
     std::vector<Edge32> v;
     size_t size() const noexcept { return v.size(); }
