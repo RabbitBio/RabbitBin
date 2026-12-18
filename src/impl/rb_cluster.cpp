@@ -246,9 +246,17 @@ static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &la
       continue;
     }
     std::atomic<size_t> moved{0};
+    size_t serial = 0;
     constexpr size_t chunk = 256;
     for (size_t k = 1; k + 1 < offsets.size(); ++k) {
       const size_t last = offsets[k + 1];
+      // A single task cannot exploit the team. Execute that level
+      // inline after the preceding taskgroup has finished.
+      if (last - offsets[k] <= chunk) {
+        auto &scratch = scores[omp_get_thread_num()];
+        for (size_t i = offsets[k]; i < last; ++i) update(vertices[i], scratch, serial);
+        continue;
+      }
 #pragma omp taskgroup
       {
         for (size_t start = offsets[k]; start < last; start += chunk) {
@@ -263,7 +271,7 @@ static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &la
         }
       }
     }
-    changed = moved.load(std::memory_order_relaxed);
+    changed = serial + moved.load(std::memory_order_relaxed);
   }
 }
 

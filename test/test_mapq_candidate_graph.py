@@ -47,6 +47,36 @@ def check_graph(count):
 
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("RABBIT_", "RB_", "OMP_"))}
+    if count == 203:
+        # All pairs from the one-sample graph give an independent top-k
+        # oracle. Include exact ties, empty sketches and partial tiles.
+        def pairs(limit, threads):
+            prefix = work / f"dense-{limit}"
+            dump = prefix.with_suffix(".edges.tsv")
+            options = dict(env, RB_PAIR_DUMP=str(dump), RABBIT_ITILE="37", RABBIT_JTILE="17")
+            subprocess.run([binary, "bin", "--fasta", str(fasta), "--bam", str(bams[0]),
+                            "--output", str(prefix), "--seed", "42", "--threads", str(threads),
+                            "--max-edges", str(limit), "--min-bin-size", "20000",
+                            "--marker-cache-dir", str(work / "marker-cache")],
+                           env=options, check=True, timeout=120, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT)
+            with dump.open() as stream:
+                return {(int(r["name_i"][7:]), int(r["name_j"][7:])): r
+                        for r in csv.DictReader(stream, delimiter="\t")}
+
+        full = pairs(count, 1)
+        neighbours = [[] for _ in names]
+        for (i, j), row in full.items():
+            score = float(row["sComp"])
+            neighbours[i].append((-score, j))
+            neighbours[j].append((-score, i))
+        for limit in (1, 7, 43):
+            kept = [{j for _, j in sorted(row)[:limit]} for row in neighbours]
+            expected = {key: row for key, row in full.items()
+                        if key[1] in kept[key[0]] and key[0] in kept[key[1]]}
+            if not expected or pairs(limit, 4) != expected:
+                raise AssertionError(f"dense mutual top-{limit} changed edges or scores")
+
     outputs = []
     for threads in (1, 4):
         label = f"threads-{threads}"

@@ -143,34 +143,40 @@ class PackedRanks {
 #ifdef RB_GRAPH_DISPATCH
   __attribute__((target("avx512f,avx512vnni")))
 #endif
-  static RankMask screen4(const int32_t *x, const int32_t *y, size_t words,
-                          const float *sx, const float *sy) {
-    __m512i dot[4]{};
-    for (size_t k = 0; k < words; ++k) {
-      const __m512i b = _mm512_loadu_si512(y + 16 * k);
-      for (int r = 0; r < 4; ++r) {
-        // VNNI takes unsigned x and signed y. Adding 128 to each x
-        // contributes zero because the centred ranks in y sum to zero.
-        const auto a = _mm512_set1_epi32(x[r * words + k] ^ 0x80808080u);
-        dot[r] = _mm512_dpbusd_epi32(dot[r], a, b);
+  static void screen(const int32_t *x, const int32_t *tile, size_t words,
+                     const float *sx, const float *inv, size_t begin, size_t end, RankMask *masks) {
+    // Bias once per query row. Centred right ranks sum to zero, so the
+    // extra 128 cancels in every unsigned-by-signed VNNI dot product.
+    int32_t biased[4 * 32];
+    for (size_t k = 0; k < 4 * words; ++k) biased[k] = x[k] ^ 0x80808080u;
+    for (size_t col = begin; col < end; ++col) {
+      const auto *y = tile + col * 16 * words;
+      const auto *sy = inv + col * 16;
+      __m512i dot[4]{};
+      for (size_t k = 0; k < words; ++k) {
+        const __m512i b = _mm512_loadu_si512(y + 16 * k);
+        for (int r = 0; r < 4; ++r) {
+          const auto a = _mm512_set1_epi32(biased[r * words + k]);
+          dot[r] = _mm512_dpbusd_epi32(dot[r], a, b);
+        }
       }
+      // |dot| <= 128*127^2 < 2^24, exact as both int32 and float. With
+      // unit norms, rounding two scales and two products costs <= 4 unit
+      // roundoffs to first order. The original float ranks contribute <= 2
+      // more by Cauchy-Schwarz. Recheck a wider band (16 unit roundoffs).
+      constexpr double margin = 8 * std::numeric_limits<float>::epsilon();
+      const auto lower = _mm512_set1_ps(float(cutoff - margin));
+      const auto upper = _mm512_set1_ps(float(cutoff + margin));
+      const auto right = _mm512_loadu_ps(sy);
+      uint64_t pass = 0, sure = 0;
+      for (int r = 0; r < 4; ++r) {
+        const auto norm = _mm512_mul_ps(_mm512_set1_ps(sx[r]), right);
+        const auto v = _mm512_mul_ps(_mm512_cvtepi32_ps(dot[r]), norm);
+        pass |= uint64_t(_mm512_cmp_ps_mask(v, lower, _CMP_GE_OQ)) << (16 * r);
+        sure |= uint64_t(_mm512_cmp_ps_mask(v, upper, _CMP_GE_OQ)) << (16 * r);
+      }
+      masks[col] = {pass, pass ^ sure};
     }
-    // |dot| <= 128*127^2 < 2^24, exact as both int32 and float. With
-    // unit norms, rounding two scales and two products costs <= 4 unit
-    // roundoffs to first order. The original float ranks contribute <= 2
-    // more by Cauchy-Schwarz. Recheck a wider band (16 unit roundoffs).
-    constexpr double margin = 8 * std::numeric_limits<float>::epsilon();
-    const auto lower = _mm512_set1_ps(float(cutoff - margin));
-    const auto upper = _mm512_set1_ps(float(cutoff + margin));
-    const auto right = _mm512_loadu_ps(sy);
-    uint64_t pass = 0, sure = 0;
-    for (int r = 0; r < 4; ++r) {
-      const auto norm = _mm512_mul_ps(_mm512_set1_ps(sx[r]), right);
-      const auto v = _mm512_mul_ps(_mm512_cvtepi32_ps(dot[r]), norm);
-      pass |= uint64_t(_mm512_cmp_ps_mask(v, lower, _CMP_GE_OQ)) << (16 * r);
-      sure |= uint64_t(_mm512_cmp_ps_mask(v, upper, _CMP_GE_OQ)) << (16 * r);
-    }
-    return {pass, pass ^ sure};
   }
 #endif
 
@@ -211,12 +217,13 @@ public:
         for (size_t k = 0; k < words; ++k)
           tile[(col / 16 * words + k) * 16 + col % 16] = codes[j * words + k];
       }
+      std::vector<RankMask> masks(blocks);
       for (size_t i = first; i < end; i += 4) {
-        for (size_t b = (std::max(i + 1, left) - left) / 16; b < blocks; ++b) {
-          const auto mask = screen4(codes.data() + i * words, tile.data() + b * words * 16,
-                                    words, scale.data() + i, inv.data() + b * 16);
-          mask.visit(rows, samples, i, end, left + b * 16, right, emit);
-        }
+        const size_t begin = (std::max(i + 1, left) - left) / 16;
+        screen(codes.data() + i * words, tile.data(), words, scale.data() + i, inv.data(),
+               begin, blocks, masks.data());
+        for (size_t b = begin; b < blocks; ++b)
+          masks[b].visit(rows, samples, i, end, left + b * 16, right, emit);
       }
       return;
     }

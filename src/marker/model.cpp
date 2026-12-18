@@ -181,22 +181,40 @@ public:
 
   // Return complete distances in input order, retaining ties at the boundary.
   template<bool channels = false, class Visit>
-  void visit(const float *x, int start, float limit, Visit candidate) const {
+  void visit(const float *x, int start, float limit, Visit candidate,
+             float best_all = numeric_limits<float>::infinity(),
+             float best_mapped = numeric_limits<float>::infinity()) const {
     const auto *block = columns.data() + size_t(start / width) * d;
     Column sum{}, all{}, mapped{};
-    for (int j = 0; j < d; ++j) {
+    // The first half is the same prefix of the joint sum. Copy it
+    // once and continue in order to preserve joint-distance rounding.
+    for (int j = 0; j < d / 2; ++j) {
+#pragma omp simd
+      for (int b = 0; b < width; ++b)
+        sum[b] += contribution(x[j] - block[j][b], weights[j]);
+    }
+    if constexpr (channels) all = sum;
+    for (int j = d / 2; j < d; ++j) {
 #pragma omp simd
       for (int b = 0; b < width; ++b) {
         const float term = contribution(x[j] - block[j][b], weights[j]);
         sum[b] += term;
-        if constexpr (channels) (j < d/2 ? all : mapped)[b] += term;
+        if constexpr (channels) mapped[b] += term;
       }
     }
     uint32_t mask = 0;
 #pragma omp simd reduction(|:mask)
     for (int b = 0; b < width; ++b) {
       sum[b] /= d;
-      if (sum[b] <= limit) mask |= uint32_t(1) << b;
+      bool keep = sum[b] <= limit;
+      if constexpr (channels) {
+        all[b] /= d / 2;
+        mapped[b] /= d / 2;
+        // Retain ties in either channel. PMH ranking cannot use these
+        // distance bounds and leaves both at infinity.
+        keep &= (all[b] <= best_all) | (mapped[b] <= best_mapped);
+      }
+      if (keep) mask |= uint32_t(1) << b;
     }
     // Merging needs only eligible endpoints. Recruitment needs the
     // independent minima over all observed cores before applying a veto.
@@ -204,7 +222,7 @@ public:
     while (mask) {
       const int b = __builtin_ctz(mask);
       if (start + b < count) {
-        if constexpr (channels) candidate(start + b, sum[b], all[b] / (d/2), mapped[b] / (d/2));
+        if constexpr (channels) candidate(start + b, sum[b], all[b], mapped[b]);
         else candidate(start + b, sum[b]);
       }
       mask &= mask - 1;
@@ -339,7 +357,8 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
         first.add(b, score(dual ? a : joint));
         if (dual) mapped.add(b, score(u));
         if (first.id == b) distance = joint;
-      });
+      }, profiles || !dual ? numeric_limits<float>::infinity() : -first.best,
+         profiles || !dual ? numeric_limits<float>::infinity() : -mapped.best);
     }
     // Check marker conflicts only after choosing the unique target.
     if (first.id >= 0 && (!dual || first.id == mapped.id) && centres.accepts(first.id) &&

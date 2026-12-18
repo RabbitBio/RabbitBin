@@ -78,7 +78,6 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
   struct Heap {
     std::vector<Edge32> v;
     size_t size() const noexcept { return v.size(); }
-    bool empty() const noexcept { return v.empty(); }
     const Edge32 &top() const noexcept { return v.front(); }
     void push(const Edge32 &e, size_t limit) {
       if (v.size() == v.capacity()) {
@@ -95,10 +94,6 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
       // Before the first eviction all entries survive. Heapify once when
       // the row fills. Sparse mutual rows go straight to the final ID sort.
       if (v.size() == limit) std::make_heap(v.begin(), v.end(), CompareEdge32{});
-    }
-    void pop() {
-      std::pop_heap(v.begin(), v.end(), CompareEdge32{});
-      v.pop_back();
     }
     void replace_top(const Edge32 &e) {
       static const CompareEdge32 c{};
@@ -132,32 +127,21 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
   // is overkill: a relaxed test-and-test-and-set spinlock keeps the hot path in
   // user space.  Most candidates never reach here (rejected by the threshold
   // fast-path), so contention is brief.
-  // thresh holds the packed (similarity, neighbour id) key of the weakest kept
-  // edge (heap top). Packing both into one atomic lets the lock-free fast path
-  // reject a candidate iff it cannot beat the current top under the SAME total
-  // order as the heap — including the equal-similarity id tie-break — so the
-  // deterministic tie-break adds zero extra spinlock traffic vs the sv-only
-  // threshold. (The two-field sv/id alternative would need either an extra atomic
-  // read that can race, or letting every equal-sv candidate take the lock.)
-  // thresh_sv: similarity of the weakest kept edge (heap top) — a pure float for
-  // the cheap common-case reject (sv strictly below threshold), identical cost to
-  // the original sv-only test. thresh_key: the FULL packed (similarity, id) key of
-  // that same top, consulted only for the rare near-threshold candidates so the
-  // deterministic equal-similarity id tie-break is resolved lock-free too. Both
-  // are written together under the lock; both are monotonic so the relaxed reads
-  // never reject a true winner.
+  // The packed weakest key handles both score and tie-break in one
+  // relaxed load. Zero means that the heap has room for another offer.
   struct alignas(64) RowSync {
     // A successful update already owns this line. Keep the vector metadata
     // here as well so adjacent rows no longer share a mutable cache line.
     Heap heap;
-    std::atomic<float>    thresh_sv;
     std::atomic<uint64_t> thresh_key;
     std::atomic<uint8_t>  spin;
+
+    StoredDistance threshold() const {
+      return Edge32{thresh_key.load(std::memory_order_relaxed)}.sv();
+    }
   };
   std::vector<RowSync> rowsync(nobs);
   for (size_t r = 0; r < nobs; ++r) {
-    rowsync[r].thresh_sv.store(std::numeric_limits<float>::lowest(),
-                               std::memory_order_relaxed);
     rowsync[r].thresh_key.store(0, std::memory_order_relaxed);
     rowsync[r].spin.store(0, std::memory_order_relaxed);
   }
@@ -239,8 +223,16 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
   // tiled (many j-tiles), this rarely binds — a tall i-block is fine.  An explicit
   // RABBIT_ITILE bypasses the cap for experimentation.
   if (!i_tile_forced) {
+    const size_t want_tiles = size_t(numThreads) * 8;
+    // A cache-sized square can leave the dense triangle with fewer
+    // tasks than workers. Cap its side using the same tile budget as
+    // the height below: b blocks per axis give b*(b+1)/2 tasks.
+    if (low_sample_coverage() && !getenv("RABBIT_TILE") && !getenv("RABBIT_JTILE")) {
+      const size_t blocks_per_axis = size_t(std::ceil(std::sqrt(2.0 * want_tiles)));
+      const size_t side = (nobs + blocks_per_axis - 1) / blocks_per_axis;
+      J_TILE = std::min(J_TILE, std::max<size_t>(10, side));
+    }
     const size_t nj_tiles = (nobs + J_TILE - 1) / J_TILE;
-    const size_t want_tiles = (size_t)numThreads * 8;
     if (nj_tiles > 0) {
       size_t min_i_tiles = (want_tiles + nj_tiles - 1) / nj_tiles;
       if (min_i_tiles < 1) min_i_tiles = 1;
@@ -259,12 +251,22 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
     const size_t ni_tiles = (nobs + I_TILE - 1) / I_TILE;
     const size_t nj_tiles = (nobs + J_TILE - 1) / J_TILE;
     tilepairs.reserve(ni_tiles * nj_tiles);
-    for (size_t ii = 0; ii < nobs; ii += I_TILE)
-      for (size_t jj = 0; jj < nobs; jj += J_TILE) {
-        const size_t j_stop = std::min(jj + J_TILE, nobs);
-        if (j_stop <= ii + 1) continue;  // entirely below diagonal (no j>i)
-        tilepairs.emplace_back((uint32_t)ii, (uint32_t)jj);
+    // Traverse diagonals on dense graphs so concurrent tiles do not
+    // all contend for the same first rows. Screening makes updates
+    // sparse for larger sample counts, where row reuse is preferable.
+    if (low_sample_coverage()) {
+      for (size_t offset = 0; offset < nj_tiles; ++offset) {
+        for (size_t ii = 0; ii < nobs; ii += I_TILE) {
+          const size_t jj = ((ii + 1) / J_TILE + offset) * J_TILE;
+          if (jj >= nobs) break;
+          tilepairs.emplace_back(uint32_t(ii), uint32_t(jj));
+        }
       }
+    } else {
+      for (size_t ii = 0; ii < nobs; ii += I_TILE)
+        for (size_t jj = ((ii + 1) / J_TILE) * J_TILE; jj < nobs; jj += J_TILE)
+          tilepairs.emplace_back(uint32_t(ii), uint32_t(jj));
+    }
   }
 
   verbose_message(
@@ -317,7 +319,6 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
     // kept key only increases, so a stale relaxed load cannot reject a winner.
     static const CompareEdge32 cmp_edge{};
     auto store_thresh = [&](RowSync &rs, const Edge32 &top) {
-      rs.thresh_sv.store(top.sv(), std::memory_order_relaxed);
       rs.thresh_key.store(top.key, std::memory_order_relaxed);
     };
     auto acquire_row = [&](RowSync &rs) {
@@ -333,20 +334,8 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
         } while (rs.spin.exchange(1, std::memory_order_acquire));
       }
     };
-    // t_seen: a threshold value for row r read earlier by the caller.  Row
-    // thresholds only ever rise, so rejecting on a stale (lower) snapshot is
-    // exact and saves re-touching the contended rowsync line in the common
-    // case; the snapshot is refreshed only when the fast test does not reject.
-    auto update_row = [&](size_t r, size_t other, StoredDistance sv,
-                          float t_seen) {
+    auto update_row = [&](size_t r, size_t other, StoredDistance sv) {
       RowSync &rs = rowsync[r];
-      // Common case: similarity strictly below the kept threshold — rejected with
-      // one float compare, identical cost to the original sv-only fast path.
-      if (sv < t_seen || sv < rs.thresh_sv.load(std::memory_order_relaxed)) {
-        return;
-      }
-      // Near/at threshold (rare): resolve the deterministic equal-similarity
-      // smaller-id-wins tie-break lock-free via the packed key.
       const uint64_t ck = Edge32::pack(sv, (uint32_t)other);
       if (ck <= rs.thresh_key.load(std::memory_order_relaxed)) {
         return;
@@ -366,8 +355,6 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
 
     auto process_pair = [&](size_t i, size_t j) {
       StoredDistance sv;
-      float t_i = std::numeric_limits<float>::lowest();
-      float t_j = std::numeric_limits<float>::lowest();
       if (comp_ee) {
         // Partial winner match → exact upper bound on sv; prune if it cannot
         // beat either endpoint's heap threshold.  Result is bit-identical to
@@ -386,9 +373,8 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
           // after EE_P, then every EE_STEP registers.
           const uint16_t *aw = g_win16.data() + i * (size_t)g_pmh_m;
           const uint16_t *bw = g_win16.data() + j * (size_t)g_pmh_m;
-          const float ti = rowsync[i].thresh_sv.load(std::memory_order_relaxed);
-          const float tj = rowsync[j].thresh_sv.load(std::memory_order_relaxed);
-          t_i = ti; t_j = tj;
+          const float ti = rowsync[i].threshold();
+          const float tj = rowsync[j].threshold();
           const float tmin = ti < tj ? ti : tj;
           auto bound_below = [&](uint32_t c, uint32_t p) -> bool {
             return pmh_count_scores[c + (g_pmh_m - p)] < tmin;
@@ -412,9 +398,8 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
           const uint32_t *bw = g_win_flat.data() + j * (size_t)g_pmh_m;
           const uint32_t cP = pmh_match_count(aw, bw, EE_P);
           const StoredDistance up = pmh_count_scores[cP + (g_pmh_m - EE_P)];
-          const float ti = rowsync[i].thresh_sv.load(std::memory_order_relaxed);
-          const float tj = rowsync[j].thresh_sv.load(std::memory_order_relaxed);
-          t_i = ti; t_j = tj;
+          const float ti = rowsync[i].threshold();
+          const float tj = rowsync[j].threshold();
           if (up < (ti < tj ? ti : tj)) {
             return;  // exact: unkeepable
           }
@@ -427,10 +412,8 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
       // The emission pass discards non-positive edges. Such an edge
       // cannot displace any positive edge from either heap.
       if (sv <= 0.f) return;
-      if (sv < rowsync[i].thresh_sv.load(std::memory_order_relaxed) &&
-          sv < rowsync[j].thresh_sv.load(std::memory_order_relaxed)) return;
-      update_row(i, j, sv, t_i);
-      update_row(j, i, sv, t_j);
+      update_row(i, j, sv);
+      update_row(j, i, sv);
     };
 
     const size_t ii = tilepairs[p].first;
@@ -462,74 +445,44 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
   verbose_message("Starting Building Similarity Graph (Fusion D). "
                   "nobs=%zu maxEdges=%zu\n", nobs, maxEdges);
 
-  std::vector<GraphNodeId>    &from  = g.from;
-  std::vector<GraphNodeId>    &to    = g.to;
-  std::vector<StoredDistance> &sComp  = g.sComp;
-
-  {
-    // Mutual k-NN keeps an edge only if both
-    // j ∈ top-k(i) AND i ∈ top-k(j).
-    //
-    // Each heap already owns a contiguous array of all its neighbours. Filter
-    // and sort that array in place: popping every edge before sorting it again
-    // performed an unnecessary O(k log k) heap traversal plus a second buffer
-    // allocation and copy for every row. No heap operation is needed after the
-    // pair pass. Membership remains a binary search over ascending ids.
+  // Every pair was offered symmetrically with the same float score.
+  // A full row's final weakest key defines its entire top-k set among
+  // those offers, including ties. An unfilled row keeps every positive
+  // offer (threshold zero). Test the reverse key without probing heap j.
+  std::vector<size_t> offsets(nobs + 1);
 #pragma omp parallel for num_threads(numThreads) schedule(dynamic, 64)
-    for (size_t i = 0; i < nobs; ++i) {
-      std::vector<Edge32> &row = rowsync[i].heap.v;
-      row.erase(std::remove_if(row.begin(), row.end(),
-                               [](const Edge32 &e) { return !(e.sv() > 0.0f); }),
-                row.end());
-      std::sort(row.begin(), row.end(),
-                [](const Edge32 &a, const Edge32 &b) { return a.id() < b.id(); });
-    }
+  for (size_t i = 0; i < nobs; ++i) {
+    auto &row = rowsync[i].heap.v;
+    row.erase(std::remove_if(row.begin(), row.end(), [&](const Edge32 &edge) {
+      const auto j = edge.id();
+      if (j <= i) return true;
+      const auto weakest = rowsync[j].thresh_key.load(std::memory_order_relaxed);
+      return Edge32::pack(edge.sv(), uint32_t(i)) < weakest;
+    }), row.end());
+    std::sort(row.begin(), row.end(),
+              [](const Edge32 &a, const Edge32 &b) { return a.id() < b.id(); });
+    offsets[i + 1] = row.size();
+  }
 
-    // Parallel emit: keep (i,j) with i<j iff row j also contains i.
-    std::vector<std::vector<GraphNodeId>>    tl_from(numThreads);
-    std::vector<std::vector<GraphNodeId>>    tl_to(numThreads);
-    std::vector<std::vector<StoredDistance>> tl_sv(numThreads);
-#pragma omp parallel num_threads(numThreads)
-    {
-      const int tid = omp_get_thread_num();
-      auto &lf = tl_from[tid]; auto &lt = tl_to[tid]; auto &ls = tl_sv[tid];
-#pragma omp for schedule(dynamic, 64)
-      for (size_t i = 0; i < nobs; ++i) {
-        const std::vector<Edge32> &row = rowsync[i].heap.v;
-        for (const Edge32 &nj : row) {
-          const uint32_t j = nj.id();
-          if ((size_t)j <= i) continue;          // emit each undirected pair once
-          const std::vector<Edge32> &rj = rowsync[j].heap.v; // is i a neighbor of j?
-          auto it = std::lower_bound(
-              rj.begin(), rj.end(), (uint32_t)i,
-              [](const Edge32 &p, uint32_t v) { return p.id() < v; });
-          if (it != rj.end() && it->id() == (uint32_t)i) {
-            lf.push_back(i); lt.push_back((size_t)j); ls.push_back(nj.sv());
-          }
-        }
-      }
-    }
-
-    // Release the heaps before allocating the final edge arrays.
-    std::vector<RowSync>().swap(rowsync);
-    rb_release_scratch_pages();
-    // (3) Concatenate per-thread edge lists (deterministic thread order).
-    size_t total = 0;
-    for (size_t t = 0; t < numThreads; ++t) total += tl_from[t].size();
-    from.reserve(total); to.reserve(total); sComp.reserve(total);
-    for (size_t t = 0; t < numThreads; ++t) {
-      from.insert(from.end(), tl_from[t].begin(), tl_from[t].end());
-      to.insert(to.end(),     tl_to[t].begin(),   tl_to[t].end());
-      sComp.insert(sComp.end(), tl_sv[t].begin(),   tl_sv[t].end());
-      std::vector<GraphNodeId>().swap(tl_from[t]);
-      std::vector<GraphNodeId>().swap(tl_to[t]);
-      std::vector<StoredDistance>().swap(tl_sv[t]);
+  // Each row now owns a disjoint, deterministic slice of the output.
+  std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+  g.from.resize(offsets.back());
+  g.to.resize(offsets.back());
+  g.sComp.resize(offsets.back());
+#pragma omp parallel for num_threads(numThreads) schedule(static)
+  for (size_t i = 0; i < nobs; ++i) {
+    size_t out = offsets[i];
+    for (const auto &edge : rowsync[i].heap.v) {
+      g.from[out] = GraphNodeId(i);
+      g.to[out] = edge.id();
+      g.sComp[out++] = edge.sv();
     }
   }
+  std::vector<RowSync>().swap(rowsync);
+  rb_release_scratch_pages();
 
   verbose_message("Finished Building Similarity Graph (%zu edges) "
                   "[%.1fGb / %.1fGb]                         \n",
                   g.getEdgeCount(), getUsedPhysMem(),
                   getTotalPhysMem() / 1024 / 1024);
-  g.sComp.shrink_to_fit(); g.to.shrink_to_fit(); g.from.shrink_to_fit();
 }

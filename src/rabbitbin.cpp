@@ -2844,6 +2844,17 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     static constexpr StoredDistance SSCR_MAX = 1.0f - 1e-6f;
     g.requireCompactEdgeIds();
     g.incs.resize(nobs);
+    {
+      // Allocate each adjacency list once, before the serial ordered fill.
+      std::vector<GraphEdgeId> degree(nobs);
+      for (size_t e = 0; e < g.getEdgeCount(); ++e) {
+        if (g.edgeScore[e] <= 0) continue;
+        ++degree[g.from[e]];
+        ++degree[g.to[e]];
+      }
+#pragma omp parallel for schedule(static)
+      for (size_t v = 0; v < nobs; ++v) g.incs[v].reserve(degree[v]);
+    }
     for (size_t e = 0; e < g.getEdgeCount(); ++e) {
       if (g.edgeScore[e] > 0) {
         if (g.edgeScore[e] > SSCR_MAX) g.edgeScore[e] = SSCR_MAX;
@@ -2851,18 +2862,17 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         g.incs[g.to[e]].push_back((GraphEdgeId)e);
       }
     }
-    // Determinism: the parallel edge build concatenates per-thread lists in a
-    // non-reproducible order, so each node's incidence list (and hence the
-    // floating-point accumulation order + first-max tie-break inside the
-    // serial Gauss-Seidel label propagation) would vary run-to-run. Sorting
-    // each incidence list by the neighbouring node id pins a canonical order,
-    // making the converged labelling reproducible at a fixed seed/threads.
+    // Mutual edges are emitted in (i,j) order with i < j. For each
+    // vertex the lower neighbours arrive first, then the higher ones,
+    // both in ID order. Extra GFA links can break this ordering.
+    if (!g_gfa_file.empty()) {
 #pragma omp parallel for schedule(dynamic, 256)
-    for (size_t v = 0; v < nobs; ++v) {
-      auto &inc = g.incs[v];
-      std::sort(inc.begin(), inc.end(), [&](size_t e1, size_t e2) {
-        return g.getOtherNode(e1, v) < g.getOtherNode(e2, v);
-      });
+      for (size_t v = 0; v < nobs; ++v) {
+        auto &inc = g.incs[v];
+        std::sort(inc.begin(), inc.end(), [&](size_t e1, size_t e2) {
+          return g.getOtherNode(e1, v) < g.getOtherNode(e2, v);
+        });
+      }
     }
     // A node is "connected" iff it has ≥1 positive-weight incident edge, i.e.
     // its incidence list is non-empty — so we read that directly instead of

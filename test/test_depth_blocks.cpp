@@ -56,6 +56,20 @@ void batch_reference() {
             seen.push_back(i);
           }
         expect(good == want && all == seen, "mask, tail or traversal");
+        vector<int> bounded, reference;
+        // A tie or improvement in either channel must still be visited.
+        for (int j : seen) {
+          float a = 0, u = 0;
+          for (int r = 0; r < 2 * m; ++r) {
+            const float delta = x[r] - y[j][r];
+            (r < m ? a : u) += delta * delta * weights[r];
+          }
+          if (a / m <= 0.5f || u / m <= 1.f) reference.push_back(j);
+        }
+        for (int k = 0; k < n; k += DepthBlocks::width)
+          table.visit<true>(x.data(), k, numeric_limits<float>::infinity(),
+                            [&](int j, float, float, float) { bounded.push_back(j); }, 0.5f, 1.f);
+        expect(bounded == reference, "channel bounds removed a competitor");
       }
     }
   }
