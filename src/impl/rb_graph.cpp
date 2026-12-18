@@ -451,7 +451,12 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
   };
   pool.submit(rb_tasks::InputPool::graph, tilepairs.size(), pass).get();
 
-  std::vector<WinnerBlock>().swap(packed);
+  if (low_sample_coverage() && !packed.empty()) {
+    g_win8 = std::move(packed);
+    g_win_bits = 8;
+  } else {
+    std::vector<WinnerBlock>().swap(packed);
+  }
 
   // Emit positive-similarity top-k candidates; no absolute PMH cutoff.
   verbose_message("Starting Building Similarity Graph (Fusion D). "

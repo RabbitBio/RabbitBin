@@ -75,6 +75,8 @@ def check_edges(rows, samples, profiles):
             total = count + len(ratios)
             raw = (count * absolute + sum(ratios)) / total if total else 0.0
         weight = raw if raw >= DEFAULT_EDGE_CUTOFF else 0.0
+        if samples <= 2 and weight:
+            weight = DEFAULT_EDGE_CUTOFF + float(row["sComp"]) * (weight - DEFAULT_EDGE_CUTOFF)
         near(float(row["absolute"]), absolute, f"{key} absolute")
         near(float(row["relative"]), relative, f"{key} relative")
         near(float(row["raw"]), raw, f"{key} raw weight")

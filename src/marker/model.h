@@ -21,5 +21,5 @@ struct Bin {
 DepthFeatures prepare_depth(Inputs in, rb_tasks::InputPool &pool);
 std::vector<MarkerSet> marker_presence(const Names &names, const std::string &hits);
 Labels refine_partition(const DepthFeatures &m, FisherBins bins, size_t minimum, int threads,
-                        const std::vector<MarkerSet> &marks);
+                        const std::vector<MarkerSet> &marks, const Pmh *pmh = nullptr);
 } // namespace rb_marker

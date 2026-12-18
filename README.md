@@ -8,8 +8,10 @@ propagation, a contig can move only if its marker groups are absent from
 the target label. [Post-clustering](docs/pipeline.md#post-clustering)
 estimates a depth scale for each sample and channel from the intact Fisher
 clusters, merges compatible groups and recruits unassigned contigs into
-fixed cores. When both channels are observed, their unique nearest cores
-must agree. Merging and recruitment preserve marker exclusivity across
+fixed cores. With one or two samples, PMH similarity also weights graph
+edges and ranks merge and recruitment candidates. With three or more
+samples, depth alone determines these weights and rankings. Both observed
+channels must agree on a unique target. Merging and recruitment preserve marker exclusivity across
 contigs, including those recruited in the same pass.
 Binning works offline without Python or external `samtools`.
 

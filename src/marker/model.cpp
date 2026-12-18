@@ -23,6 +23,36 @@ void Bin::join(const Bin &other) {
 namespace {
 constexpr float max_distance = 1.f;
 
+struct Profiles {
+  const Pmh *pmh;
+  vector<Pmh::Signature> rows;
+
+  void build(const FisherBins &groups, int threads) {
+    rows.resize(groups.size());
+    rb_tasks::dynamic(groups.size(), threads, [&](size_t i) {
+      rows[i] = pmh->build(groups[i]);
+    });
+  }
+
+  float similarity(const Pmh::Signature &x, size_t j) const {
+    const auto &y = rows[j];
+    size_t matches = 0;
+#pragma omp simd reduction(+:matches)
+    for (size_t k = 0; k < x.size(); ++k)
+      matches += x[k] != 0 && x[k] == y[k];
+    const double b = pmh->baseline;
+    const double raw = double(matches) / x.size();
+    const double p = b < 1. ? clamp((raw - b) / (1. - b), 0., 1. - 1e-6) : 0.;
+    // Preserve the float dissimilarity rounding used to rank close ties.
+    return 1.f - float(1. - p);
+  }
+};
+
+// More similar pairs sort first. The multi-sample path orders by depth alone.
+float support(float p, float distance) {
+  return p * max(0.f, 1.f - distance);
+}
+
 bool compatible(float distance, const MarkerSet &a, const MarkerSet &b) {
   return distance <= max_distance && markers_disjoint(a, b);
 }
@@ -191,7 +221,7 @@ private:
 
 using Edge = tuple<float, int, int>;
 
-// The complete key (distance, left ID, right ID) is unique. Disjoint
+// The complete key (rank, left ID, right ID) is unique. Disjoint
 // key ranges can be sorted independently without changing the join order.
 void order_edges(Edge *begin, Edge *end, int workers) {
   if (workers <= 1 || end - begin <= 1) {
@@ -206,7 +236,8 @@ void order_edges(Edge *begin, Edge *end, int workers) {
 #pragma omp taskwait
 }
 
-vector<Edge> merge_edges(const vector<Bin> &bins, const vector<float> &weights, int threads) {
+vector<Edge> merge_edges(const vector<Bin> &bins, const vector<float> &weights, int threads,
+                         const Profiles *profiles) {
   const int n = bins.size();
   constexpr int width = DepthBlocks::width;
   DepthBlocks index(n, weights);
@@ -219,8 +250,13 @@ vector<Edge> merge_edges(const vector<Bin> &bins, const vector<float> &weights, 
         const auto *x = bins[i].mean.data();
         if (!index.accepts(i)) continue;
         index.visit(x, k, max_distance, [&](int j, float d) {
-          if (j > i && markers_disjoint(bins[i].markers, bins[j].markers))
-            rows[r].emplace_back(d, i, j);
+          if (j <= i || !markers_disjoint(bins[i].markers, bins[j].markers)) return;
+          float key = d;
+          if (profiles) {
+            key = -support(profiles->similarity(profiles->rows[i], j), d);
+            if (key >= 0.f) return;
+          }
+          rows[r].emplace_back(key, i, j);
         });
       }
     }
@@ -237,10 +273,11 @@ vector<Edge> merge_edges(const vector<Bin> &bins, const vector<float> &weights, 
 }
 
 DepthBlocks merge_bins(vector<Bin> bins, const vector<float> &weights, Labels &labels,
-                       size_t minimum, int threads, vector<MarkerSet> &core_marks) {
+                       size_t minimum, int threads, vector<MarkerSet> &core_marks,
+                       const Profiles *profiles = nullptr) {
   Labels parent(bins.size());
   iota(parent.begin(), parent.end(), 0);
-  for (auto [score, a, b] : merge_edges(bins, weights, threads))
+  for (auto [score, a, b] : merge_edges(bins, weights, threads, profiles))
     try_join(bins, parent, a, b, weights);
 
   // A small component releases its members for the single recruitment pass.
@@ -264,21 +301,22 @@ DepthBlocks merge_bins(vector<Bin> bins, const vector<float> &weights, Labels &l
   return centres;
 }
 
-struct Nearest {
-  float best = numeric_limits<float>::infinity();
+struct UniqueBest {
+  float best;
   int id = -1;
-  void add(int b, float dist) {
-    if (dist < best) {
-      best = dist;
+  void add(int b, float score) {
+    if (score > best) {
+      best = score;
       id = b;
-    } else if (dist == best) {
+    } else if (score == best) {
       id = -1;
     }
   }
 };
 
 void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres, int threads,
-             const vector<MarkerSet> &marks, vector<MarkerSet> core_marks) {
+             const vector<MarkerSet> &marks, vector<MarkerSet> core_marks,
+             const Profiles *profiles = nullptr) {
   if (centres.size() == 0) return;
   // First choose a unique target against the frozen centres. Only
   // candidates carrying markers need to compete with other recruits.
@@ -288,18 +326,22 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
     const auto *x = m.row(i);
     if (!observed(x, m.d) || !mapq_informative(x, m.d)) return;
     const bool dual = observed(x + m.d / 2, m.d / 2);
-    Nearest first, mapped;
+    const float limit = profiles ? max_distance : numeric_limits<float>::infinity();
+    const float floor = profiles ? 0.f : -numeric_limits<float>::infinity();
+    UniqueBest first{floor}, mapped{floor};
     float distance = numeric_limits<float>::infinity();
-    // A common unique minimum also minimizes the joint distance.
+    Pmh::Signature query;
     for (int k = 0; k < centres.size(); k += DepthBlocks::width) {
-      centres.visit<true>(x, k, numeric_limits<float>::infinity(),
-                          [&](int b, float joint, float a, float u) {
-        first.add(b, dual ? a : joint);
-        if (dual) mapped.add(b, u);
+      centres.visit<true>(x, k, limit, [&](int b, float joint, float a, float u) {
+        if (profiles && query.empty()) query = profiles->pmh->build({i});
+        const float p = profiles ? profiles->similarity(query, b) : 0.f;
+        auto score = [&](float d) { return profiles ? support(p, d) : -d; };
+        first.add(b, score(dual ? a : joint));
+        if (dual) mapped.add(b, score(u));
         if (first.id == b) distance = joint;
       });
     }
-    // All observed cores compete, even if they cannot accept a new link.
+    // Check marker conflicts only after choosing the unique target.
     if (first.id >= 0 && (!dual || first.id == mapped.id) && centres.accepts(first.id) &&
         compatible(distance, marks[i], core_marks[first.id])) {
       labels[i] = first.id;
@@ -326,7 +368,7 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
 } // namespace
 
 Labels refine_partition(const DepthFeatures &m, FisherBins groups, size_t minimum, int threads,
-                        const vector<MarkerSet> &marks) {
+                        const vector<MarkerSet> &marks, const Pmh *pmh) {
   Labels labels(m.lengths.size(), -1);
   if (groups.empty()) return labels;
   if (m.d <= 0 || m.factors.size() * 2 != size_t(m.d))
@@ -334,9 +376,19 @@ Labels refine_partition(const DepthFeatures &m, FisherBins groups, size_t minimu
   vector<float> weights;
   if (marks.size() != labels.size()) throw runtime_error("missing contig marker sets");
   vector<MarkerSet> core_marks;
+  Profiles profiles{pmh, {}};
+  if (pmh) profiles.build(groups, threads);
   auto bins = fit_bins(m, std::move(groups), labels, threads, marks, weights);
-  const auto centres = merge_bins(std::move(bins), weights, labels, minimum, threads, core_marks);
-  recruit(m, labels, centres, threads, marks, std::move(core_marks));
+  const auto centres = merge_bins(std::move(bins), weights, labels, minimum, threads,
+                                  core_marks, pmh ? &profiles : nullptr);
+  if (pmh) {
+    // The initial order is fixed during merging. Re-pool only the frozen cores.
+    FisherBins cores(centres.size());
+    for (size_t i = 0; i < labels.size(); ++i)
+      if (labels[i] >= 0) cores[labels[i]].push_back(i);
+    profiles.build(cores, threads);
+  }
+  recruit(m, labels, centres, threads, marks, std::move(core_marks), pmh ? &profiles : nullptr);
   return labels;
 }
 } // namespace rb_marker

@@ -58,7 +58,7 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    comparisons in double precision before PMH selection. Edge scoring always
    uses the original normalized ranks. The sample count limit for byte
    encoding places no restriction on the number of worker threads.
-3. **Coverage-only edge weighting.** For $m$ samples let $A$ and $U$ denote
+3. **Edge weighting.** For $m$ samples let $A$ and $U$ denote
    all-read and MAPQ-filtered depths. Let $a_j$ be the mean all-read depth
    among large contigs in sample $j$. Store $x_j=\sqrt{A_j}$ and use the
    same absolute similarity for every sample count.
@@ -73,6 +73,18 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    Average $s_A$ and $s_U$ weighted by the number of samples with a
    nonzero observation on either side in each channel. An edge with
    no observations has weight zero.
+
+   Let $w$ denote this depth score and $p$ the fraction of matching
+   nonempty PMH registers (matches divided by sketch width), corrected
+   for the median random-pair background $b_0$ on large contigs.
+   For $b_0<1$, use $p=\mathrm{clip}((\mathrm{matches}/k-b_0)/(1-b_0),0,1-10^{-6})$
+   with $k$ registers. Apply the depth cutoff first. For surviving pairs,
+   Fisher receives
+
+   $$w'=\tau+p(w-\tau).$$
+
+   PMH scales the margin above the cutoff, leaving the retained edge set
+   unchanged. Optional GFA links keep their fixed weight.
 
    For **three or more samples**, store $\sqrt{U_j/(\lambda+\sum_t U_t)}$,
    where $\lambda$ is the mean MAPQ depth over large contigs and samples.
@@ -141,6 +153,23 @@ The implementation stores $1/(2v_j)$ and accumulates the joint sum in
 coordinate order over all $2m$ terms. The graph cutoff $\tau$ applies
 during graph construction. Refinement uses an inclusive unit radius.
 
+### Composition support for one or two samples
+
+For each Fisher cluster, pool canonical 4-mer counts and base counts
+across its contigs, without counting across sequence boundaries. Sketch
+the pooled counts with the same background correction and register count
+as in graph construction. Repeat for the frozen cores after merging.
+Even for label-only output, these runs retain the sequence views for
+pooling. With three or more samples, refinement requires no sketches.
+
+For one or two samples, rank a candidate at distance $d$ by
+
+$$S(p,d)=p\max(0,1-d).$$
+
+Use only strictly positive scores. If the background is one, there is
+no positive composition evidence. An empty register never contributes
+a match. Graph weighting and refinement use different distance scales.
+
 ### Marker-constrained merging
 
 Pass intact Fisher clusters and isolated large contigs to the global merge.
@@ -152,11 +181,13 @@ roots before each join, since earlier joins can change either condition.
 
 Generate candidate pairs once over all observed
 eligible centres, including singletons. Keep pairs within the radius
-with disjoint marker sets. Process them in increasing distance order,
-breaking ties by the pair of component IDs. The blocked search evaluates
+with disjoint marker sets. With one or two samples, process positive
+$S(p,D)$ scores in descending order. With three or more, process distances
+in ascending order. Break ties by the pair of component IDs. The order
+stays fixed as roots change. The blocked search evaluates
 up to 32 centres at once and covers the full radius.
 
-### Marker-constrained nearest-centre recruitment
+### Marker-constrained recruitment
 
 Freeze all cores reaching the minimum output length (default 200,000 bp),
 including those with constant MAPQ. Short contigs and members of smaller
@@ -164,9 +195,11 @@ components enter one parallel recruitment pass. Queries with no depth
 are ineligible. For three or more samples, queries with constant MAPQ
 are also ineligible.
 
-1. Search all observed cores. Require the same unique nearest core in
-   each channel. With one or two samples and no MAPQ signal in the query,
-   use the unique minimum of the joint distance instead.
+1. With one or two samples, search observed cores within $D\le 1$.
+   Require the same unique positive maximum of $S(p,D_A)$ and $S(p,D_U)$.
+   For a query without MAPQ signal use the unique positive maximum of
+   $S(p,D)$ instead. With three or more samples, search all observed
+   cores and require the same unique minimum distance in both channels.
 2. Test only that target. Require $D\le 1$ and disjoint marker groups.
    With three or more samples a core with constant MAPQ still competes
    in the search but cannot accept a recruit.
@@ -175,7 +208,7 @@ are also ineligible.
    contig only if all its groups are still free in the target. Reserve all
    its groups together. This includes hits on both long and short contigs.
 
-Ties in the nearest-core search, channel disagreements and marker conflicts
+Ties in the core search, channel disagreements and marker conflicts
 leave the query unassigned. Recruitment never retries a different target.
 Core centres stay fixed throughout the pass.
 

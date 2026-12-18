@@ -145,6 +145,38 @@ void exclusive_recruitment() {
   }
 }
 
+void verify_pmh_ranking() {
+  const Pmh pmh{[](const vector<size_t> &ids) -> Pmh::Signature {
+    if (ids.front() == 2) return {0, 0, 0, 0};
+    return {1, 1, 1, 1};
+  }, .25};
+  const Profiles profiles{&pmh, {{1, 1, 2, 2}, {1, 1, 1, 1}}};
+  expect(profiles.similarity({0, 1, 3, 3}, 0) == 0.f, "background match");
+  expect(support(1.f, 1.f) == 0.f, "no support at radius boundary");
+  for (int samples : {1, 2}) {
+    const int d = 2 * samples;
+    vector<float> weights(d, 1.f), a(d, 1.f), b(d, 1.5f);
+    DepthBlocks centres(2, weights);
+    centres.set(0, a.data());
+    centres.set(1, b.data());
+    DepthFeatures query;
+    query.d = d;
+    query.x.assign(3 * d, 1.f);
+    Labels ids(3, -1);
+    vector<MarkerSet> marks(3), cores(2);
+    marks[1].set(3);
+    cores[1].set(3);
+    recruit(query, ids, centres, 2, marks, cores, &profiles);
+    expect(ids == Labels{1, -1, -1}, "PMH winner, marker veto without retry, empty sketch");
+
+    vector<Bin> bins{{1, {}, a}, {1, {}, a}, {1, {}, b}};
+    const Profiles initial{&pmh, {{1, 1, 1, 1}, {1, 1, 2, 2}, {1, 1, 1, 1}}};
+    auto edges = merge_edges(bins, weights, 2, &initial);
+    expect(edges.size() == 3 && get<1>(edges.front()) == 0 && get<2>(edges.front()) == 2,
+           "PMH ranks a stronger pair ahead of identical depths");
+  }
+}
+
 void verify_mapq() {
   const vector<float> metric(6, 1.f);
   const float a[] = {1, 1, 1, 0, 0, 0};
@@ -185,6 +217,7 @@ void cross_block_tie() {
 int main() {
   cross_block_tie();
   verify_mapq();
+  verify_pmh_ranking();
   exclusive_recruitment();
   check_dispersion();
   batch_reference();

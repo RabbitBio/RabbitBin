@@ -455,11 +455,9 @@ static inline double graph_sim(size_t i, size_t j) {
   return pmh_sim_rows(a, b, g_pmh_m);
 }
 
-// The canonical counts remain local to the original PMH construction.
+// Each call starts a new contig, so no 4-mer crosses a sequence boundary.
 static size_t collect_fourmers(const char *seq, size_t len, std::vector<uint64_t> &scratch,
                                uint64_t (&base_cnt)[4]) {
-  constexpr size_t NB = rabbit_pmh::words;
-  scratch.assign(NB, 0);
   size_t total = 0;
   int valid = 0;
   uint8_t word = 0;
@@ -473,22 +471,15 @@ static size_t collect_fourmers(const char *seq, size_t len, std::vector<uint64_t
   return total;
 }
 
-// Build a weighted ProbMinHash4 sketch for one contig and copy its
-// winner-identity array into out_winners[0..m). Canonical k-mer frequencies
-// are divided by their contig-specific background probabilities by default.
-// The resulting sketch represents the weighted small-k composition spectrum.
-// `scratch` is a caller
-// owned reusable buffer (avoids per-contig reallocation in the parallel loop).
-// out_winners32: folded 32-bit winners (for SIMD pmh_match_frac kernel)
 static const rabbit_pmh::Table *pmh_table(uint32_t m, uint64_t seed) {
   static const rabbit_pmh::Table unit(m, seed);
   return unit.width == m && unit.seed == seed ? &unit : nullptr;
 }
 
-static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
-                              uint64_t seed, uint32_t *out_winners32,
-                              std::vector<uint64_t> &scratch,
-                              uint8_t *out_codes = nullptr) {
+// Use the same background correction for individual contigs and pooled bins.
+static void sketch_fourmers(const std::vector<uint64_t> &scratch, const uint64_t (&base_cnt)[4],
+                             size_t total, int k, uint32_t m, uint64_t seed,
+                             uint32_t *out_winners32, uint8_t *out_codes) {
   // Thread-local pooled sketch: reuse one ProbMinHash4 per worker thread across
   // all contigs instead of constructing/destroying one per contig.  This removes
   // the per-contig register/winner/permutation malloc+free (and the allocator
@@ -512,35 +503,31 @@ static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
     if (table) weights[key] = weight;
     else tl_pmh->addHash(key, weight);
   };
-  if (len >= g_pmh_k) {
+  if (total) {
     constexpr size_t NB = rabbit_pmh::words;
-    uint64_t base_cnt[4] = {};
-    const size_t total = collect_fourmers(seq, len, scratch, base_cnt);
-    if (total) {
-      // E(v) = P(v) + 1_{v != rc(v)} P(rc(v)), matching canonical counts.
-      const size_t vb = base_cnt[0]+base_cnt[1]+base_cnt[2]+base_cnt[3];
-      double p[4];
-      for (int b = 0; b < 4; ++b) p[b] = vb > 0 ? (double)base_cnt[b]/(double)vb : 0.25;
-      const double inv = 1.0 / (double)total;
-      for (uint64_t v = 0; v < NB; ++v) {
-        if (!scratch[v]) continue;
-        double p_fwd = 1.0, p_rev = 1.0;
-        uint64_t code = v;
-        uint64_t rc = 0;
-        for (int pos = 0; pos < k; ++pos) {
-          const uint8_t b = (uint8_t)(code & 3u);
-          p_fwd *= p[b];
-          p_rev *= p[3u - b];
-          rc = (rc << 2) | (uint64_t)(3u - b);
-          code >>= 2;
-        }
-        const double obs_f = (double)scratch[v] * inv;
-        // Canonical counts already collapse x and rc(x) into one bucket.
-        // Palindromes (x == rc(x)) must not be charged twice.
-        const double exp_f = p_fwd + ((rc == v) ? 0.0 : p_rev);
-        const double w = (exp_f > 1e-14) ? obs_f / exp_f : 0.0;
-        if (w > 0.0) add(v, w);
+    // E(v) = P(v) + 1_{v != rc(v)} P(rc(v)), matching canonical counts.
+    const size_t vb = base_cnt[0]+base_cnt[1]+base_cnt[2]+base_cnt[3];
+    double p[4];
+    for (int b = 0; b < 4; ++b) p[b] = vb > 0 ? (double)base_cnt[b]/(double)vb : 0.25;
+    const double inv = 1.0 / (double)total;
+    for (uint64_t v = 0; v < NB; ++v) {
+      if (!scratch[v]) continue;
+      double p_fwd = 1.0, p_rev = 1.0;
+      uint64_t code = v;
+      uint64_t rc = 0;
+      for (int pos = 0; pos < k; ++pos) {
+        const uint8_t b = (uint8_t)(code & 3u);
+        p_fwd *= p[b];
+        p_rev *= p[3u - b];
+        rc = (rc << 2) | (uint64_t)(3u - b);
+        code >>= 2;
       }
+      const double obs_f = (double)scratch[v] * inv;
+      // Canonical counts already collapse x and rc(x) into one bucket.
+      // Palindromes (x == rc(x)) must not be charged twice.
+      const double exp_f = p_fwd + ((rc == v) ? 0.0 : p_rev);
+      const double w = (exp_f > 1e-14) ? obs_f / exp_f : 0.0;
+      if (w > 0.0) add(v, w);
     }
   }
   if (table) {
@@ -557,8 +544,31 @@ static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
   }
 }
 
-// ── OMP reduction operators (must be visible before parallel loops) ───────
+static void build_pmh_winners(const char *seq, size_t len, int k, uint32_t m,
+                              uint64_t seed, uint32_t *out_winners32,
+                              std::vector<uint64_t> &scratch,
+                              uint8_t *out_codes = nullptr) {
+  uint64_t bases[4] = {};
+  scratch.assign(rabbit_pmh::words, 0);
+  const auto total = collect_fourmers(seq, len, scratch, bases);
+  sketch_fourmers(scratch, bases, total, k, m, seed, out_winners32, out_codes);
+}
 
+static rb_marker::Pmh::Signature pooled_pmh(const std::vector<size_t> &members) {
+  uint64_t bases[4] = {};
+  std::vector<uint64_t> counts(rabbit_pmh::words);
+  size_t total = 0;
+  for (size_t i : members) {
+    const auto seq = i < nobs ? seqs[i] : small_seqs[i - nobs];
+    total += collect_fourmers(seq.data(), seq.size(), counts, bases);
+  }
+  rb_marker::Pmh::Signature out(g_pmh_m);
+  sketch_fourmers(counts, bases, total, g_pmh_k, g_pmh_m, g_pmh_seed, out.data(), nullptr);
+  // Packed byte codes preserve equality of the folded 16-bit identities.
+  if (g_win_bits != 32)
+    for (auto &w : out) w = fold_win16(w);
+  return out;
+}
 
 // ── GFA assembly-graph edge injection (feature #1) ──────────────────────────
 // Parse an assembler GFA (segments S, links L, paths P) and append each contig
@@ -2076,14 +2086,16 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     //     and the uncompressed mmap path untouched.
     if (!parsed_ok) {
       const bool stream_pmh_mmap = true;
-      const bool no_store_seqs_mmap = [&]() -> bool {
+      const bool labels_only_mmap = [&]() -> bool {
         if (const char *e = rb_getenv("RABBIT_NOSTORE_SEQS")) return e[0] == '1';
         return stream_pmh_mmap && noBinOut && !outUnbinned &&
                !g_mge_scan;
       }();
       const int pmh_k_mmap = g_pmh_k;
       const uint32_t pmh_m_mmap = sketch_size;
-      if (no_store_seqs_mmap) onlyLabel = true;
+      // One or two samples need sequence views to pool the Fisher and core sketches.
+      const bool no_store_seqs_mmap = labels_only_mmap && !low_sample_coverage();
+      if (labels_only_mmap) onlyLabel = true;
 
       // FASTA parsing uses the requested thread count, including while fused
       // BAM-to-depth work runs asynchronously. RABBIT_PARSE_THREADS can cap the
@@ -2292,13 +2304,15 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       // We read env vars here so g_win_flat can be pre-reserved before any
       // task is spawned (prevents reallocation while tasks hold data pointers).
       const bool stream_pmh = true;
-      const bool no_store_seqs = [&]() -> bool {
+      const bool labels_only = [&]() -> bool {
         // RABBIT_NOSTORE_SEQS=1: skip in-RAM sequence storage (saves 100GB+ for
         // huge assemblies); forces label-only output since sequences are gone.
         if (const char *e = rb_getenv("RABBIT_NOSTORE_SEQS")) return e[0] == '1';
         return stream_pmh && noBinOut && !outUnbinned &&
                !g_mge_scan;
       }();
+      const bool no_store_seqs = labels_only && !low_sample_coverage();
+      if (labels_only) onlyLabel = true;
       const uint32_t s_pmh_m = sketch_size;
       const int s_pmh_k = g_pmh_k;
       // Per-thread scratch buffers for build_pmh_winners (reused across tasks
@@ -2317,7 +2331,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         verbose_message("Streaming sketch: pre-reserved %.0fMB for ~%zu contigs\n",
                         est_nobs * s_pmh_m * 4.0 / (1 << 20), est_nobs);
         if (no_store_seqs) {
-          onlyLabel = true;
           verbose_message("RABBIT_NOSTORE_SEQS=1: sequences not stored; "
                           "output will be label-only (saves ~100GB+ RAM)\n");
         }
@@ -2657,7 +2670,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
   verbose_message("Edge weighting: S=%zu; %s; coverage columns=%zu; "
                     "PMH selects candidate neighbours\n", g_coverage_samples,
-                    low_sample_coverage() ? "absolute depth + MAPQ ratios" :
+                    low_sample_coverage() ? "PMH-weighted absolute depth + MAPQ ratios" :
                                             "absolute depth + MAPQ ranks",
                     num_depth_samples);
   {
@@ -2772,11 +2785,12 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       build_candidate_graph(g, *input_pool, rows, ranks);
     }
 
-    // PMH winner arrays fed only graph construction and can be released
-    // before edge scoring, clustering, and refinement.
-    if (!g_win8.empty()) std::vector<rb_winners::WinnerBlock>().swap(g_win8);
-    if (!g_win16.empty()) std::vector<uint16_t>().swap(g_win16);
-    if (!g_win_flat.empty()) std::vector<uint32_t>().swap(g_win_flat);
+    auto release_winners = [] {
+      if (!g_win8.empty()) std::vector<rb_winners::WinnerBlock>().swap(g_win8);
+      if (!g_win16.empty()) std::vector<uint16_t>().swap(g_win16);
+      if (!g_win_flat.empty()) std::vector<uint32_t>().swap(g_win_flat);
+    };
+    if (!low_sample_coverage()) release_winners();
     if (!g_gfa_file.empty()) inject_gfa_edges(g);
 
     // Score the shared graph once at the Fisher neutral threshold.
@@ -2797,7 +2811,14 @@ static int rb_cmd_bin(int ac, char *av[]) try {
         }
         const double w = rb_coverage::edge_weight(rows + i * depth.d, rows + j * depth.d,
                                                    depth.factors);
-        g.edgeScore[e] = rb_apply_depth_weight(w);
+        // Test the original depth threshold first. Use full precision here,
+        // since the candidate heap stores rounded float similarities.
+        if (low_sample_coverage() && w >= min_edge_weight) {
+          const double p = graph_sim(i, j);
+          g.edgeScore[e] = StoredDistance(min_edge_weight + p * (w - min_edge_weight));
+        } else {
+          g.edgeScore[e] = rb_apply_depth_weight(w);
+        }
       }
 #ifdef RB_TEST_HOOKS
       dump_coverage_edge_scores(g, rows, depth.factors);
@@ -2805,6 +2826,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     }
 
 
+    if (low_sample_coverage()) release_winners();
     if (!g_audit_graph_gold.empty()) {
       const std::string report = g_audit_graph_out.empty()
                                      ? outFile + ".graph_audit.tsv"
@@ -2871,7 +2893,10 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     }
 
     promote_singleton_bins(cls, 1);
-    auto labels = marker.refine(rb_take_fisher_bins(cls));
+    const rb_marker::Pmh pmh{pooled_pmh, g_pmh_baseline};
+    if (low_sample_coverage() && (seqs.size() != nobs || small_seqs.size() != nobs1))
+      throw std::runtime_error("missing contig sequences for pooled sketches");
+    auto labels = marker.refine(rb_take_fisher_bins(cls), low_sample_coverage() ? &pmh : nullptr);
     rb_assign_bins(cls, labels);
     if (g_emit_confidence) {
       // Final IDs differ from the original propagation labels.

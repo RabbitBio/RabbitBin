@@ -40,6 +40,14 @@ inline bool markers_disjoint(const MarkerSet &a, const MarkerSet &b) {
   return (a & b).none();
 }
 
+// One and two samples use the same PMH estimator for contigs and pooled bins.
+// The caller owns the sequence views until refinement completes.
+struct Pmh {
+  using Signature = std::vector<uint32_t>;
+  Signature (*build)(const std::vector<size_t> &members);
+  double baseline;
+};
+
 struct DepthFeatures;
 
 class Pipeline {
@@ -50,7 +58,7 @@ public:
   rb_tasks::InputPool &pool();
   const DepthFeatures &prepare(Inputs input);
   const std::vector<MarkerSet> &markers();
-  Labels refine(FisherBins bins);
+  Labels refine(FisherBins bins, const Pmh *pmh);
 private:
   struct State;
   std::unique_ptr<State> s;
