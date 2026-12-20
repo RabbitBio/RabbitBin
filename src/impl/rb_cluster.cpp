@@ -1,14 +1,11 @@
 // RabbitBin module: rb_cluster.cpp
 #include "../marker/pipeline.h"
-#include "../phmap.h"
-#include "rb_coverage.h"
 #include <array>
 #include <atomic>
 #include <numeric>
-#include <string_view>
 
 // Closed-form CDF of a chi-squared distribution with 2·m degrees of freedom,
-// evaluated at twice the log support from m neighbouring edges. For integer
+// evaluated at x (here m = neighbour count, x = -2·Σlog(1-sim)).  For integer
 // shape the regularized lower incomplete gamma reduces to a finite Poisson sum:
 //   cdf(2m, x) = 1 − e^{−u}·Σ_{i=0}^{m−1} u^i/i!,   u = x/2.
 // Accumulating the Poisson terms p_i = e^{−u}·u^i/i! (p_0=e^{−u}, p_i=p_{i-1}·u/i)
@@ -28,7 +25,7 @@ static inline double chi2_2dof_cdf(int m, double x) {
   return v < 0.0 ? 0.0 : v;
 }
 
-// Fisher-style support from the label’s negative log evidence (acc = -X).
+// Fisher-style support from the sum of log(1 - weight) over a label.
 static inline double lpa_combine(int m, double acc) {
   return chi2_2dof_cdf(m, -2.0 * acc);
 }
@@ -38,32 +35,6 @@ static inline double lpa_combine(int m, double acc) {
 // score-equivalent labels from generating spurious updates and lets the main
 // propagation loop stop on a full sweep with zero actual label changes.
 static constexpr double LPA_SCORE_EPS = 1e-12;
-
-// A profile is shared only by complete MAPQ observations with exactly
-// the same graph coordinates. The row views expire with the local map.
-// Positive raw depths and the graph's canonical unit ranks have unique
-// float encodings, including a positive zero for a centred tie.
-static constexpr GraphNodeId unshared_profile = UINT32_MAX;
-
-static std::vector<GraphNodeId> relative_profile_ids(const float *rows, const float *depth,
-                                                     size_t n, size_t samples) {
-  std::vector<GraphNodeId> ids(n, unshared_profile);
-  phmap::flat_hash_map<std::string_view, GraphNodeId> first;
-  for (size_t i = 0; i < n; ++i) {
-    const size_t offset = (2 * i + 1) * samples;
-    const float *u = depth + offset;
-    if (std::find(u, u + samples, 0.f) != u + samples) continue;
-    const std::string_view key(reinterpret_cast<const char *>(rows + offset),
-                               samples * sizeof(float));
-    const auto [it, inserted] = first.emplace(key, GraphNodeId(i));
-    if (!inserted) {
-      const auto representative = it->second;
-      ids[representative] = ids[i] = representative;
-    }
-  }
-  return ids;
-}
-
 // Canonical CSR view used by the label-propagation hot loop.  Graph::incs stores
 // an edge id for every incidence, which makes each visit chase that id through
 // from[]/to[] (plus a branch in getOtherNode) and then through logsscr[].  Flatten
@@ -79,61 +50,44 @@ static_assert(sizeof(LpaArc) == 8, "LPA CSR arc must stay compact");
 struct LpaCsr {
   std::vector<size_t> offsets;
   std::vector<LpaArc> arcs;
-  std::vector<unsigned char> can_repeat;
 };
 
-static LpaCsr build_lpa_csr(Graph &g, const std::vector<StoredDistance> &edge_weight,
-                            const std::vector<GraphNodeId> &profiles) {
+static LpaCsr build_lpa_csr(Graph &g,
+                            const std::vector<StoredDistance> &edge_weight) {
   const size_t n = g.getNodeCount();
   LpaCsr csr;
   csr.offsets.resize(n + 1, 0);
   for (size_t v = 0; v < n; ++v)
     csr.offsets[v + 1] = csr.offsets[v] + g.incs[v].size();
   csr.arcs.resize(csr.offsets[n]);
-  csr.can_repeat.resize(n);
 
   rb_tasks::each(n, numThreads, [&](size_t v) {
-    size_t out = csr.offsets[v], shared = 0;
+    size_t out = csr.offsets[v];
     const std::vector<GraphEdgeId> &inc = g.incs[v];
     for (size_t j = 0; j < inc.size(); ++j) {
       const size_t edge = inc[j];
-      const GraphNodeId u = g.getOtherNode(edge, v);
-      csr.arcs[out++] = LpaArc{u, edge_weight[edge]};
-      shared += profiles[u] != unshared_profile;
+      csr.arcs[out++] = LpaArc{(uint32_t)g.getOtherNode(edge, v),
+                               edge_weight[edge]};
     }
-    // With fewer than two potentially repeated profiles, every label
-    // has the unadjusted Fisher score in every sweep.
-    csr.can_repeat[v] = shared >= 2;
   });
   return csr;
 }
 
-// All k edges contribute their log support above the graph cutoff. Edges
-// sharing a complete MAPQ profile within a label share one cutoff term.
-// With r repeats the evidence is -sum(log(1-w)) + r*log(1-cutoff).
-// Keep the original edge count for Fisher's degrees of freedom.
+// One worker only needs an accumulator for each distinct neighbouring label.
+// Keep the first-encounter order used to break ties in the serial sweep.
 struct alignas(64) FisherScores {
   struct Slot {
     GraphNodeId label = UINT32_MAX;
     int count = 0;
-    double log_sum = 0.;
-    int repeats = 0;
-
-    double score() const {
-      static const double base = std::log1p(-rb_coverage::cutoff);
-      return lpa_combine(count, log_sum - repeats * base);
-    }
+    double log_sum = 0.0;
   };
-
   std::vector<Slot> slots;
   std::vector<size_t> touched;
-  phmap::flat_hash_set<uint64_t> seen;
   unsigned hash_shift = 0;
 
-  void begin(size_t degree) {
-    seen.clear();
-    for (size_t i : touched) slots[i] = Slot{};
-    touched.clear();
+  GraphNodeId winner(const LpaArc *first, const LpaArc *last,
+                     const std::vector<size_t> &labels, GraphNodeId current) {
+    const size_t degree = last - first;
     const size_t needed = 2 * degree + 1;
     if (slots.size() < needed) {
       size_t capacity = 8;
@@ -145,49 +99,34 @@ struct alignas(64) FisherScores {
       slots.assign(capacity, Slot{});
       touched.reserve(degree);
     }
-  }
-
-  void add(GraphNodeId label, GraphNodeId profile, StoredDistance log_weight) {
-    size_t i = (uint64_t(label) * UINT64_C(11400714819323198485)) >> hash_shift;
-    while (slots[i].label != UINT32_MAX && slots[i].label != label)
-      i = (i + 1) & (slots.size() - 1);
-    Slot &slot = slots[i];
-    if (slot.label == UINT32_MAX) {
-      slot.label = label;
-      touched.push_back(i);
-    }
-    slot.log_sum += log_weight;
-    ++slot.count;
-    // Optional assembly links below the depth cutoff have no such term.
-    static const StoredDistance boundary =
-        StoredDistance(std::log(1. - StoredDistance(rb_coverage::cutoff)));
-    if (profile != unshared_profile && log_weight <= boundary) {
-      const uint64_t key = (uint64_t(label) << 32) | profile;
-      if (!seen.insert(key).second) ++slot.repeats;
-    }
-  }
-
-  GraphNodeId winner(const LpaArc *first, const LpaArc *last,
-                     const std::vector<size_t> &labels, GraphNodeId current,
-                     const std::vector<GraphNodeId> &profiles, bool can_repeat = true) {
-    begin(last - first);
     for (auto arc = first; arc != last; ++arc) {
-      const auto profile = can_repeat ? profiles[arc->neighbor] : unshared_profile;
-      add(labels[arc->neighbor], profile, arc->weight);
+      const GraphNodeId label = labels[arc->neighbor];
+      size_t i = (uint64_t(label) * UINT64_C(11400714819323198485)) >> hash_shift;
+      while (slots[i].label != UINT32_MAX && slots[i].label != label)
+        i = (i + 1) & (slots.size() - 1);
+      Slot &slot = slots[i];
+      if (slot.label == UINT32_MAX) {
+        slot.label = label;
+        touched.push_back(i);
+      }
+      slot.log_sum += arc->weight;
+      ++slot.count;
     }
 
     GraphNodeId best = current;
     double best_value = -std::numeric_limits<double>::infinity();
     double current_value = -std::numeric_limits<double>::infinity();
     for (size_t i : touched) {
-      const Slot &slot = slots[i];
-      const double value = slot.score();
+      Slot &slot = slots[i];
+      const double value = lpa_combine(slot.count, slot.log_sum);
       if (slot.label == current) current_value = value;
       if (value > best_value) {
         best_value = value;
         best = slot.label;
       }
+      slot = Slot{};
     }
+    touched.clear();
     return current_value >= best_value - LPA_SCORE_EPS ? current : best;
   }
 };
@@ -229,8 +168,7 @@ static void fisher_levels(const LpaCsr &csr, const std::vector<size_t> &order,
 
 static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &labels,
                                       const std::vector<size_t> &order,
-                                      const std::vector<rb_marker::MarkerSet> &marks,
-                                      const std::vector<GraphNodeId> &profiles) {
+                                      const std::vector<rb_marker::MarkerSet> &marks) {
   const size_t n = labels.size();
   // Each vertex starts in its own label. The veto preserves at most one
   // owner per marker in a label, so removing a vertex can clear its bits.
@@ -255,7 +193,7 @@ static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &la
     const auto *first = csr.arcs.data() + csr.offsets[v];
     const auto *last = csr.arcs.data() + csr.offsets[v + 1];
     const GraphNodeId previous = labels[v];
-    const GraphNodeId next = scratch.winner(first, last, labels, previous, profiles, csr.can_repeat[v]);
+    const GraphNodeId next = scratch.winner(first, last, labels, previous);
     if (next == previous) return;
 
     const auto &mask = marks[v];
@@ -339,13 +277,11 @@ static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &la
 
 static void cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
                                    const std::vector<size_t> &node_order,
-                                   const std::vector<rb_marker::MarkerSet> &marks,
-                                   const std::vector<GraphNodeId> &profiles) {
+                                   const std::vector<rb_marker::MarkerSet> &marks) {
   size_t no_of_nodes = g.getNodeCount();
   size_t no_of_edges = g.getEdgeCount();
 
-  if (marks.size() < no_of_nodes || profiles.size() != no_of_nodes ||
-      node_order.size() != no_of_nodes)
+  if (marks.size() < no_of_nodes || node_order.size() != no_of_nodes)
     throw std::runtime_error("incomplete Fisher inputs");
   membership.resize(no_of_nodes);
   std::iota(membership.begin(), membership.end(), 0);
@@ -371,17 +307,25 @@ static void cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
     cerr << "edgeScore must be non-negative" << endl;
     exit(1);
   }
-  const auto csr = build_lpa_csr(g, logsscr, profiles);
+  const auto csr = build_lpa_csr(g, logsscr);
   rb_tasks::run(numThreads, [&] {
-    propagate_fisher_in_order(csr, membership, node_order, marks, profiles);
+    propagate_fisher_in_order(csr, membership, node_order, marks);
   });
 }
 
-// Optional confidence is the nonnegative margin over the best other
-// final label, using the same profile-aware votes as propagation.
+// ── Per-node assignment confidence + soft (second-choice) assignment ─────────
+// Feature #8: after label propagation converges, quantify how strongly each
+// node belongs to its assigned bin.  For node v we combine the per-neighbour-
+// cluster Fisher p-values (exactly as the propagation step does) and report:
+//   confidence[v]   = chi2cdf(assigned cluster) − chi2cdf(best OTHER cluster),
+//                     clamped to [0,1].  1.0 = unambiguous; ~0 = borderline.
+//   second_choice[v]= the competing cluster id (best alternative bin).
+//   second_score[v] = that competitor's chi2cdf score.
+// This is the soft / uncertainty information almost no binner exposes, computed
+// in a single O(|E|) pass over the converged graph (negligible cost).  Nodes
+// with no positive-weight edge get confidence 0 and second_choice = SIZE_MAX.
 void compute_node_confidence(Graph &g,
                              const std::vector<size_t> &membership,
-                             const std::vector<GraphNodeId> &profiles,
                              std::vector<float> &confidence,
                              std::vector<size_t> &second_choice,
                              std::vector<float> &second_score) {
@@ -391,37 +335,40 @@ void compute_node_confidence(Graph &g,
   second_choice.assign(nnodes, SIZE_MAX);
   second_score.assign(nnodes, 0.0f);
   if (nnodes == 0 || nedges == 0) return;
-  if (profiles.size() != nnodes || membership.size() != nnodes)
-    throw std::runtime_error("incomplete confidence inputs");
 
   std::vector<StoredDistance> logsscr(nedges);
   for (size_t e = 0; e < nedges; ++e)
     logsscr[e] = (StoredDistance)LOG(1. - g.edgeScore[e]);
 
-  FisherScores votes;
-  for (size_t v1 = 0; v1 < nnodes; ++v1) {
-    const auto &edges = g.incs[v1];
-    if (edges.empty() || membership[v1] >= nnodes) continue;
-    votes.begin(edges.size());
-    for (GraphEdgeId e : edges) {
-      const GraphNodeId v = g.getOtherNode(e, v1);
-      if (membership[v] < nnodes)
-        votes.add(membership[v], profiles[v], logsscr[e]);
-    }
+  std::vector<double>  nscore(nnodes, 0.0);
+  std::vector<int32_t> ncount(nnodes, 0);
+  std::vector<size_t>  touched;
+  touched.reserve(256);
 
+  for (size_t v1 = 0; v1 < nnodes; ++v1) {
+    std::vector<GraphEdgeId> &ineis = g.incs[v1];
+    if (ineis.empty() || membership[v1] >= nnodes) continue;
+    touched.clear();
+    for (size_t j = 0; j < ineis.size(); ++j) {
+      size_t edgeID = ineis[j];
+      size_t k = membership[g.getOtherNode(edgeID, v1)];
+      if (k >= nnodes) continue;  // unassigned neighbour
+      if (ncount[k] == 0) touched.push_back(k);
+      nscore[k] += logsscr[edgeID];
+      ncount[k]++;
+    }
     const size_t kAssigned = membership[v1];
     double assigned_val = 0.0;
     double best_other = -std::numeric_limits<double>::infinity();
     size_t best_other_k = SIZE_MAX;
-    for (size_t i : votes.touched) {
-      const auto &slot = votes.slots[i];
-      const size_t k = slot.label;
-      const double val = slot.score();
+    for (size_t k : touched) {
+      const double val = lpa_combine(ncount[k], nscore[k]);
       if (k == kAssigned) {
         assigned_val = val;
       } else if (val > best_other) {
         best_other = val; best_other_k = k;
       }
+      nscore[k] = 0.0; ncount[k] = 0;   // reset for next node
     }
     double bo = (best_other_k == SIZE_MAX) ? 0.0 : best_other;
     double margin = assigned_val - bo;

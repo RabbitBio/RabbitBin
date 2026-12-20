@@ -96,7 +96,7 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    is $\min(s_A,s_U)$.
 
    Edges below `tau = 0.7153318629591614` are dropped. This fixed cutoff
-   is the neutral point at which two unadjusted equal-weight Fisher supports have the
+   is the neutral point at which two equal-weight Fisher supports have the
    same score as one support. It is the unique solution in `(0, 1)` of
 
    $$(1-\tau)[1-2\ln(1-\tau)]=1.$$
@@ -109,30 +109,9 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
 
 4. **Marker-constrained Fisher label propagation.** Each large contig
    starts with its own label. The same rule applies at every sample count.
-   Visit contigs in a fixed seeded order. For each candidate label $B$,
-   let $k$ be the number of neighbours in $B$. Group those neighbours
-   by their exact MAPQ representation from graph construction, using
-   unit ranks for three or more samples and raw MAPQ depths otherwise.
-   A neighbour with zero MAPQ depth in any sample forms its own group
-   so that shared absences cannot establish a repeated observation.
-
-   Let $g$ be the number of groups. Count the cutoff contribution
-   $c=-\ln(1-\tau)$ once per group, then include every edge's
-   log support above the cutoff. Compute one score per label.
-
-   $$X_{iB}=g c+\sum_{j\in N_i\cap B}\ln\frac{1-\tau}{1-w_{ij}},
-   \qquad S_{iB}=F_{\chi^2_{2k}}(2X_{iB}).$$
-
-   This subtracts $(k-g)c$ from the ordinary log sum and retains the
-   edge count for the degrees of freedom. With $g=k$ the score reduces
-   to the original Fisher transform. Repeated profiles can change the
-   winning label, so the two-edge neutrality identity above applies
-   only to separate groups. An optional GFA link below the cutoff contributes
-   its original log support separately. The score ranks labels and has no
-   calibrated significance interpretation. The optional confidence output
-   uses the same scores on the final labels.
-
-   Keep the current label if its score is within
+   Visit contigs in a fixed seeded order. For each neighbouring label,
+   combine the weights of all edges from the contig to that label using
+   the Fisher transform. Keep the current label if its score is within
    `1e-12` of the best score. Otherwise, select the first label with the
    highest score in neighbour order.
 

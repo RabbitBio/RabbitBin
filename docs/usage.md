@@ -20,9 +20,7 @@ configured with `-DRABBITBIN_ENABLE_MAP=ON`.
 ## Dual-channel coverage
 
 Each sample contributes an all-read channel and a MAPQ-filtered channel.
-During [Fisher propagation](pipeline.md#clustering), neighbours with the
-same fully observed MAPQ profile share the cutoff contribution to a label.
-A shared marker blocks a move to the winning
+During Fisher propagation, a shared marker blocks a move to the winning
 label. [Post-clustering](pipeline.md#post-clustering) estimates depth
 variation from intact Fisher clusters. Global merging and recruitment
 share the same distance. The two channels must select

@@ -333,7 +333,6 @@ double getUsedPhysMem() {
 
 void compute_node_confidence(Graph &g,
                              const std::vector<size_t> &membership,
-                             const std::vector<GraphNodeId> &profiles,
                              std::vector<float> &confidence,
                              std::vector<size_t> &second_choice,
                              std::vector<float> &second_score);

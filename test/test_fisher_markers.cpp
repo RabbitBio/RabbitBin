@@ -17,13 +17,12 @@ void edge(Graph &g, GraphNodeId a, GraphNodeId b, float w) {
 }
 
 void check(Graph &g, const vector<size_t> &order, const vector<MarkerSet> &marks,
-           const vector<size_t> &expected, vector<GraphNodeId> profiles = {}) {
-  if (profiles.empty()) profiles.assign(order.size(), unshared_profile);
+           const vector<size_t> &expected) {
   const auto weights = g.edgeScore;
   for (int workers : {1, 4}) {
     numThreads = workers;
     vector<size_t> labels;
-    cluster_by_propagation(g, labels, order, marks, profiles);
+    cluster_by_propagation(g, labels, order, marks);
     if (labels != expected || g.edgeScore != weights)
       throw std::runtime_error("unexpected constrained Fisher partition or modified edge");
     vector<MarkerSet> used(labels.size());
@@ -53,104 +52,6 @@ void combined_support() {
   marks[0].set(4);
   marks[1].set(4);
   check(g, order, marks, {0, 3, 3, 3, 5, 5});
-
-  // When all three .8 edges have the same complete profile, their
-  // score falls to .408. The edge to label 5 now wins outright.
-  marks.assign(6, MarkerSet{});
-  const auto none = unshared_profile;
-  const vector<GraphNodeId> profiles{none, 1, 1, 1, none, none};
-  const vector<size_t> assigned{5, 3, 3, 3, 5, 5};
-  check(g, order, marks, assigned, profiles);
-
-  vector<float> confidence, second_score;
-  vector<size_t> other;
-  compute_node_confidence(g, assigned, profiles, confidence, other, second_score);
-  const double expected = lpa_combine(3, 3 * std::log(.2) - 2 * std::log1p(-rb_coverage::cutoff));
-  if (other[0] != 3 || std::abs(second_score[0] - expected) > 1e-6 ||
-      std::abs(confidence[0] - (.85 - expected)) > 1e-6)
-    throw std::runtime_error("confidence disagrees with the Fisher vote");
-
-  // A marker collision with 5 must not redirect vertex 0 to 3.
-  marks[0].set(6);
-  marks[5].set(6);
-  check(g, order, marks, {0, 3, 3, 3, 5, 5}, profiles);
-}
-
-void repeated_profiles() {
-  // The first four rows share a MAPQ order. A missing observation
-  // must not count as another measurement of the same complete trend.
-  const float depth[] = {
-    3, 4, 5, 1, 2, 3,
-    5, 4, 3, 7, 8, 9,
-    3, 1, 4, 0, 2, 3,
-    3, 1, 4, 0, 2, 3,
-    1, 2, 3, 1, 2, 2,
-    7, 8, 9, 4, 8, 8
-  };
-  float rows[36];
-  for (size_t i = 0; i < 6; ++i)
-    rb_coverage::project(depth + 6 * i, rows + 6 * i, 3);
-  const auto none = unshared_profile;
-  if (relative_profile_ids(rows, depth, 6, 3) != vector<GraphNodeId>{0,0,none,none,4,4})
-    throw std::runtime_error("complete, tied or missing profile mismatch");
-
-  // One and two samples use the raw graph coordinates.
-  const float one[] = {3,1, 2,1, 4,2, 2,0, 3,0};
-  const float two[] = {1,2,3,4, 5,6,3,4, 9,1,6,8};
-  if (relative_profile_ids(one, one, 5, 1) != vector<GraphNodeId>{0,0,none,none,none} ||
-      relative_profile_ids(two, two, 3, 2) != vector<GraphNodeId>{0,0,none})
-    throw std::runtime_error("unexpected grouping of raw MAPQ depths");
-}
-
-void shared_evidence() {
-  FisherScores votes;
-  const auto none = unshared_profile;
-  const double t = rb_coverage::cutoff;
-  const auto boundary = StoredDistance(std::log(1. - StoredDistance(t)));
-  const auto low = StoredDistance(std::log(1. - .4));
-  const auto a = StoredDistance(std::log(1. - .8));
-  const auto b = StoredDistance(std::log(1. - .9));
-  auto check_score = [&](size_t index, double expected) {
-    const auto &slot = votes.slots.at(votes.touched.at(index));
-    if (!(std::abs(slot.score() - expected) <= 1e-7))
-      throw std::runtime_error("unexpected Fisher evidence");
-  };
-  // Label 8 and label 9 share the same profile independently. The
-  // threshold term is retained once per label, even for mixed weights.
-  votes.begin(8);
-  votes.add(8, 2, a);
-  votes.add(9, 2, a);
-  votes.add(8, 1, a);
-  votes.add(8, 2, b);
-  votes.add(9, 2, b);
-  check_score(0, lpa_combine(3, 2. * a + b - std::log1p(-t)));
-  check_score(1, lpa_combine(2, double(a) + b - std::log1p(-t)));
-
-  // Sufficiently strong edges can still win together, even when all
-  // their supporters have the same profile.
-  votes.begin(3);
-  for (int i = 0; i < 3; ++i) votes.add(4, 7, StoredDistance(std::log(.05)));
-  if (votes.slots[votes.touched.front()].score() <= .95)
-    throw std::runtime_error("support above the cutoff was lost");
-
-  // The initial equality for two cutoff edges applies to distinct
-  // evidence. Two identical profiles share just one cutoff term.
-  votes.begin(8);
-  votes.add(1, none, boundary);
-  votes.add(1, none, boundary);
-  votes.add(2, 7, boundary);
-  votes.add(2, 7, boundary);
-  votes.add(3, 2, low);
-  votes.add(3, 2, low);
-  check_score(0, t);
-  check_score(1, lpa_combine(2, std::log1p(-t)));
-  check_score(2, lpa_combine(2, 2. * low));
-
-  // Reuse the scratch space and reverse the within-group order.
-  votes.begin(2);
-  votes.add(9, 2, b);
-  votes.add(9, 2, a);
-  check_score(0, lpa_combine(2, double(a) + b - std::log1p(-t)));
 }
 
 void label_scores() {
@@ -160,8 +61,7 @@ void label_scores() {
     vector<LpaArc> arcs;
     for (double w : weights)
       arcs.push_back({uint32_t(arcs.size()), StoredDistance(std::log(1. - w))});
-    vector<GraphNodeId> profiles(labels.size(), unshared_profile);
-    if (scores.winner(arcs.data(), arcs.data() + arcs.size(), labels, 0, profiles) != expected)
+    if (scores.winner(arcs.data(), arcs.data() + arcs.size(), labels, 0) != expected)
       throw std::runtime_error("unexpected Fisher move");
   };
   // The second vote lowers label 2's combined score below label 1's.
@@ -231,8 +131,6 @@ int main() {
   check(empty, {}, {}, {});
   combined_support();
   label_scores();
-  repeated_profiles();
-  shared_evidence();
   best_label_only();
   release_and_retry();
   contested_label();
