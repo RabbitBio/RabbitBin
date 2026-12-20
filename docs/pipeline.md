@@ -105,15 +105,21 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    ([Zaykin et al., 2007](https://pmc.ncbi.nlm.nih.gov/articles/PMC2569904/))
    as a local scoring consistency rule.
 
-**Clustering**
+## Clustering
 
 4. **Marker-constrained Fisher label propagation.** Each large contig
-   starts with its own label. In a fixed seeded order, compute the strongest
-   neighbouring label by combining incident edge weights with the Fisher
-   transform. Keep the current label if it ties for the best score.
-   Marker groups leave the graph, weights and scores unchanged.
+   starts with its own label. In a fixed seeded order, score each neighbouring
+   label by combining all its incident edge weights with the Fisher transform.
+   Keep the current label if it ties for the best score.
 
-   Before moving a contig, check its marker groups against all members of
+   With three or more samples, apply an extra check if all the strongest
+   incident edges lead to other labels. Combine the winning label's two
+   strongest edges (or use its sole edge) with the same Fisher transform.
+   If that support falls below the strongest single edge's support by more
+   than the tie tolerance, keep the current label for this sweep. No other
+   label is tried. With one or two samples, skip this check.
+
+   For any sample count, check the contig's marker groups against all members of
    the winning label, including non-neighbours. A conflict keeps the contig
    in place for this sweep. A later sweep can retry if another member has
    moved out. An accepted move releases the groups in the source label

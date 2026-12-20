@@ -80,13 +80,26 @@ struct alignas(64) FisherScores {
     GraphNodeId label = UINT32_MAX;
     int count = 0;
     double log_sum = 0.0;
+    StoredDistance strongest_log = 0;
+    StoredDistance second_log = 0;
+
+    // Smaller log(1 - w) means stronger support. Tied edges count separately.
+    void track_strongest(StoredDistance edge) {
+      if (edge < strongest_log) {
+        second_log = strongest_log;
+        strongest_log = edge;
+      } else {
+        second_log = std::min(second_log, edge);
+      }
+    }
   };
   std::vector<Slot> slots;
   std::vector<size_t> touched;
   unsigned hash_shift = 0;
 
   GraphNodeId winner(const LpaArc *first, const LpaArc *last,
-                     const std::vector<size_t> &labels, GraphNodeId current) {
+                     const std::vector<size_t> &labels, GraphNodeId current,
+                     bool multi_sample) {
     const size_t degree = last - first;
     const size_t needed = 2 * degree + 1;
     if (slots.size() < needed) {
@@ -111,23 +124,35 @@ struct alignas(64) FisherScores {
       }
       slot.log_sum += arc->weight;
       ++slot.count;
+      if (multi_sample) slot.track_strongest(arc->weight);
     }
 
-    GraphNodeId best = current;
+    Slot best;
+    StoredDistance strongest_log = 0;
     double best_value = -std::numeric_limits<double>::infinity();
     double current_value = -std::numeric_limits<double>::infinity();
     for (size_t i : touched) {
       Slot &slot = slots[i];
+      strongest_log = std::min(strongest_log, slot.strongest_log);
       const double value = lpa_combine(slot.count, slot.log_sum);
       if (slot.label == current) current_value = value;
       if (value > best_value) {
         best_value = value;
-        best = slot.label;
+        best = slot;
       }
       slot = Slot{};
     }
     touched.clear();
-    return current_value >= best_value - LPA_SCORE_EPS ? current : best;
+    if (current_value >= best_value - LPA_SCORE_EPS) return current;
+    // All edges select the winner. Only a winner without a strongest edge
+    // must match that edge using its strongest pair (or its sole edge).
+    if (multi_sample && best.strongest_log > strongest_log) {
+      const double support = best.count <= 2
+          ? best_value
+          : lpa_combine(2, double(best.strongest_log) + best.second_log);
+      if (support + LPA_SCORE_EPS < lpa_combine(1, strongest_log)) return current;
+    }
+    return best.label;
   }
 };
 
@@ -168,7 +193,8 @@ static void fisher_levels(const LpaCsr &csr, const std::vector<size_t> &order,
 
 static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &labels,
                                       const std::vector<size_t> &order,
-                                      const std::vector<rb_marker::MarkerSet> &marks) {
+                                      const std::vector<rb_marker::MarkerSet> &marks,
+                                      bool multi_sample) {
   const size_t n = labels.size();
   // Each vertex starts in its own label. The veto preserves at most one
   // owner per marker in a label, so removing a vertex can clear its bits.
@@ -193,7 +219,7 @@ static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &la
     const auto *first = csr.arcs.data() + csr.offsets[v];
     const auto *last = csr.arcs.data() + csr.offsets[v + 1];
     const GraphNodeId previous = labels[v];
-    const GraphNodeId next = scratch.winner(first, last, labels, previous);
+    const GraphNodeId next = scratch.winner(first, last, labels, previous, multi_sample);
     if (next == previous) return;
 
     const auto &mask = marks[v];
@@ -277,7 +303,8 @@ static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &la
 
 static void cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
                                    const std::vector<size_t> &node_order,
-                                   const std::vector<rb_marker::MarkerSet> &marks) {
+                                   const std::vector<rb_marker::MarkerSet> &marks,
+                                   bool multi_sample) {
   size_t no_of_nodes = g.getNodeCount();
   size_t no_of_edges = g.getEdgeCount();
 
@@ -309,7 +336,7 @@ static void cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
   }
   const auto csr = build_lpa_csr(g, logsscr);
   rb_tasks::run(numThreads, [&] {
-    propagate_fisher_in_order(csr, membership, node_order, marks);
+    propagate_fisher_in_order(csr, membership, node_order, marks, multi_sample);
   });
 }
 
@@ -362,7 +389,7 @@ void compute_node_confidence(Graph &g,
     double best_other = -std::numeric_limits<double>::infinity();
     size_t best_other_k = SIZE_MAX;
     for (size_t k : touched) {
-      double val = chi2_2dof_cdf((int)ncount[k], -2.0 * nscore[k]);
+      const double val = lpa_combine(ncount[k], nscore[k]);
       if (k == kAssigned) {
         assigned_val = val;
       } else if (val > best_other) {

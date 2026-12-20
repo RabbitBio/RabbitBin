@@ -5,7 +5,10 @@ composition, coverage and marker genes. `rabbitbin bin` reads
 an assembly FASTA and coordinate-sorted BAMs. It builds one sparse graph
 from ProbMinHash sketches and dual-channel depth. During Fisher label
 propagation, a contig can move only if its marker groups are absent from
-the target label. [Post-clustering](docs/pipeline.md#post-clustering)
+the target label. With three or more samples, the winning label can override
+the strongest neighbour only if its [two strongest edges](docs/pipeline.md#clustering)
+together provide at least as much Fisher support as that neighbour's edge.
+[Post-clustering](docs/pipeline.md#post-clustering)
 estimates a depth scale for each sample and channel from the intact Fisher
 clusters, merges compatible groups and recruits unassigned contigs into
 fixed cores. With one or two samples, PMH similarity also weights graph

@@ -2862,7 +2862,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     std::iota(node_order.begin(), node_order.end(), 0);
     std::shuffle(node_order.begin(), node_order.end(), std::default_random_engine(seed));
 
-    cluster_by_propagation(g, membership, node_order, marker.markers());
+    cluster_by_propagation(g, membership, node_order, marker.markers(), rank_mapq);
     for (size_t i = 0; i < nobs; ++i)
       if (!g.incs[i].empty()) cls[membership[i]].push_back(i);
 
