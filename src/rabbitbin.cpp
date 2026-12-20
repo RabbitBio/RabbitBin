@@ -2807,6 +2807,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     }
 
     std::vector<StoredDistance>().swap(g.sComp);
+    auto profiles = relative_profile_ids(rows, depth.x.data(), nobs, g_coverage_samples);
     std::vector<float>().swap(projected);
 
     // ── 4. Build incidence list ────────────────────────────────────────
@@ -2862,7 +2863,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     std::iota(node_order.begin(), node_order.end(), 0);
     std::shuffle(node_order.begin(), node_order.end(), std::default_random_engine(seed));
 
-    cluster_by_propagation(g, membership, node_order, marker.markers());
+    cluster_by_propagation(g, membership, node_order, marker.markers(), profiles);
     for (size_t i = 0; i < nobs; ++i)
       if (!g.incs[i].empty()) cls[membership[i]].push_back(i);
 
@@ -2870,6 +2871,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     std::vector<size_t>().swap(node_order);
     if (!g_emit_confidence) {
       g = Graph(0);
+      std::vector<GraphNodeId>().swap(profiles);
       std::vector<size_t>().swap(membership);
     }
 
@@ -2883,7 +2885,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       // Final IDs differ from the original propagation labels.
       for (size_t i = 0; i < nobs; ++i)
         membership[i] = labels[i] < 0 ? nobs : size_t(labels[i]);
-      compute_node_confidence(g, membership, g_node_confidence,
+      compute_node_confidence(g, membership, profiles, g_node_confidence,
                               g_node_second, g_node_second_score);
     }
   }
