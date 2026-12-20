@@ -136,6 +136,9 @@ find_package(Boost 1.66.0 REQUIRED COMPONENTS system)
 add_executable(test_fisher_markers test_fisher_markers.cpp)
 target_link_libraries(test_fisher_markers PRIVATE RabbitBin_VERSION_LIB OpenMP::OpenMP_CXX
                       ${ZLIB_LIBRARIES} Boost::system)
+if(TARGET zlib)
+  add_dependencies(test_fisher_markers zlib)
+endif()
 add_test(NAME test_fisher_markers COMMAND test_fisher_markers)
 
 add_executable(test_marker_model test_marker_model.cpp)
