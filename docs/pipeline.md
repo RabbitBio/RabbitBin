@@ -108,23 +108,20 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
 ## Clustering
 
 4. **Marker-constrained Fisher label propagation.** Each large contig
-   starts with its own label. In a fixed seeded order, score each neighbouring
-   label by combining all its incident edge weights with the Fisher transform.
-   Keep the current label if it ties for the best score.
+   starts with its own label. The same rule applies at every sample count.
+   Visit contigs in a fixed seeded order. For each neighbouring label,
+   combine the weights of all edges from the contig to that label using
+   the Fisher transform. Keep the current label if its score is within
+   `1e-12` of the best score. Otherwise, select the first label with the
+   highest score in neighbour order.
 
-   With three or more samples, apply an extra check if all the strongest
-   incident edges lead to other labels. Combine the winning label's two
-   strongest edges (or use its sole edge) with the same Fisher transform.
-   If that support falls below the strongest single edge's support by more
-   than the tie tolerance, keep the current label for this sweep. No other
-   label is tried. With one or two samples, skip this check.
-
-   For any sample count, check the contig's marker groups against all members of
-   the winning label, including non-neighbours. A conflict keeps the contig
-   in place for this sweep. A later sweep can retry if another member has
-   moved out. An accepted move releases the groups in the source label
-   and reserves them in the target. The parallel schedule preserves the
-   seeded order for neighbours and for contigs sharing any marker group.
+   Check the contig's marker groups against all members of the winning
+   label, including non-neighbours. If any group overlaps, keep the
+   current label for this sweep without trying another label. A later
+   sweep can retry if another member has moved out. An accepted move
+   releases the groups in the source label and reserves them in the target.
+   The parallel schedule preserves the seeded order for neighbours and
+   for contigs sharing any marker group.
    A contig that returns to an earlier label is frozen to break cycles.
    Propagation stops after a complete sweep with no changes.
 

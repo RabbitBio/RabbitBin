@@ -17,12 +17,12 @@ void edge(Graph &g, GraphNodeId a, GraphNodeId b, float w) {
 }
 
 void check(Graph &g, const vector<size_t> &order, const vector<MarkerSet> &marks,
-           const vector<size_t> &expected, bool multi_sample) {
+           const vector<size_t> &expected) {
   const auto weights = g.edgeScore;
   for (int workers : {1, 4}) {
     numThreads = workers;
     vector<size_t> labels;
-    cluster_by_propagation(g, labels, order, marks, multi_sample);
+    cluster_by_propagation(g, labels, order, marks);
     if (labels != expected || g.edgeScore != weights)
       throw std::runtime_error("unexpected constrained Fisher partition or modified edge");
     vector<MarkerSet> used(labels.size());
@@ -34,56 +34,44 @@ void check(Graph &g, const vector<size_t> &order, const vector<MarkerSet> &marks
   }
 }
 
-void check(Graph &g, const vector<size_t> &order, const vector<MarkerSet> &marks,
-           const vector<size_t> &expected) {
-  for (bool multi_sample : {false, true})
-    check(g, order, marks, expected, multi_sample);
+void combined_support() {
+  // Before 0 votes, vertices 1 and 2 join 3, and 4 joins 5. Three .8
+  // edges give label 3 a Fisher score of .860, beating the .85 edge to 5.
+  Graph g(6);
+  g.incs.resize(6);
+  for (size_t i : {1, 2, 3}) edge(g, 0, i, .8f);
+  edge(g, 0, 4, .85f);
+  edge(g, 1, 3, .99f);
+  edge(g, 2, 3, .99f);
+  edge(g, 4, 5, .99f);
+  const vector<size_t> order{1, 2, 3, 4, 5, 0};
+  vector<MarkerSet> marks(6);
+  check(g, order, marks, {3, 3, 3, 3, 5, 5});
+
+  // A marker conflict with the winning label leaves 0 in place.
+  marks[0].set(4);
+  marks[1].set(4);
+  check(g, order, marks, {0, 3, 3, 3, 5, 5});
 }
 
-void competing_edge() {
-  // Vertices 1 and 2 join 3, and 4 joins 5 before 0 votes. Three .8 edges
-  // beat either competing edge, but two .8 edges give only about .831.
-  for (float rival : {.82f, .85f}) {
-    Graph g(6);
-    g.incs.resize(6);
-    for (size_t i : {1, 2, 3}) edge(g, 0, i, .8f);
-    edge(g, 0, 4, rival);
-    edge(g, 1, 3, .99f);
-    edge(g, 2, 3, .99f);
-    edge(g, 4, 5, .99f);
-    const vector<size_t> order{1, 2, 3, 4, 5, 0};
-    vector<MarkerSet> marks(6);
-    vector<size_t> expected{3, 3, 3, 3, 5, 5};
-    check(g, order, marks, expected, false);
-    if (rival == .85f) expected[0] = 0;
-    check(g, order, marks, expected, true);
-    marks[0].set(4);
-    marks[1].set(4);
-    check(g, order, marks, {0, 3, 3, 3, 5, 5});
-  }
-}
-
-void strongest_support() {
+void label_scores() {
   FisherScores scores;
   auto vote = [&](const vector<size_t> &labels, const vector<double> &weights,
-                  bool multi_sample, GraphNodeId expected) {
+                  GraphNodeId expected) {
     vector<LpaArc> arcs;
     for (double w : weights)
       arcs.push_back({uint32_t(arcs.size()), StoredDistance(std::log(1. - w))});
-    if (scores.winner(arcs.data(), arcs.data() + arcs.size(), labels, 0, multi_sample) != expected)
+    if (scores.winner(arcs.data(), arcs.data() + arcs.size(), labels, 0) != expected)
       throw std::runtime_error("unexpected Fisher move");
   };
-  // The winning label can have just one edge. The stronger rival is
-  // weakened by its second vote, so the full Fisher scores favour 1.
-  vote({1, 2, 2}, {.89, .90, .72}, false, 1);
-  vote({1, 2, 2}, {.89, .90, .72}, true, 0);
-  // A tied strongest edge belongs to both labels. Preserve the first
-  // winner even though its two-edge score is below the single-edge score.
-  vote({1, 2, 1, 2}, {.90, .90, .72, .72}, true, 1);
-  vote({1, 0, 1, 0}, {.90, .90, .72, .72}, true, 0);
-  // The strongest two may arrive last. Reuse scratch across different votes.
-  vote({1, 2, 1, 1}, {.79, .82, .80, .80}, true, 1);
-  vote({1, 2, 1, 1}, {.79, .85, .80, .80}, true, 0);
+  // The second vote lowers label 2's combined score below label 1's.
+  vote({1, 2, 2}, {.89, .90, .72}, 1);
+  // Tied labels retain encounter order unless the current label ties.
+  vote({1, 2, 1, 2}, {.90, .90, .72, .72}, 1);
+  vote({1, 0, 1, 0}, {.90, .90, .72, .72}, 0);
+  // Reuse the accumulator with a different number of votes per label.
+  vote({1, 2, 1, 1}, {.79, .85, .80, .80}, 1);
+  vote({1, 2, 1, 1}, {.79, .87, .80, .80}, 2);
 }
 
 void best_label_only() {
@@ -141,8 +129,8 @@ void contested_label() {
 int main() {
   Graph empty(0);
   check(empty, {}, {}, {});
-  competing_edge();
-  strongest_support();
+  combined_support();
+  label_scores();
   best_label_only();
   release_and_retry();
   contested_label();

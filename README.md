@@ -3,11 +3,10 @@
 RabbitBin groups assembled metagenomic contigs into genome bins using sequence
 composition, coverage and marker genes. `rabbitbin bin` reads
 an assembly FASTA and coordinate-sorted BAMs. It builds one sparse graph
-from ProbMinHash sketches and dual-channel depth. During Fisher label
-propagation, a contig can move only if its marker groups are absent from
-the target label. With three or more samples, the winning label can override
-the strongest neighbour only if its [two strongest edges](docs/pipeline.md#clustering)
-together provide at least as much Fisher support as that neighbour's edge.
+from ProbMinHash sketches and dual-channel depth. For every sample count,
+[Fisher label propagation](docs/pipeline.md#clustering) combines all incident
+edges by label. A contig moves only when the winning label has higher support
+than its current label and shares no marker group with the contig.
 [Post-clustering](docs/pipeline.md#post-clustering)
 estimates a depth scale for each sample and channel from the intact Fisher
 clusters, merges compatible groups and recruits unassigned contigs into
