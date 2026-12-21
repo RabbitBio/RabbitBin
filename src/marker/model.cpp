@@ -22,6 +22,7 @@ void Bin::join(const Bin &other) {
 }
 
 namespace {
+using rb_coverage::observed;
 constexpr float max_distance = 1.f;
 
 // Both searches maximize the same score. Only the composition-assisted
@@ -64,10 +65,6 @@ struct Ranking {
 
 bool compatible(float distance, const MarkerSet &a, const MarkerSet &b) {
   return distance <= max_distance && markers_disjoint(a, b);
-}
-
-bool observed(const float *row, int d) {
-  return any_of(row, row + d, [](float x) { return x > 0; });
 }
 
 // A constant multi-sample profile provides no rank evidence on the graph.

@@ -1,4 +1,4 @@
-"""Check normalized absolute depth, MAPQ similarity."""
+"""Check both depth channels, their minimum and the final Fisher edge weights."""
 
 import csv
 import math
@@ -25,6 +25,11 @@ PROFILES = {
     "tied": (10, 10, 40, 40),
     "constant": (25, 25, 25, 25),
     "zero": (0, 0, 0, 0),
+    "zero_again": (0, 0, 0, 0),
+    "low_mapq_left": (10, 12, 0, 0),
+    "low_mapq_right": (11, 13, 0, 0),
+    "six_reads": (6, 6, 0, 0),
+    "seven_reads": (7, 7, 0, 0),
     "near_left": (10, 9, 20, 30),
     "near_right": (9, 10, 20, 30),
     "ratio_left": (100, 10, 20, 30),
@@ -67,13 +72,10 @@ def check_edges(rows, samples, profiles):
         if samples >= 3:
             # Proportions and their square roots preserve within-row order.
             relative = max(0.0, spearman(u, v))
-            raw = min(absolute, relative)
         else:
             ratios = [min(x, y) / max(x, y) for x, y in zip(u, v) if max(x, y)]
             relative = sum(ratios) / len(ratios) if ratios else 1.0
-            count = sum(max(x, y) > 0 for x, y in zip(a[:samples], b[:samples]))
-            total = count + len(ratios)
-            raw = (count * absolute + sum(ratios)) / total if total else 0.0
+        raw = min(absolute, relative) if any(a) or any(b) else 0.0
         weight = raw if raw >= DEFAULT_EDGE_CUTOFF else 0.0
         if samples <= 2 and weight:
             weight = DEFAULT_EDGE_CUTOFF + float(row["sComp"]) * (weight - DEFAULT_EDGE_CUTOFF)
@@ -83,7 +85,7 @@ def check_edges(rows, samples, profiles):
         near(float(row["weight"]), weight, f"{key} scored weight")
 
 
-def write_bam(path, sequence, sample, profiles=PROFILES):
+def write_bam(path, sequence, sample, profiles=PROFILES, low_mapq=()):
     """Full-length alignments give known constant depth; MAPQ adds a distinct block."""
     names = list(profiles)
     length = len(sequence)
@@ -100,7 +102,7 @@ def write_bam(path, sequence, sample, profiles=PROFILES):
     for ref, name in enumerate(names):
         for read in range(profiles[name][sample]):
             qname = f"r{ref}_{read}".encode() + b"\0"
-            mapq = 60 if read % 3 == 0 else 0
+            mapq = 60 if name not in low_mapq and read % 3 == 0 else 0
             core = struct.pack("<iiIIiiii", ref, 0,
                                (4681 << 16) | (mapq << 8) | len(qname),
                                1, length, -1, -1, 0)
@@ -129,8 +131,9 @@ def main():
     fasta = work / "same.fa"
     fasta.write_text("".join(f">{name}\n{sequence}\n" for name in PROFILES))
     bams = [work / f"sample{s}.bam" for s in range(4)]
+    low_mapq = ("low_mapq_left", "low_mapq_right")
     for sample, bam in enumerate(bams):
-        write_bam(bam, sequence, sample)
+        write_bam(bam, sequence, sample, low_mapq=low_mapq)
     for samples in (1, 2, 3, 4):
         dump = work / f"edges{samples}.tsv"
         cmd = [str(binary), "bin", "-a", str(fasta), "--bam", *map(str, bams[:samples]),
@@ -139,12 +142,22 @@ def main():
         with dump.open() as stream:
             rows = {tuple(sorted((r["name_i"], r["name_j"]))): r
                     for r in csv.DictReader(stream, delimiter="\t")}
-        features = {name: list(p[:samples]) + [math.ceil(x / 3) for x in p[:samples]]
+        features = {name: list(p[:samples]) + [0 if name in low_mapq else math.ceil(x / 3)
+                                              for x in p[:samples]]
                     for name, p in PROFILES.items()}
         check_edges(rows, samples, features)
         if samples <= 2:
             near(float(rows["near_left", "near_right"]["relative"]), .75,
                  "one and two samples both use MAPQ ratios")
+            # Two vs three MAPQ reads fail the cutoff even with near-identical total depth.
+            weak = rows["seven_reads", "six_reads"]
+            near(float(weak["raw"]), 2 / 3, "weaker MAPQ channel")
+            assert float(weak["absolute"]) > DEFAULT_EDGE_CUTOFF
+            assert float(weak["weight"]) == 0
+            missing = rows[low_mapq]
+            near(float(missing["raw"]), float(missing["absolute"]), "jointly absent MAPQ")
+            assert float(missing["weight"]) > 0
+            assert float(rows["zero", "zero_again"]["weight"]) == 0
         else:
             assert ("anchor", "constant") not in rows
             assert ("anchor", "reverse") not in rows

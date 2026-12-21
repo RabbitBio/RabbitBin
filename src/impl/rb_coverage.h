@@ -16,6 +16,10 @@ inline constexpr double cutoff = 0.7153318629591614;
 // MAPQ depths for ratios and use PMH support after neighbour selection.
 inline constexpr bool uses_ranks(std::size_t samples) { return samples >= 3; }
 
+inline bool observed(const float *row, int d) {
+  return std::any_of(row, row + d, [](float x) { return x > 0; });
+}
+
 // Reject by depth before reading any PMH registers. With ranks there is
 // no adjustment: returning w directly preserves its original rounding.
 template<class PmhSimilarity>
@@ -78,7 +82,7 @@ struct Ratios {
       ++count;
     }
   }
-  // Joint absence adds no distance and carries no weight on the graph.
+  // Jointly absent MAPQ leaves the absolute similarity unchanged under min.
   double similarity() const { return count ? sum / count : 1.; }
 };
 
@@ -109,15 +113,10 @@ inline Similarity compare(const float *x, const float *y, const std::vector<doub
 }
 
 inline double edge_weight(const float *x, const float *y, const std::vector<double> &factors) {
+  const int d = 2 * int(factors.size());
+  if (!observed(x, d) && !observed(y, d)) return 0.;
   const auto sim = compare(x, y, factors);
-  const int m = int(factors.size());
-  if (uses_ranks(m)) return std::min(sim.absolute, sim.relative);
-  int a = 0, u = 0;
-  for (int j = 0; j < m; ++j) {
-    a += x[j] > 0 || y[j] > 0;
-    u += x[m + j] > 0 || y[m + j] > 0;
-  }
-  return a + u ? (a * sim.absolute + u * sim.relative) / (a + u) : 0.;
+  return std::min(sim.absolute, sim.relative);
 }
 
 } // namespace rb_coverage

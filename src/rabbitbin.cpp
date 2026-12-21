@@ -2644,11 +2644,10 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                   (rank_mapq ? " + MAPQ screening" : ""),
                   nobs, g_pmh_k, sketch_size);
 
-  verbose_message("Edge weighting: S=%zu; %s; coverage columns=%zu; "
-                    "PMH selects candidate neighbours\n", g_coverage_samples,
-                    !rank_mapq ? "PMH-weighted absolute depth + MAPQ ratios" :
-                                            "absolute depth + MAPQ ranks",
-                    num_depth_samples);
+  verbose_message("Edge weighting: S=%zu; min(absolute depth, MAPQ %s)%s; "
+                  "coverage columns=%zu; PMH selects candidate neighbours\n",
+                  g_coverage_samples, rank_mapq ? "ranks" : "ratios",
+                  rank_mapq ? "" : " with PMH margin scaling", num_depth_samples);
   {
     g_pmh_m    = sketch_size;
     g_inv_pmh_m = (g_pmh_m > 0) ? (1.0 / (double)g_pmh_m) : 0.0;

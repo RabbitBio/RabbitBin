@@ -69,31 +69,33 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    For **one or two samples**, store raw $U$ as the relative channel.
    Its similarity $s_U$ is the mean of the smaller depth divided by the
    larger, skipping jointly zero entries. If all entries are skipped,
-   this channel contributes zero distance and has zero edge weight.
-   Average $s_A$ and $s_U$ weighted by the number of samples with a
-   nonzero observation on either side in each channel. An edge with
-   no observations has weight zero.
-
-   Let $w$ denote this depth score and $p$ the fraction of matching
-   nonempty PMH registers (matches divided by sketch width), corrected
-   for the median random-pair background $b_0$ on large contigs.
-   For $b_0<1$, use $p=\mathrm{clip}((\mathrm{matches}/k-b_0)/(1-b_0),0,1-10^{-6})$
-   with $k$ registers. Apply the depth cutoff first. For surviving pairs,
-   Fisher receives
-
-   $$w'=\tau+p(w-\tau).$$
-
-   PMH scales the margin above the cutoff, leaving the retained edge set
-   unchanged. Compute the PMH support for this step in double precision.
-   The single-precision values in the neighbour heaps can round differently.
-   Optional GFA links keep their fixed weight.
+   $s_U=1$ so the absolute channel determines the score.
 
    For **three or more samples**, store $\sqrt{U_j/(\lambda+\sum_t U_t)}$,
    where $\lambda$ is the mean MAPQ depth over large contigs and samples.
    A zero denominator gives a zero vector. Use Spearman correlation with
    average ranks for ties as $s_U$, clipping negative values to zero.
-   A constant profile gives zero correlation support. The edge weight
-   is $\min(s_A,s_U)$.
+   A constant profile gives zero correlation support.
+
+   **At every sample count**, discard pairs with no observed depth in
+   either channel. Apply the same coverage cutoff to all other PMH candidates.
+
+   $$C=\min(s_A,s_U),\qquad C\ge\tau.$$
+
+   For each surviving pair, the Fisher edge weight is
+
+   $$w=\begin{cases}
+   \tau+p(C-\tau), & m\in\{1,2\},\\
+   C, & m\ge 3.
+   \end{cases}$$
+
+   With one or two samples, PMH scales only the margin above the cutoff.
+   Here $p$ is the fraction of matching nonempty PMH registers corrected
+   for the median random-pair background $b_0$ on large contigs.
+   For $b_0<1$, use $p=\mathrm{clip}((\mathrm{matches}/k-b_0)/(1-b_0),0,1-10^{-6})$
+   with $k$ registers. Compute this support in double precision.
+   The single-precision values in the neighbour heaps can round differently.
+   Optional GFA links keep their fixed weight.
 
    Edges below `tau = 0.7153318629591614` are dropped. This fixed cutoff
    is the neutral point at which two equal-weight Fisher supports have the
