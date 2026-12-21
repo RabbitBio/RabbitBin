@@ -162,7 +162,7 @@ coordinate $j$ in either channel, form the length-weighted centre
 $$\mu_{Bj}=\frac{\sum_{i\in B}L_i x_{ij}}{\sum_{i\in B}L_i}.$$
 
 Let $\mathcal F$ contain all Fisher clusters with at least two members.
-Estimate each coordinate's scale once from this partition. Each cluster
+Estimate each coordinate's scale once before splitting. Each cluster
 contributes equally, regardless of how many contigs it contains.
 
 $$v_j = \frac{1}{|\mathcal F|}\sum_{B\in\mathcal F}
@@ -178,10 +178,31 @@ The implementation stores $1/(2v_j)$ and accumulates the joint sum in
 coordinate order over all $2m$ terms. The graph cutoff $\tau$ applies
 during graph construction. Refinement uses an inclusive unit radius.
 
+### One depth-based split per eligible Fisher cluster
+
+Consider each Fisher cluster with $n\ge 3$ contigs and a total length
+of at least `--min-bin-size` (default 200,000 bp). Represent each
+member by $\log(1+Z)$ applied to every raw depth in both channels.
+For each $k=2,\ldots,\min(6,n-1)$, run K-means++ with ten starts and up
+to 200 Lloyd iterations per start. Keep the first fit with the smallest
+within-cluster sum of squared distances.
+
+For each $k$, score the retained fit by mean Euclidean silhouette on up to
+600 randomly sampled members. A singleton contributes zero. Skip samples containing only one
+cluster or only singletons. Choose the highest score, preferring smaller
+$k$ on ties. Accept the split only if the score reaches **0.70**. Each
+parent has its own random stream derived from `--seed` and its original
+traversal index, independent of worker scheduling.
+
+Recompute the length-weighted centres and marker sets of the nonempty
+children. They enter global merging in parent and cluster order, even if
+shorter than `--min-bin-size`. The depth scales remain fixed. There is
+no recursive split.
+
 ### Common ranking for merging and recruitment
 
 For one or two samples, pool canonical 4-mer counts and base counts for
-each Fisher cluster without counting across contig boundaries. Sketch
+each merge unit without counting across contig boundaries. Sketch
 the pooled counts with the same background correction and register count
 as in graph construction. Repeat for the frozen cores after merging.
 Even for label-only output, these runs retain the sequence views for
@@ -189,10 +210,9 @@ pooling. With three or more samples, refinement requires no sketches.
 
 Let $P=p$ (the background-corrected PMH similarity) for one or two
 samples and $P=1$ otherwise. Depth supplies the margin, and $P$ scales
-it. On the graph the margin above the cutoff is $W-\tau$, for depth
-weight $W$. After the depth test, the Fisher weight can be written as
-$\tau+P(W-\tau)$. For three or more samples this is implemented as $W$
-directly, without reading PMH again.
+it. On the graph the margin above the cutoff is $C-\tau$. After the depth
+test, the Fisher weight can be written as $\tau+P(C-\tau)$. For three or
+more samples the implementation uses $C$ directly without reading PMH again.
 
 For a refinement distance $d$, rank by decreasing support
 
@@ -215,7 +235,7 @@ use different depth scales.
 
 ### Marker-constrained merging
 
-Pass intact Fisher clusters and isolated large contigs to the global merge.
+The global merge includes unsplit clusters, split children and isolated large contigs.
 A join requires distinct roots within $D\le 1$ and
 disjoint marker sets. With at least three samples, each current centre
 must also have a nonconstant MAPQ channel. A successful join updates the

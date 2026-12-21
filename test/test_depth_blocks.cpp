@@ -124,16 +124,54 @@ void check_dispersion() {
   q.x = {1, 1, 3, 3, 10, 10, 10, 10, 10, 10};
   q.lengths.assign(5, 2500);
   q.names.nlong = 5;
-  vector<float> weights;
-  Labels ids(5, -1);
-  fit_bins(q, {{0, 1}, {2, 3, 4}}, ids, 1, marks, weights);
+  const FisherBins groups{{0, 1}, {2, 3, 4}};
+  vector<Bin> bins;
+  for (const auto &group : groups) bins.push_back(summarize(q, group, marks));
+  const auto weights = dispersion_weights(q, groups, bins);
   expect(weights.size() == 2 && weights[0] == weights[1] && weights[0] == 0.5f,
          "dispersion estimate");
-  // Large dispersion alone never breaks up a Fisher cluster.
-  auto units = fit_bins(q, {{0, 1}, {2}}, ids, 1, marks, weights);
-  expect(units.size() == 2 && units[0].bp == 5000 && units[1].bp == 2500 &&
-             ids[0] == ids[1] && ids[0] != ids[2] && units[0].markers == marks[0],
+  const auto singleton = summarize(q, {2}, marks);
+  expect(bins[0].bp == 5000 && singleton.bp == 2500 && singleton.mean == vector<float>{10, 10} &&
+             bins[0].markers == marks[0],
          "intact cluster and singleton");
+}
+
+void check_depth_split() {
+  DepthFeatures m;
+  m.d = 2;
+  m.lengths.assign(14, 50000);
+  m.names.nlong = m.lengths.size();
+  vector<float> raw;
+  vector<MarkerSet> marks(m.names.nlong);
+  for (size_t i = 0; i < m.names.nlong; ++i) {
+    // The last four members form a homogeneous parent.
+    const float u = i < 9 && i % 2 ? 1.f : 100.f;
+    raw.insert(raw.end(), {100.f, u});
+    m.x.insert(m.x.end(), {10.f, u});
+    marks[i].set(i);
+  }
+  m.raw_large = raw.data();
+  // The first mixed parent is one base too short. The next is exactly
+  // eligible. Both children must reach merging, even at only 100 kb.
+  m.lengths[1] -= 1;
+  const FisherBins original{{0}, {1,2,3,4}, {5,6,7,8}, {9,10,11,12}, {13}};
+  for (int workers : {1, 4}) {
+    auto groups = original;
+    vector<Bin> bins;
+    for (const auto &g : groups) bins.push_back(summarize(m, g, marks));
+    split_groups(m, groups, bins, marks, 200000, workers, 42);
+    expect(groups.size() == 6 && bins.size() == 6 && groups[0] == original[0] &&
+           groups[1] == original[1] && groups[4] == original[3] && groups[5] == original[4],
+           "split gate, homogeneous parent or traversal order");
+    for (size_t c : {2, 3}) {
+      const auto &child = groups[c];
+      expect(child == vector<size_t>{5, 7} || child == vector<size_t>{6, 8},
+             "split must use the MAPQ channel and keep original member order");
+      expect(bins[c].markers == (marks[child[0]] | marks[child[1]]) && bins[c].bp == 100000 &&
+             bins[c].mean == vector<float>{10.f, m.row(child[0])[1]}, "child summary");
+    }
+    expect(groups[2] != groups[3], "repeated split child");
+  }
 }
 
 void exclusive_recruitment() {
@@ -281,6 +319,7 @@ int main() {
   verify_pmh_ranking();
   exclusive_recruitment();
   check_dispersion();
+  check_depth_split();
   batch_reference();
   verify_rules();
   cout << "PASS " << checks << " checks\n";

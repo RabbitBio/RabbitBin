@@ -8,7 +8,7 @@
  * Composition similarity uses weighted ProbMinHash4 on canonical 4-mers.
  *
  * Marker groups constrain Fisher label moves, global merges and recruitment.
- * The scored graph is unchanged and Fisher clusters enter merging intact.
+ * A single log-depth split can separate heterogeneous Fisher clusters before merging.
  */
 
 #ifdef RABBITBIN_FUSE
@@ -1736,7 +1736,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       ("audit-graph-gold", po::value<std::string>(&g_audit_graph_gold), "Diagnostic only: audit production candidate/retained edges against CAMI gold without affecting binning")
       ("audit-graph-out", po::value<std::string>(&g_audit_graph_out), "[--audit-graph-gold] Output TSV (default: <output>.graph_audit.tsv)")
       ("full-header", po::value<bool>(&fullHeader)->zero_tokens(), "Keep full FASTA headers")
-      ("min-bin-size,s", po::value<size_t>(&min_bin_bp)->default_value(200000), "Minimum merged core size before recruitment (bp)")
+      ("min-bin-size,s", po::value<size_t>(&min_bin_bp)->default_value(200000), "Minimum cluster size for splitting and merged core size for recruitment (bp)")
       ("threads,t", po::value<size_t>(&numThreads)->default_value(0), "Threads (0=all available CPUs)")
       ("labels-only,l", po::value<bool>(&onlyLabel)->zero_tokens(), "Output contig names only")
       ("save-matrix", po::value<bool>(&saveCls)->zero_tokens(), "Save membership matrix")
@@ -2070,7 +2070,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       }();
       const int pmh_k_mmap = g_pmh_k;
       const uint32_t pmh_m_mmap = sketch_size;
-      // One or two samples need sequence views to pool the Fisher and core sketches.
+      // One or two samples need sequence views to sketch merge units and frozen cores.
       const bool no_store_seqs_mmap = labels_only_mmap && use_ranks;
       if (labels_only_mmap) onlyLabel = true;
 
@@ -2860,7 +2860,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     const rb_marker::Pmh pmh{pooled_pmh, g_pmh_baseline};
     if (!use_ranks && (seqs.size() != nobs || small_seqs.size() != nobs1))
       throw std::runtime_error("missing contig sequences for pooled sketches");
-    auto labels = marker.refine(rb_take_fisher_bins(cls), use_ranks ? nullptr : &pmh);
+    auto labels = marker.refine(rb_take_fisher_bins(cls), seed, use_ranks ? nullptr : &pmh);
     rb_assign_bins(cls, labels);
     if (g_emit_confidence) {
       // Final IDs differ from the original propagation labels.

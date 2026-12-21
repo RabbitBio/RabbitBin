@@ -57,7 +57,7 @@ public:
   rb_tasks::InputPool &pool();
   const DepthFeatures &prepare(Inputs input);
   const std::vector<MarkerSet> &markers();
-  Labels refine(FisherBins bins, const Pmh *pmh);
+  Labels refine(FisherBins bins, uint64_t seed, const Pmh *pmh);
 private:
   struct State;
   std::unique_ptr<State> s;

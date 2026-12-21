@@ -20,12 +20,17 @@ configured with `-DRABBITBIN_ENABLE_MAP=ON`.
 ## Dual-channel coverage
 
 Each sample contributes an all-read channel and a MAPQ-filtered channel.
+The graph uses the smaller of two channel means, one for absolute depth
+and one for relative coverage. Relative coverage uses depth ratios for
+one or two samples and Spearman correlations for three or more.
+
 During Fisher propagation, a shared marker blocks a move to the winning
 label. [Post-clustering](pipeline.md#post-clustering) estimates depth
-variation from intact Fisher clusters. Global merging and recruitment
-share the same distance. The two channels must select
-the same unique nearest core when the query has MAPQ signal. With one or
-two samples and no MAPQ signal, the query uses joint distance. With three
+variation before testing eligible clusters for a single K-means split.
+Global merging and recruitment share the same distance. With one or two
+samples, PMH similarity also affects both rankings. The two channels must
+select the same unique core when the query has MAPQ signal. With one or
+two samples and no MAPQ signal, the query uses the joint score. With three
 or more samples, constant MAPQ profiles cannot form new links. A shared
 marker vetoes recruitment after the target is chosen. Core centres stay
 fixed. Recruits with markers reserve their groups in increasing distance
@@ -62,7 +67,7 @@ rabbitbin amber \
 | `-t, --threads` | 0 (all) | Use available CPUs by default. An explicit request is capped by CPU affinity, CPU quota and the OpenMP thread limit. |
 | `-m, --min-contig` | 2500 | Minimum length of a clustered contig (must be ≥1500) |
 | `--min-small-contig` | 1000 | Minimum length of a recruitable short contig (must be ≥1000); shorter contigs are discarded |
-| `-s, --min-bin-size` | 200000 | Minimum merged core length before recruitment (bp) |
+| `-s, --min-bin-size` | 200000 | Minimum Fisher cluster length for splitting and merged core length for recruitment (bp) |
 | `--max-edges` | 200 | Maximum PMH neighbours per contig among production-feasible pairs, before mutual filtering |
 | `--sketch-m` | 500 | Number of ProbMinHash registers |
 | `--validate-pmh-gold` | — | Evaluate sequence-only PMH top-N neighbourhoods against CAMI gold, write TSV, and exit |

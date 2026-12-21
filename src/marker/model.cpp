@@ -105,34 +105,30 @@ bool try_join(vector<Bin> &bins, Labels &parent, int a, int b, const vector<floa
   return true;
 }
 
-// Consume the input lists here so their storage is freed before merging.
-vector<Bin> fit_bins(const DepthFeatures &m, FisherBins members, Labels &labels,
-                     int threads, const vector<MarkerSet> &markers,
-                     vector<float> &weights) {
-  // Accumulate each centre in the original contig order, weighted by length.
-  vector<Bin> bins(members.size());
-  rb_tasks::dynamic(bins.size(), threads, [&](size_t b) {
-    auto &bin = bins[b];
-    for (size_t i : members[b]) {
-      labels[i] = int32_t(b);
-      bin.markers |= markers[i];
-    }
-    if (members[b].size() == 1) {
-      const size_t i = members[b].front();
-      bin.bp = m.lengths[i];
-      bin.mean.assign(m.row(i), m.row(i) + m.d);
-      return;
-    }
-    vector<double> sum(m.d);
-    for (size_t i : members[b]) {
-      bin.bp += m.lengths[i];
-      const auto *x = m.row(i);
-      for (int j = 0; j < m.d; ++j) sum[j] += double(m.lengths[i]) * x[j];
-    }
-    bin.mean.resize(m.d);
-    for (int j = 0; j < m.d; ++j) bin.mean[j] = float(sum[j] / bin.bp);
-  });
+// Preserve the member order when accumulating length-weighted centres.
+Bin summarize(const DepthFeatures &m, const vector<size_t> &members, const vector<MarkerSet> &marks) {
+  Bin bin;
+  if (members.size() == 1) {
+    const size_t i = members.front();
+    bin.bp = m.lengths[i];
+    bin.markers = marks[i];
+    bin.mean.assign(m.row(i), m.row(i) + m.d);
+    return bin;
+  }
+  vector<double> sum(m.d);
+  for (size_t i : members) {
+    bin.bp += m.lengths[i];
+    bin.markers |= marks[i];
+    const auto *x = m.row(i);
+    for (int j = 0; j < m.d; ++j) sum[j] += double(m.lengths[i]) * x[j];
+  }
+  bin.mean.resize(m.d);
+  for (int j = 0; j < m.d; ++j) bin.mean[j] = float(sum[j] / bin.bp);
+  return bin;
+}
 
+vector<float> dispersion_weights(const DepthFeatures &m, const FisherBins &members,
+                                 const vector<Bin> &bins) {
   // Singletons cannot estimate within-bin dispersion. Each other
   // Fisher bin contributes once, using its own n-1 divisor.
   // Every varying coordinate thus has mean normalized dispersion one.
@@ -152,13 +148,60 @@ vector<Bin> fit_bins(const DepthFeatures &m, FisherBins members, Labels &labels,
     for (int j = 0; j < m.d; ++j) scatter[j] += residual[j] / (group.size() - 1);
   }
   // Store 1/(2v) once. Keep the historical fallback for zero scatter.
-  weights.resize(m.d);
+  vector<float> weights(m.d);
   for (int j = 0; j < m.d; ++j) {
     const float v = count ? float(scatter[j] / count) : 0.f;
     weights[j] = .5f / (v > 0 ? v : 1e-8f);
   }
 
-  return bins;
+  return weights;
+}
+
+// Only a parent is subject to the size gate. A short child still participates
+// in the global merge. Flatten children in parent order, then cluster order.
+void split_groups(const DepthFeatures &m, FisherBins &groups, vector<Bin> &bins,
+                  const vector<MarkerSet> &marks, size_t minimum, int threads, uint64_t seed) {
+  struct Split {
+    size_t parent;
+    FisherBins children;
+    vector<Bin> summaries;
+  };
+  vector<Split> trials;
+  for (size_t b = 0; b < groups.size(); ++b)
+    if (groups[b].size() >= 3 && bins[b].bp >= minimum) trials.push_back({b, {}, {}});
+  if (trials.empty()) return;
+  if (!m.raw_large) throw invalid_argument("missing raw depth for bin splitting");
+
+  rb_tasks::dynamic(trials.size(), threads, [&](size_t i) {
+    auto &trial = trials[i];
+    trial.children = split_by_depth(m, groups[trial.parent], trial.parent, seed);
+    for (const auto &child : trial.children)
+      trial.summaries.push_back(summarize(m, child, marks));
+  });
+  size_t count = groups.size();
+  for (const auto &trial : trials)
+    if (!trial.children.empty()) count += trial.children.size() - 1;
+  if (count == groups.size()) return;
+
+  FisherBins units;
+  vector<Bin> centres;
+  units.reserve(count);
+  centres.reserve(count);
+  auto next = trials.begin();
+  for (size_t b = 0; b < groups.size(); ++b) {
+    if (next != trials.end() && next->parent == b) {
+      auto &trial = *next++;
+      if (!trial.children.empty()) {
+        for (auto &child : trial.children) units.push_back(std::move(child));
+        for (auto &bin : trial.summaries) centres.push_back(std::move(bin));
+        continue;
+      }
+    }
+    units.push_back(std::move(groups[b]));
+    centres.push_back(std::move(bins[b]));
+  }
+  groups = std::move(units);
+  bins = std::move(centres);
 }
 
 // A block holds one centre per mask bit. Traverse coordinates in their
@@ -388,17 +431,29 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
 } // namespace
 
 Labels refine_partition(const DepthFeatures &m, FisherBins groups, size_t minimum, int threads,
-                        const vector<MarkerSet> &marks, const Pmh *pmh) {
+                        const vector<MarkerSet> &marks, uint64_t seed, const Pmh *pmh) {
   Labels labels(m.lengths.size(), -1);
   if (groups.empty()) return labels;
   if (m.d <= 0 || m.d % 2 || m.x.size() != m.lengths.size() * size_t(m.d))
     throw invalid_argument("invalid dual-depth matrix dimensions");
-  vector<float> weights;
   if (marks.size() != labels.size()) throw runtime_error("missing contig marker sets");
-  vector<MarkerSet> core_marks;
+
+  // Estimate the common metric on Fisher parents exactly once. Only new
+  // children need new centres, marker sets and (for small sample counts) PMH.
+  vector<Bin> bins(groups.size());
+  rb_tasks::dynamic(groups.size(), threads, [&](size_t b) {
+    bins[b] = summarize(m, groups[b], marks);
+  });
+  const auto weights = dispersion_weights(m, groups, bins);
+  split_groups(m, groups, bins, marks, minimum, threads, seed);
+  rb_tasks::each(groups.size(), threads, [&](size_t b) {
+    for (size_t i : groups[b]) labels[i] = int32_t(b);
+  });
+
   Ranking ranking{pmh, {}};
   ranking.build(groups, threads);
-  auto bins = fit_bins(m, std::move(groups), labels, threads, marks, weights);
+  FisherBins().swap(groups);
+  vector<MarkerSet> core_marks;
   const auto centres = merge_bins(std::move(bins), weights, labels, minimum, threads, core_marks, ranking);
   if (pmh) {
     // The initial order is fixed during merging. Re-pool only the frozen cores.

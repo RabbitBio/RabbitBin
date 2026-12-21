@@ -24,6 +24,7 @@ DepthFeatures prepare_depth(Inputs in, rb_tasks::InputPool &pool) {
   DepthFeatures m{};
   m.d = d;
   m.names = in.names;
+  m.raw_large = in.large;
   m.lengths = std::move(in.lengths);
   m.x.resize(n * d);
   const bool stabilize_mapq = rb_coverage::uses_ranks(samples);

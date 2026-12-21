@@ -14,13 +14,14 @@ skips this screen and uses within-sample depth ratios for relative coverage.
 edges by label. A contig moves only when the winning label has higher support
 than its current label and shares no marker group with the contig.
 [Post-clustering](docs/pipeline.md#post-clustering)
-estimates a depth scale for each sample and channel from the intact Fisher
-clusters, merges compatible groups and recruits unassigned contigs into
-fixed cores. With one or two samples, PMH similarity also weights graph
-edges and ranks merge and recruitment candidates. With three or more
+estimates depth variation from the Fisher clusters. A single K-means pass
+splits eligible clusters when the best mean silhouette reaches 0.70.
+RabbitBin then merges compatible groups and recruits unassigned contigs
+into fixed cores. With one or two samples, PMH similarity also weights
+graph edges and ranks merge and recruitment candidates. With three or more
 samples, depth alone determines these weights and rankings. Both observed
-channels must agree on a unique target. Merging and recruitment preserve marker exclusivity across
-contigs, including those recruited in the same pass.
+channels must agree on a unique target. Marker groups remain exclusive
+across contigs, including those recruited in the same pass.
 Binning works offline without Python or external `samtools`.
 
 [Install](#installation) · [Prepare inputs](#input-requirements) ·

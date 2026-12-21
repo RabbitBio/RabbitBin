@@ -43,7 +43,7 @@ const vector<MarkerSet> &Pipeline::markers() {
   return s->marks;
 }
 
-Labels Pipeline::refine(FisherBins bins, const Pmh *pmh) {
-  return refine_partition(s->depth, std::move(bins), s->minimum, s->threads, markers(), pmh);
+Labels Pipeline::refine(FisherBins bins, uint64_t seed, const Pmh *pmh) {
+  return refine_partition(s->depth, std::move(bins), s->minimum, s->threads, markers(), seed, pmh);
 }
 } // namespace rb_marker

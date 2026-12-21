@@ -63,7 +63,7 @@ static void check_depth() {
   Inputs input{{nullptr, nullptr, 2}, {2500, 3000, 1500}, large, small, 2};
   const auto depth = prepare_depth(input, pool);
   const std::vector<float> expected = {2, 3, 0, 4, 1, 0, 0, 0, 0, 4, 1, 2};
-  if (depth.d != 4 || depth.x != expected)
+  if (depth.d != 4 || depth.x != expected || depth.raw_large != large)
     throw std::runtime_error("low-sample depth transform");
 
   // Three samples use the long rows for the prior and damp the short row too.
@@ -96,11 +96,11 @@ static void check_cores_and_queries() {
       {1, 1, 3, 3, 3, 3, 5, 5, 2, 2, 2, 2, 3, 2, 2, 4, 4, 4, 0, 0, 2, 2, 2, 0, 10, 10}};
   const auto marks = marker_presence(depth.names, "a 9 7\nc 9\ne 7\nf 11\nk 11\n");
   for (int n : {1, 4}) {
-    const auto ids = refine_partition(depth, {{0, 1}, {2, 3}}, 5000, n, marks);
+    const auto ids = refine_partition(depth, {{0, 1}, {2, 3}}, 5000, n, marks, 42);
     if (ids != Labels{0, 0, 1, 1, -1, 0, -1, -1, 1, -1, -1, 0, -1})
       throw std::runtime_error("frozen cores, veto, tied or conflicting channel");
-    if (refine_partition(depth, {}, 5000, n, marks) != Labels(13, -1) ||
-        refine_partition(depth, {{0, 1}, {2, 3}}, 5001, n, marks) != Labels(13, -1))
+    if (refine_partition(depth, {}, 5000, n, marks, 42) != Labels(13, -1) ||
+        refine_partition(depth, {{0, 1}, {2, 3}}, 5001, n, marks, 42) != Labels(13, -1))
       throw std::runtime_error("empty core set");
   }
   Bin a{5000, {}, {1, 2}}, b{10000, {}, {4, 5}};
@@ -118,6 +118,57 @@ static void check_cores_and_queries() {
     return;
   }
   throw std::runtime_error("accepted invalid marker ID");
+}
+
+static void check_split_restarts() {
+  // Exercise both the 600-member silhouette sample and parallel restarts.
+  DepthFeatures m;
+  m.d = 2;
+  std::vector<float> raw;
+  std::vector<size_t> members;
+  for (size_t i = 0; i < 1026; ++i) {
+    raw.insert(raw.end(), {i % 2 ? 99.f : 2.f, 1.f});
+    members.push_back(i);
+  }
+  m.raw_large = raw.data();
+  const auto expected = split_by_depth(m, members, 3, 42);
+  if (expected.size() != 2 || expected[0].size() != 513 || expected[1].size() != 513)
+    throw std::runtime_error("unbalanced split of separated profiles");
+  rb_tasks::run(4, [&] {
+    if (split_by_depth(m, members, 3, 42) != expected)
+      throw std::runtime_error("split changed with parallel restart order");
+  });
+  if (!split_by_depth(m, {0, 1}, 0, 42).empty() ||
+      !split_by_depth(m, {0, 1, 2}, 0, 42).empty())
+    throw std::runtime_error("insufficient support for splitting a tiny parent");
+}
+
+static void check_split_to_recruitment() {
+  // Two 100 kb children each need a matching singleton to reach the core
+  // threshold. A sketch pooled over the unsplit parent cannot do this.
+  const float raw[] = {1,1, 100,100, 1,1, 100,100, 1,1, 100,100};
+  const float small[] = {1,1, 100,100, 1,1};
+  Inputs input{{nullptr, nullptr, 6, 3},
+               {50000,50000,50000,50000,100000,100000,1000,1000,1000}, raw, small, 1};
+  rb_tasks::InputPool pool(2);
+  const auto depth = prepare_depth(input, pool);
+  pool.finish();
+  const Pmh pmh{[](const std::vector<size_t> &group) {
+    const auto mode = group.front() % 2;
+    for (auto i : group)
+      if (i % 2 != mode) return Pmh::Signature{0};
+    return Pmh::Signature{uint32_t(mode + 1)};
+  }, 0.};
+  std::vector<MarkerSet> marks(9);
+  marks[0].set(7);
+  marks[8].set(7);
+  for (int workers : {1, 4}) {
+    const auto ids = refine_partition(depth, {{0,1,2,3}, {4}, {5}}, 200000, workers, marks, 42, &pmh);
+    if (ids[0] < 0 || ids[1] < 0 || ids[0] == ids[1] || ids[8] != -1)
+      throw std::runtime_error("split children must form two marker-exclusive cores");
+    for (size_t i = 2; i < 8; ++i)
+      if (ids[i] != ids[i % 2]) throw std::runtime_error("incorrect child pooling or recruitment");
+  }
 }
 
 static void check_ordered_merges() {
@@ -140,9 +191,9 @@ static void check_ordered_merges() {
     }
     depth.names = {names.data(), nullptr, n};
     const auto marks = marker_presence(depth.names, hits);
-    auto expected = refine_partition(depth, groups, 2500, 1, marks);
+    auto expected = refine_partition(depth, groups, 2500, 1, marks, 42);
     for (int workers : {2, 3, 4, 7})
-      if (refine_partition(depth, groups, 2500, workers, marks) != expected)
+      if (refine_partition(depth, groups, 2500, workers, marks, 42) != expected)
         throw std::runtime_error("ordered merge changed when a root or marker was updated");
   }
 }
@@ -152,6 +203,8 @@ int main() {
   check_shared_workers();
   check_depth();
   check_cores_and_queries();
+  check_split_restarts();
+  check_split_to_recruitment();
   check_ordered_merges();
-  std::cout << "Checked input, merging and exclusive recruitment\n";
+  std::cout << "Checked input, splitting, merging and exclusive recruitment\n";
 }
