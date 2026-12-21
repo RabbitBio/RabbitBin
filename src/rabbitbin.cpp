@@ -2648,7 +2648,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   verbose_message("Edge weighting: S=%zu, %s, coverage columns=%zu\n",
                   g_coverage_samples,
                   use_ranks ? "min(mean absolute similarity, mean rank correlation)"
-                            : "min(all-read similarity, MAPQ ratios) with PMH margin scaling",
+                            : "min(mean absolute similarity, mean depth ratio) with PMH margin scaling",
                   num_depth_samples);
   {
     g_pmh_m    = sketch_size;

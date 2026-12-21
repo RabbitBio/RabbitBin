@@ -3,13 +3,13 @@
 RabbitBin groups assembled metagenomic contigs into genome bins using sequence
 composition, coverage and marker genes. `rabbitbin bin` reads
 an assembly FASTA and coordinate-sorted BAMs. It builds one sparse graph
-from ProbMinHash sketches and dual-channel depth. With three or more samples,
-the mean of the all-read and MAPQ-filtered Spearman correlations screens
-pairs before mutual neighbour selection. The graph then takes the smaller
-of this mean and the mean of the two absolute depth similarities.
-With one or two samples, it skips rank screening and combines all-read
-depth similarity with MAPQ depth ratios. See [graph construction](docs/pipeline.md)
-for the edge weights.
+from ProbMinHash sketches and dual-channel depth. [Graph scoring](docs/pipeline.md)
+averages the all-read and MAPQ-filtered similarities separately for absolute
+depth and relative coverage, then takes the smaller of the two means.
+For three or more samples, the mean Spearman correlation also screens
+pairs before mutual neighbour selection. For one or two samples, RabbitBin
+skips this screen and uses within-sample depth ratios for relative coverage.
+
 [Fisher label propagation](docs/pipeline.md#clustering) combines all incident
 edges by label. A contig moves only when the winning label has higher support
 than its current label and shares no marker group with the contig.

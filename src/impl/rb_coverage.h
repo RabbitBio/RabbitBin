@@ -12,8 +12,8 @@ namespace rb_coverage {
 // Neutral point of two equal-weight Fisher supports.
 inline constexpr double cutoff = 0.7153318629591614;
 
-// Ranks supply the trend for three or more samples. Otherwise retain
-// MAPQ depths for ratios and use PMH support after neighbour selection.
+// Use rank correlations from three samples onward. Smaller profiles use
+// within-sample depth ratios and PMH support after neighbour selection.
 inline constexpr bool uses_ranks(std::size_t samples) { return samples >= 3; }
 
 inline bool observed(const float *row, int d) {
@@ -57,28 +57,30 @@ inline double project_ranks(const float *row, float *out, int samples, int8_t *t
   return 0.;
 }
 
-inline double absolute_term(float x, float y, double factor) {
-  return std::abs(double(x) - y) * factor;
-}
-
-inline double absolute_similarity(double sum, int samples) {
+// Square roots retain the input precision. Normalize differences by the
+// corresponding sample mean, then clip each channel before averaging.
+inline double absolute_similarity(const float *x, const float *y,
+                                  const double *factors, int samples) {
+  double sum = 0.;
+  for (int j = 0; j < samples; ++j)
+    sum += std::abs(double(x[j]) - y[j]) * factors[j];
   return std::max(0., 1. - sum / samples);
 }
 
-struct Ratios {
+// Each channel contributes one vote, even when the number of observed
+// samples differs. Joint absence across a channel gives a ratio of one.
+inline double ratio_similarity(const float *x, const float *y, int samples) {
   double sum = 0.;
   int count = 0;
-
-  void add(double x, double y) {
-    const double hi = std::max(x, y);
+  for (int j = 0; j < samples; ++j) {
+    const double hi = std::max(x[j], y[j]);
     if (hi > 0.) {
-      sum += std::min(x, y) / hi;
+      sum += std::min(x[j], y[j]) / hi;
       ++count;
     }
   }
-  // Jointly absent MAPQ leaves the absolute similarity unchanged under min.
-  double similarity() const { return count ? sum / count : 1.; }
-};
+  return count ? sum / count : 1.;
+}
 
 struct Similarity {
   double absolute, relative;

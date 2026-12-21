@@ -1,4 +1,4 @@
-"""Check both depth channels, their minimum and the final Fisher edge weights."""
+"""Check channel means, the magnitude/trend minimum and final graph weights."""
 
 import csv
 import math
@@ -69,17 +69,17 @@ def check_edges(rows, samples, profiles):
                    for j in range(start, start + samples))
         return max(0.0, 1.0 - diff / samples)
 
+    def ratio(a, b):
+        valid = [min(x, y) / max(x, y) for x, y in zip(a, b) if max(x, y)]
+        return sum(valid) / len(valid) if valid else 1.0
+
     for key, row in rows.items():
         a, b = (profiles[row[n]] for n in ("name_i", "name_j"))
-        absolute = magnitude(a, b, 0)
-        u, v = a[samples:], b[samples:]
-        if samples >= 3:
-            # Proportions and their square roots preserve within-row order.
-            absolute = (absolute + magnitude(a, b, samples)) / 2
-            relative = (spearman(a[:samples], b[:samples]) + spearman(u, v)) / 2
-        else:
-            ratios = [min(x, y) / max(x, y) for x, y in zip(u, v) if max(x, y)]
-            relative = sum(ratios) / len(ratios) if ratios else 1.0
+        absolute = (magnitude(a, b, 0) + magnitude(a, b, samples)) / 2
+        # The stabilized MAPQ transform preserves within-row order.
+        relative_score = spearman if samples >= 3 else ratio
+        relative = (relative_score(a[:samples], b[:samples]) +
+                    relative_score(a[samples:], b[samples:])) / 2
         raw = min(absolute, relative) if any(a) or any(b) else 0.0
         weight = raw if raw >= DEFAULT_EDGE_CUTOFF else 0.0
         if samples <= 2 and weight:
@@ -152,15 +152,14 @@ def main():
                     for name, p in PROFILES.items()}
         check_edges(rows, samples, features)
         if samples <= 2:
-            near(float(rows["near_left", "near_right"]["relative"]), .75,
-                 "one and two samples both use MAPQ ratios")
-            # Two vs three MAPQ reads fail the cutoff even with near-identical total depth.
+            near(float(rows["near_left", "near_right"]["relative"]), (.9 + .75) / 2,
+                 "one and two samples average both ratios")
             weak = rows["seven_reads", "six_reads"]
-            near(float(weak["raw"]), 2 / 3, "weaker MAPQ channel")
-            assert float(weak["absolute"]) > DEFAULT_EDGE_CUTOFF
-            assert float(weak["weight"]) == 0
+            near(float(weak["raw"]), (6 / 7 + 2 / 3) / 2, "joint depth support")
+            assert float(weak["weight"]) >= DEFAULT_EDGE_CUTOFF
             missing = rows[low_mapq]
-            near(float(missing["raw"]), float(missing["absolute"]), "jointly absent MAPQ")
+            all_read = 10 / 11 if samples == 1 else (10 / 11 + 12 / 13) / 2
+            near(float(missing["relative"]), (all_read + 1) / 2, "jointly absent MAPQ")
             assert float(missing["weight"]) > 0
             assert float(rows["zero", "zero_again"]["weight"]) == 0
         else:

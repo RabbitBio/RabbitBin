@@ -79,17 +79,22 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    A column with $\bar Z_t\le 10^{-12}$ contributes zero to the sum.
    The denominator remains $m$.
 
-   For **three or more samples**, average the two absolute similarities,
-   $Q_{ij}=(Q_A(i,j)+Q_U(i,j))/2$. Use raw $U$ for $Q_U$ and reuse
-   the mean rank correlation $R_{ij}$ from screening.
+   At every sample count, average the two absolute similarities **after**
+   clipping each one. Both use raw depths, including the MAPQ channel.
 
-   For **one or two samples**, use $Q_{ij}=Q_A(i,j)$. Compute $R_{ij}$
-   as the mean of $\min(U_{it},U_{jt})/\max(U_{it},U_{jt})$ over samples
-   with a positive denominator. If there are none, set $R_{ij}=1$.
+   $$Q_{ij}=\frac{Q_A(i,j)+Q_U(i,j)}{2}.$$
 
-   **At every sample count**, discard pairs with no observed depth in
-   either channel. Require both magnitude and relative similarity to
-   reach the graph cutoff.
+   For **three or more samples**, reuse the mean rank correlation $R_{ij}$
+   from screening. For **one or two samples**, let $T_Z$ contain samples
+   where at least one contig has positive depth in channel $Z$. Compute
+
+   $$R_Z(i,j)=\frac{1}{|T_Z|}\sum_{t\in T_Z}
+   \frac{\min(Z_{it},Z_{jt})}{\max(Z_{it},Z_{jt})},
+   \qquad R_{ij}=\frac{R_A(i,j)+R_U(i,j)}{2}.$$
+
+   Set $R_Z=1$ when $T_Z$ is empty. The two channels have equal weight even
+   when their numbers of observed samples differ. Discard a pair if both
+   contigs have zero depth throughout. Require both means to reach the cutoff.
 
    $$C=\min(Q_{ij},R_{ij}),\qquad C\ge\tau.$$
 

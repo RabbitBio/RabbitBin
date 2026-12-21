@@ -88,7 +88,26 @@ static void dual_magnitudes() {
     throw std::runtime_error("absolute similarity must average both raw depth channels");
 }
 
+static void dual_ratios() {
+  // Two informative all-read samples and one informative MAPQ sample.
+  // Pooling all active columns would give 2/3 instead of 5/8.
+  const float raw[] = {4, 8, 4, 0, 4, 4, 2, 0};
+  const float prepared[] = {2, std::sqrt(8.f), 4, 0, 2, 2, 2, 0};
+  rb_coverage::PackedRanks screen(2, 2);
+  const rb_coverage::GraphCoverage graph(raw, prepared, 2, 2, screen);
+  if (graph.edge_weight(0, 1) != .625)
+    throw std::runtime_error("two-sample ratios must give the channels equal weight");
+
+  // Clip each magnitude separately, even when the MAPQ discrepancy exceeds one.
+  const float single[] = {16, 16, 16, 0}, roots[] = {4, 16, 4, 0};
+  rb_coverage::PackedRanks unused(2, 1);
+  const rb_coverage::GraphCoverage one(single, roots, 2, 1, unused);
+  if (one.compare(0, 1).absolute != .5 || one.compare(0, 1).relative != .5)
+    throw std::runtime_error("clip within channels before averaging");
+}
+
 int main() {
+  dual_ratios();
   dual_ranks();
   dual_magnitudes();
   boundary(114, {31, 102, 111, 113}, false);
