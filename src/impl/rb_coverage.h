@@ -59,12 +59,15 @@ inline double project_ranks(const float *row, float *out, int samples, int8_t *t
 
 // Square roots retain the input precision. Normalize differences by the
 // corresponding sample mean, then clip each channel before averaging.
-inline double absolute_similarity(const float *x, const float *y,
-                                  const double *factors, int samples) {
-  double sum = 0.;
-  for (int j = 0; j < samples; ++j)
-    sum += std::abs(double(x[j]) - y[j]) * factors[j];
-  return std::max(0., 1. - sum / samples);
+inline double mean_absolute_similarity(const float *ax, const float *ay,
+                                       const float *ux, const float *uy,
+                                       const double *factors, int samples) {
+  double a = 0., u = 0.;
+  for (int j = 0; j < samples; ++j) {
+    a += std::abs(double(ax[j]) - ay[j]) * factors[j];
+    u += std::abs(double(ux[j]) - uy[j]) * factors[j + samples];
+  }
+  return .5 * (std::max(0., 1. - a / samples) + std::max(0., 1. - u / samples));
 }
 
 // Each channel contributes one vote, even when the number of observed

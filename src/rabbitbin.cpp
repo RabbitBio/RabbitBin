@@ -131,7 +131,7 @@ static inline uint16_t fold_win16(uint32_t w) { return rabbit_pmh::fold16(w); }
 static inline uint32_t pmh_match_bytes(size_t i, size_t j) {
   const size_t blocks = (size_t(g_pmh_m) + 63) / 64;
   // The masked kernel ignores both padding and genuinely empty registers.
-  static const auto count = rb_winners::counter(false);
+  static const auto count = rb_winners::counters(false).pair;
   return count(g_win8.data() + i * blocks, g_win8.data() + j * blocks, blocks);
 }
 

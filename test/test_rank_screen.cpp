@@ -8,23 +8,27 @@
 // Check both the selected kernel and the portable screen against the
 // original double calculation, including nonaligned and partial tiles.
 static void verify(const std::vector<float> &rows, int m,
-                   const rb_coverage::PackedRanks *ranks) {
+                   rb_coverage::PackedRanks *ranks, bool grouped = false) {
   const size_t stride = 2 * m, count = rows.size() / stride;
   auto row = [&](size_t i) { return rows.data() + i * stride; };
+  const rb_coverage::RankOrder identity;
+  const size_t active = grouped ? ranks->group_rows(rows.data(), count) : count;
   for (size_t side : {1, 3, 4, 5, 15, 16, 17, 31, 32, 63, 77}) {
     std::vector<unsigned> visits(count * count);
-    for (size_t start = 0; start < count; start += side) {
-      const size_t stop = std::min(count, start + side);
-      rb_coverage::RankTile tile(row(start), m, stop - start);
+    for (size_t start = 0; start < active; start += side) {
+      const size_t stop = std::min(active, start + side);
+      rb_coverage::RankTile tile(rows.data(), m, start, stop, identity);
       for (size_t i = 0; i < stop; i += 9) {
         const size_t end = std::min(i + 9, stop - 1);
         auto visit = [&](size_t x, size_t y) {
-          if (x < i || x >= end || y < start || y >= stop || x >= y)
+          if (x >= count || y >= count || x == y) throw std::runtime_error("invalid contig ID");
+          if (!grouped && (x < i || x >= end || y < start || y >= stop || x >= y))
             throw std::runtime_error("out-of-tile rank pair");
+          if (x > y) std::swap(x, y);
           ++visits[x * count + y];
         };
         if (ranks) ranks->visit(rows.data(), i, end, start, stop, visit);
-        else tile.visit(rows.data(), i, end, start, visit);
+        else tile.visit(rows.data(), i, end, visit);
       }
     }
     for (size_t i = 0; i < count; ++i)
@@ -49,6 +53,7 @@ static void boundary(int m, std::initializer_list<int> swaps, bool passes) {
   if ((score >= rb_coverage::cutoff) != passes || std::abs(score - rb_coverage::cutoff) > 1e-6)
     throw std::runtime_error("invalid cutoff fixture");
   verify(rows, m, &ranks);
+  verify(rows, m, &ranks, true);
   verify(rows, m, nullptr);
 }
 
@@ -71,6 +76,7 @@ static void dual_ranks() {
   project(4, down, up, 0.);
   project(5, down, down, -1.);
   verify(rows, 3, &ranks);
+  verify(rows, 3, &ranks, true);
   verify(rows, 3, nullptr);
 }
 
@@ -106,7 +112,20 @@ static void dual_ratios() {
     throw std::runtime_error("clip within channels before averaging");
 }
 
+static void empty_profiles() {
+  for (int m : {1, 2, 3, 5}) {
+    std::vector<float> empty(4 * m);
+    rb_coverage::PackedRanks screen(2, m);
+    rb_coverage::GraphCoverage graph(empty.data(), empty.data(), 2, m, screen);
+    if (graph.edge_weight(0, 1) != 0.)
+      throw std::runtime_error("joint absence cannot support an edge");
+    if (m >= 3 && screen.group_rows(graph.rank_rows(), 2) != 0)
+      throw std::runtime_error("constant ranks cannot pass the screen");
+  }
+}
+
 int main() {
+  empty_profiles();
   dual_ratios();
   dual_ranks();
   dual_magnitudes();
@@ -124,6 +143,8 @@ int main() {
         for (size_t j = 0; j < stride; ++j)
           raw[j] = float(i % 11 ? rng() % 5 : 0);
       if (i == 3) std::iota(raw.begin(), raw.end(), 1.f);
+      // Interleave matching ranks with independent ranks, ties and flat rows.
+      if (i % 3 == 1) std::copy_n(raw.begin(), m, raw.begin() + m);
       rb_coverage::project_ranks(raw.data(), reference.data(), m);
       rb_coverage::project_ranks(raw.data() + m, reference.data() + m, m);
       ranks.project_row(i, raw.data(), raw.data() + m, row(i));
@@ -131,6 +152,7 @@ int main() {
         throw std::runtime_error("rank packing changed the original projection");
     }
     verify(rows, m, &ranks);
+    verify(rows, m, &ranks, true);
     // Include dots separated by a single binary32 step across the cutoff.
     std::fill_n(row(0), 3 * stride, 0.f);
     row(0)[0] = row(0)[m] = 1.f;

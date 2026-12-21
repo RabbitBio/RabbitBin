@@ -12,6 +12,7 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
   rb_coverage::PackedRanks screen(nobs, g_coverage_samples);
   rb_coverage::GraphCoverage coverage(&depth_matrix(0, 0), prepared, nobs, g_coverage_samples, screen);
   const bool use_ranks = rb_coverage::uses_ranks(g_coverage_samples);
+  const size_t active = screen.group_rows(coverage.rank_rows(), nobs);
   const bool win16 = (g_win_bits == 16);
   const bool comp_ee = g_pmh_m >= 16 &&
                        (!g_win8.empty() || (win16 ? !g_win16.empty() : !g_win_flat.empty())) &&
@@ -32,7 +33,7 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
     verbose_message("Lossless PMH byte codes: %zu bytes per row including padding (%s)\n",
                     blocks * sizeof(WinnerBlock), complete ? "dense" : "masked");
   }
-  const auto count_bytes = rb_winners::counter(complete);
+  const auto count = rb_winners::counters(complete);
   // Padding matches only on the dense path, which skips the zero test.
   const uint32_t padding = complete ? uint32_t(64 * blocks - g_pmh_m) : 0;
 
@@ -231,14 +232,14 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
     // the height below: b blocks per axis give b*(b+1)/2 tasks.
     if (!use_ranks && !getenv("RABBIT_TILE") && !getenv("RABBIT_JTILE")) {
       const size_t blocks_per_axis = size_t(std::ceil(std::sqrt(2.0 * want_tiles)));
-      const size_t side = (nobs + blocks_per_axis - 1) / blocks_per_axis;
+      const size_t side = (active + blocks_per_axis - 1) / blocks_per_axis;
       J_TILE = std::min(J_TILE, std::max<size_t>(10, side));
     }
-    const size_t nj_tiles = (nobs + J_TILE - 1) / J_TILE;
+    const size_t nj_tiles = (active + J_TILE - 1) / J_TILE;
     if (nj_tiles > 0) {
       size_t min_i_tiles = (want_tiles + nj_tiles - 1) / nj_tiles;
       if (min_i_tiles < 1) min_i_tiles = 1;
-      size_t cap = (nobs + min_i_tiles - 1) / min_i_tiles;
+      size_t cap = (active + min_i_tiles - 1) / min_i_tiles;
       if (cap < J_TILE) cap = J_TILE;
       if (I_TILE > cap) I_TILE = cap;
     }
@@ -250,23 +251,23 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
   // above the diagonal.  Straddling tiles clamp j_begin per row to max(jj,i+1).
   std::vector<std::pair<uint32_t, uint32_t>> tilepairs;
   {
-    const size_t ni_tiles = (nobs + I_TILE - 1) / I_TILE;
-    const size_t nj_tiles = (nobs + J_TILE - 1) / J_TILE;
+    const size_t ni_tiles = (active + I_TILE - 1) / I_TILE;
+    const size_t nj_tiles = (active + J_TILE - 1) / J_TILE;
     tilepairs.reserve(ni_tiles * nj_tiles);
     // Traverse diagonals on dense graphs so concurrent tiles do not
     // all contend for the same first rows. Screening makes updates
     // sparse for larger sample counts, where row reuse is preferable.
     if (!use_ranks) {
       for (size_t offset = 0; offset < nj_tiles; ++offset) {
-        for (size_t ii = 0; ii < nobs; ii += I_TILE) {
+        for (size_t ii = 0; ii < active; ii += I_TILE) {
           const size_t jj = ((ii + 1) / J_TILE + offset) * J_TILE;
-          if (jj >= nobs) break;
+          if (jj >= active) break;
           tilepairs.emplace_back(uint32_t(ii), uint32_t(jj));
         }
       }
     } else {
-      for (size_t ii = 0; ii < nobs; ii += I_TILE)
-        for (size_t jj = ((ii + 1) / J_TILE) * J_TILE; jj < nobs; jj += J_TILE)
+      for (size_t ii = 0; ii < active; ii += I_TILE)
+        for (size_t jj = ((ii + 1) / J_TILE) * J_TILE; jj < active; jj += J_TILE)
           tilepairs.emplace_back(uint32_t(ii), uint32_t(jj));
     }
   }
@@ -355,6 +356,14 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
       rs.spin.store(0, std::memory_order_release);  // release spinlock
     };
 
+    auto offer = [&](size_t i, size_t j, StoredDistance sv) {
+      // The emission pass discards non-positive edges. Such an edge
+      // cannot displace any positive edge from either heap.
+      if (sv <= 0.f) return;
+      update_row(i, j, sv);
+      update_row(j, i, sv);
+    };
+
     auto process_pair = [&](size_t i, size_t j) {
       StoredDistance sv;
       if (comp_ee) {
@@ -365,7 +374,7 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
         if (!packed.empty()) {
           const auto *a = packed.data() + i * blocks;
           const auto *b = packed.data() + j * blocks;
-          cFull = count_bytes(a, b, blocks) - padding;
+          cFull = count.pair(a, b, blocks) - padding;
         } else if (win16) {
           // Progressive exact early exit: after p registers with c matches the
           // full count is ≤ c + (m − p), so the baseline-corrected similarity
@@ -411,21 +420,27 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
       } else {
         sv = (StoredDistance)graph_sim(i, j);
       }
-      // The emission pass discards non-positive edges. Such an edge
-      // cannot displace any positive edge from either heap.
-      if (sv <= 0.f) return;
-      update_row(i, j, sv);
-      update_row(j, i, sv);
+      offer(i, j, sv);
     };
 
     const size_t ii = tilepairs[p].first;
     const size_t jj = tilepairs[p].second;
-    const size_t i_stop = std::min(ii + I_TILE, nobs);
-    const size_t j_stop = std::min(jj + J_TILE, nobs);
+    const size_t i_stop = std::min(ii + I_TILE, active);
+    const size_t j_stop = std::min(jj + J_TILE, active);
     // Mean-rank eligibility is independent of PMH and of the (monotone)
     // top-N heap thresholds. Test it once before reading winner bytes.
     if (use_ranks) {
       screen.visit(coverage.rank_rows(), ii, std::min(i_stop, j_stop - 1), jj, j_stop, process_pair);
+    } else if (comp_ee && !packed.empty() && count.run) {
+      // Without rank screening, every neighbour in the row is contiguous.
+      std::vector<uint32_t> counts(j_stop - jj);
+      for (size_t i = ii; i < std::min(i_stop, j_stop - 1); ++i) {
+        const size_t begin = std::max(jj, i + 1);
+        count.run(packed.data() + i * blocks, packed.data() + begin * blocks, blocks,
+                  j_stop - begin, counts.data());
+        for (size_t j = begin; j < j_stop; ++j)
+          offer(i, j, pmh_count_scores[counts[j - begin] - padding]);
+      }
     } else {
       for (size_t i = ii; i < i_stop; ++i)
         for (size_t j = std::max(jj, i + 1); j < j_stop; ++j)

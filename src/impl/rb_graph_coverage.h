@@ -12,6 +12,17 @@ class GraphCoverage {
   std::vector<double> factors;
   std::vector<float> mapq_roots, ranks;
 
+  Similarity compare_profiles(size_t i, size_t j, int m) const {
+    const size_t x = i * 2 * m, y = j * 2 * m;
+    const double absolute = mean_absolute_similarity(features + x, features + y,
+        mapq_roots.data() + i * m, mapq_roots.data() + j * m, factors.data(), m);
+    const double relative = uses_ranks(m)
+        ? mean_rank_similarity(ranks.data() + x, ranks.data() + y, m)
+        : .5 * (ratio_similarity(raw + x, raw + y, m) +
+                ratio_similarity(raw + x + m, raw + y + m, m));
+    return {absolute, relative};
+  }
+
 public:
   GraphCoverage(const float *depth, const float *prepared, size_t n, int m, PackedRanks &screen)
       : raw(depth), features(prepared), samples(m), factors(2 * m), mapq_roots(n * m) {
@@ -35,21 +46,17 @@ public:
   const float *rank_rows() const { return ranks.data(); }
 
   Similarity compare(size_t i, size_t j) const {
-    const int m = samples;
-    const size_t x = i * 2 * m, y = j * 2 * m;
-    const double a = absolute_similarity(features + x, features + y, factors.data(), m);
-    const double u = absolute_similarity(mapq_roots.data() + i * m, mapq_roots.data() + j * m,
-                                         factors.data() + m, m);
-    const double relative = uses_ranks(m)
-        ? mean_rank_similarity(ranks.data() + x, ranks.data() + y, m)
-        : .5 * (ratio_similarity(raw + x, raw + y, m) +
-                ratio_similarity(raw + x + m, raw + y + m, m));
-    return {.5 * (a + u), relative};
+    // Fixed lengths let the compiler unroll the two short ratio profiles.
+    if (samples == 1) return compare_profiles(i, j, 1);
+    if (samples == 2) return compare_profiles(i, j, 2);
+    return compare_profiles(i, j, samples);
   }
 
   double edge_weight(size_t i, size_t j) const {
     const int d = 2 * samples;
-    if (!observed(raw + i * d, d) && !observed(raw + j * d, d)) return 0.;
+    // Two empty profiles already have zero rank correlation. Only the
+    // ratio path assigns a positive score to joint absence.
+    if (!uses_ranks(samples) && !observed(raw + i * d, d) && !observed(raw + j * d, d)) return 0.;
     const auto sim = compare(i, j);
     return std::min(sim.absolute, sim.relative);
   }
