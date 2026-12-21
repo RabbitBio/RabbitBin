@@ -63,7 +63,7 @@ static void check_depth() {
   Inputs input{{nullptr, nullptr, 2}, {2500, 3000, 1500}, large, small, 2};
   const auto depth = prepare_depth(input, pool);
   const std::vector<float> expected = {2, 3, 0, 4, 1, 0, 0, 0, 0, 4, 1, 2};
-  if (depth.d != 4 || depth.x != expected || depth.raw_large != large)
+  if (depth.d != 4 || depth.x != expected)
     throw std::runtime_error("low-sample depth transform");
 
   // Three samples use the long rows for the prior and damp the short row too.
@@ -124,22 +124,21 @@ static void check_split_restarts() {
   // Exercise both the 600-member silhouette sample and parallel restarts.
   DepthFeatures m;
   m.d = 2;
-  std::vector<float> raw;
+  const std::vector<double> scale{.5, 3.};
   std::vector<size_t> members;
   for (size_t i = 0; i < 1026; ++i) {
-    raw.insert(raw.end(), {i % 2 ? 99.f : 2.f, 1.f});
+    m.x.insert(m.x.end(), {i % 2 ? 99.f : 2.f, 1.f});
     members.push_back(i);
   }
-  m.raw_large = raw.data();
-  const auto expected = split_by_depth(m, members, 3, 42);
+  const auto expected = split_by_depth(m, members, scale, 3, 42);
   if (expected.size() != 2 || expected[0].size() != 513 || expected[1].size() != 513)
     throw std::runtime_error("unbalanced split of separated profiles");
   rb_tasks::run(4, [&] {
-    if (split_by_depth(m, members, 3, 42) != expected)
+    if (split_by_depth(m, members, scale, 3, 42) != expected)
       throw std::runtime_error("split changed with parallel restart order");
   });
-  if (!split_by_depth(m, {0, 1}, 0, 42).empty() ||
-      !split_by_depth(m, {0, 1, 2}, 0, 42).empty())
+  if (!split_by_depth(m, {0, 1}, scale, 0, 42).empty() ||
+      !split_by_depth(m, {0, 1, 2}, scale, 0, 42).empty())
     throw std::runtime_error("insufficient support for splitting a tiny parent");
 }
 

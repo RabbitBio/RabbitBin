@@ -136,21 +136,39 @@ void check_dispersion() {
          "intact cluster and singleton");
 }
 
+void check_split_geometry() {
+  DepthFeatures m;
+  m.d = 2;
+  m.x = {0, 0, 0, 1, 1, 0, 1, 1};
+  m.lengths.assign(4, 50000);
+  const vector<MarkerSet> marks(4);
+  const FisherBins parent{{0, 1, 2, 3}};
+  const auto split = [&](float a, float u) {
+    auto groups = parent;
+    vector<Bin> bins{summarize(m, groups.front(), marks)};
+    split_groups(m, groups, bins, marks, {a, u}, 200000, 1, 42);
+    sort(groups.begin(), groups.end());
+    return groups;
+  };
+  // A 4:1 ratio of squared-distance weights gives a 2:1 rectangle
+  // (silhouette below .70). A 16:1 ratio gives a 4:1 rectangle (above .70).
+  expect(split(4, 1) == parent && split(16, 1) == FisherBins{{0, 1}, {2, 3}} &&
+         split(1, 16) == FisherBins{{0, 2}, {1, 3}} && split(64, 4) == split(16, 1),
+         "split and silhouette must use the square roots of the distance weights");
+}
+
 void check_depth_split() {
   DepthFeatures m;
   m.d = 2;
   m.lengths.assign(14, 50000);
   m.names.nlong = m.lengths.size();
-  vector<float> raw;
   vector<MarkerSet> marks(m.names.nlong);
   for (size_t i = 0; i < m.names.nlong; ++i) {
     // The last four members form a homogeneous parent.
     const float u = i < 9 && i % 2 ? 1.f : 100.f;
-    raw.insert(raw.end(), {100.f, u});
     m.x.insert(m.x.end(), {10.f, u});
     marks[i].set(i);
   }
-  m.raw_large = raw.data();
   // The first mixed parent is one base too short. The next is exactly
   // eligible. Both children must reach merging, even at only 100 kb.
   m.lengths[1] -= 1;
@@ -159,7 +177,7 @@ void check_depth_split() {
     auto groups = original;
     vector<Bin> bins;
     for (const auto &g : groups) bins.push_back(summarize(m, g, marks));
-    split_groups(m, groups, bins, marks, 200000, workers, 42);
+    split_groups(m, groups, bins, marks, dispersion_weights(m, groups, bins), 200000, workers, 42);
     expect(groups.size() == 6 && bins.size() == 6 && groups[0] == original[0] &&
            groups[1] == original[1] && groups[4] == original[3] && groups[5] == original[4],
            "split gate, homogeneous parent or traversal order");
@@ -319,6 +337,7 @@ int main() {
   verify_pmh_ranking();
   exclusive_recruitment();
   check_dispersion();
+  check_split_geometry();
   check_depth_split();
   batch_reference();
   verify_rules();

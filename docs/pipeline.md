@@ -181,8 +181,14 @@ during graph construction. Refinement uses an inclusive unit radius.
 ### One depth-based split per eligible Fisher cluster
 
 Consider each Fisher cluster with $n\ge 3$ contigs and a total length
-of at least `--min-bin-size` (default 200,000 bp). Represent each
-member by $\log(1+Z)$ applied to every raw depth in both channels.
+of at least `--min-bin-size` (default 200,000 bp). Scale the same
+two depth channels using the fixed Fisher dispersions,
+$z_{ij}=x_{ij}/\sqrt{2v_j}$. The joint distance is then
+$D(i,k)=\|z_i-z_k\|_2^2/(2m)$. K-means and its silhouette use these
+coordinates. K-means minimizes squared Euclidean distances, while the
+silhouette uses Euclidean distances $\sqrt{2mD(i,k)}$. The common factor
+cancels in the silhouette ratio. Merging and recruitment evaluate $D$
+using the stored weights. They check MAPQ variation before rescaling.
 For each $k=2,\ldots,\min(6,n-1)$, run K-means++ with ten starts and up
 to 200 Lloyd iterations per start. Keep the first fit with the smallest
 within-cluster sum of squared distances.

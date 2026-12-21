@@ -14,7 +14,8 @@ skips this screen and uses within-sample depth ratios for relative coverage.
 edges by label. A contig moves only when the winning label has higher support
 than its current label and shares no marker group with the contig.
 [Post-clustering](docs/pipeline.md#post-clustering)
-estimates depth variation from the Fisher clusters. A single K-means pass
+estimates depth variation from the Fisher clusters and uses the same
+standardized depth space for splitting, merging and recruitment. A single K-means pass
 splits eligible clusters when the best mean silhouette reaches 0.70.
 RabbitBin then merges compatible groups and recruits unassigned contigs
 into fixed cores. With one or two samples, PMH similarity also weights

@@ -21,7 +21,7 @@ constexpr int max_iterations = 200;
 constexpr size_t silhouette_limit = 600;
 constexpr double split_threshold = .70;
 
-// Rows are the parent's log(1 + depth) profiles, in Fisher member order.
+// Standardized dual-depth profiles in Fisher member order.
 struct Profiles {
   size_t n, d;
   vector<float> values;
@@ -246,13 +246,13 @@ double silhouette(const Profiles &x, const vector<int> &labels, int k, mt19937 &
 } // namespace
 
 FisherBins split_by_depth(const DepthFeatures &depth, const vector<size_t> &members,
-                          size_t parent, uint64_t seed) {
+                          const vector<double> &scale, size_t parent, uint64_t seed) {
   const size_t n = members.size(), d = depth.d;
   if (n < 3) return {};
   Profiles x{n, d, vector<float>(n * d)};
   for (size_t i = 0; i < n; ++i) {
-    const float *raw = depth.raw_large + members[i] * d;
-    for (size_t j = 0; j < d; ++j) x.values[i * d + j] = float(log(1. + double(raw[j])));
+    const float *row = depth.row(members[i]);
+    for (size_t j = 0; j < d; ++j) x.values[i * d + j] = float(row[j] * scale[j]);
   }
 
   mt19937 rng(unsigned(seed + parent * 2654435761ULL));

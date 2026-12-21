@@ -160,7 +160,8 @@ vector<float> dispersion_weights(const DepthFeatures &m, const FisherBins &membe
 // Only a parent is subject to the size gate. A short child still participates
 // in the global merge. Flatten children in parent order, then cluster order.
 void split_groups(const DepthFeatures &m, FisherBins &groups, vector<Bin> &bins,
-                  const vector<MarkerSet> &marks, size_t minimum, int threads, uint64_t seed) {
+                  const vector<MarkerSet> &marks, const vector<float> &weights,
+                  size_t minimum, int threads, uint64_t seed) {
   struct Split {
     size_t parent;
     FisherBins children;
@@ -170,11 +171,14 @@ void split_groups(const DepthFeatures &m, FisherBins &groups, vector<Bin> &bins,
   for (size_t b = 0; b < groups.size(); ++b)
     if (groups[b].size() >= 3 && bins[b].bp >= minimum) trials.push_back({b, {}, {}});
   if (trials.empty()) return;
-  if (!m.raw_large) throw invalid_argument("missing raw depth for bin splitting");
+  // D(x,y) = ||z(x)-z(y)||^2 / d for z_j = sqrt(weight_j) * x_j.
+  // The common factor 1/d cancels in K-means and the silhouette.
+  vector<double> scale(weights.size());
+  for (size_t j = 0; j < weights.size(); ++j) scale[j] = sqrt(double(weights[j]));
 
   rb_tasks::dynamic(trials.size(), threads, [&](size_t i) {
     auto &trial = trials[i];
-    trial.children = split_by_depth(m, groups[trial.parent], trial.parent, seed);
+    trial.children = split_by_depth(m, groups[trial.parent], scale, trial.parent, seed);
     for (const auto &child : trial.children)
       trial.summaries.push_back(summarize(m, child, marks));
   });
@@ -445,7 +449,7 @@ Labels refine_partition(const DepthFeatures &m, FisherBins groups, size_t minimu
     bins[b] = summarize(m, groups[b], marks);
   });
   const auto weights = dispersion_weights(m, groups, bins);
-  split_groups(m, groups, bins, marks, minimum, threads, seed);
+  split_groups(m, groups, bins, marks, weights, minimum, threads, seed);
   rb_tasks::each(groups.size(), threads, [&](size_t b) {
     for (size_t i : groups[b]) labels[i] = int32_t(b);
   });
