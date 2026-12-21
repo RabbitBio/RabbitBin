@@ -1,0 +1,52 @@
+// Check the Lloyd movement bound against an exhaustive assignment at every step.
+#include "src/marker/split.cpp"
+#include <stdexcept>
+
+using namespace std;
+using namespace rb_marker;
+
+static void compare(const Profiles &x, int k, vector<float> centres) {
+  auto actual = centres;
+  const auto fit = lloyd(x, k, actual.data());
+  vector<int> labels(x.n);
+  for (int iteration = 0; iteration < max_iterations; ++iteration) {
+    vector<double> sums(k * x.d);
+    vector<size_t> count(k);
+    auto previous = labels;
+    for (size_t i = 0; i < x.n; ++i) {
+      double best = numeric_limits<double>::infinity();
+      for (int j = 0; j < k; ++j) {
+        const double distance = squared_distance(x.row(i), centres.data() + j * x.d, x.d);
+        if (distance < best) {
+          labels[i] = j;
+          best = distance;
+        }
+      }
+      ++count[labels[i]];
+      for (size_t j = 0; j < x.d; ++j) sums[labels[i] * x.d + j] += x.row(i)[j];
+    }
+    for (size_t j = 0; j < sums.size(); ++j)
+      if (count[j / x.d]) centres[j] = float(sums[j] / count[j / x.d]);
+    if (labels == previous) break;
+  }
+  if (fit.labels != labels || actual != centres)
+    throw runtime_error("skipping a Lloyd update changed the result");
+}
+
+int main() {
+  // The middle point is equidistant. Perturb it by one float step on each side.
+  for (float t : {1.f, nextafter(1.f, 0.f), nextafter(1.f, 2.f)})
+    compare({6, 2, {0, 0, 0, 0, t, 0, 2, 0, 2, 0, 5, 0}}, 3, {0, 0, 2, 0, 2, 0});
+
+  mt19937 rng(42);
+  for (size_t d : {2, 4, 6, 16, 18, 46, 200}) {
+    Profiles x{151, d, vector<float>(151 * d)};
+    for (auto &v : x.values) v = float(log1p(rng() % 37));
+    for (int k = 2; k <= max_clusters; ++k) {
+      vector<float> centres(x.values.begin(), x.values.begin() + k * d);
+      compare(x, k, centres);
+      copy_n(centres.begin(), d, centres.begin() + d);
+      compare(x, k, centres);
+    }
+  }
+}

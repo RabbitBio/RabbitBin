@@ -7,7 +7,7 @@
 #include <numeric>
 #include <random>
 #include <utility>
-#ifdef __AVX512F__
+#if defined(__AVX512F__) || defined(RB_GRAPH_DISPATCH)
 #include <immintrin.h>
 #endif
 
@@ -29,9 +29,38 @@ struct Profiles {
   const float *row(size_t i) const { return values.data() + i * d; }
 };
 
+#if defined(RB_GRAPH_DISPATCH) && !defined(__AVX512F__)
+// Keep the same four independent sums and final pairwise additions as the
+// portable kernel. A vector lane always accumulates the same coordinates.
+__attribute__((target("avx")))
+double squared_avx(const float *a, const float *b, size_t d) {
+  __m256d sums = _mm256_setzero_pd();
+  size_t i = 0;
+  for (; i + 4 <= d; i += 4) {
+    const auto delta = _mm256_cvtps_pd(_mm_sub_ps(_mm_loadu_ps(a + i), _mm_loadu_ps(b + i)));
+    sums = _mm256_add_pd(sums, _mm256_mul_pd(delta, delta));
+  }
+  const auto pairs = _mm256_hadd_pd(sums, sums);
+  double result = _mm_cvtsd_f64(_mm256_castpd256_pd128(pairs)) +
+                  _mm_cvtsd_f64(_mm256_extractf128_pd(pairs, 1));
+  for (; i < d; ++i) {
+    const double delta = a[i] - b[i];
+    result += delta * delta;
+  }
+  return result;
+}
+#endif
+
 // Subtract in input precision and widen before squaring. Keep the same
 // reduction order for seeding, Lloyd assignments and silhouette distances.
 double squared_distance(const float *a, const float *b, size_t d) {
+  if (d == 2) {
+    const double x = a[0] - b[0], y = a[1] - b[1];
+    return x * x + y * y;
+  }
+#if defined(RB_GRAPH_DISPATCH) && !defined(__AVX512F__)
+  if (__builtin_cpu_supports("avx")) return squared_avx(a, b, d);
+#endif
   size_t i = 0;
   double sum = 0.;
 #ifdef __AVX512F__
@@ -98,32 +127,59 @@ Fit lloyd(const Profiles &x, int k, float *centres) {
   Fit fit;
   fit.labels.resize(x.n);
   vector<double> sums(k * x.d);
+  vector<double> gap(x.n);
+  double twice_shift = 0.;
+  // Round the gap down conservatively. Allow for float subtraction in
+  // both distance evaluations and double rounding in sums and shifts.
+  // This changes only whether to recheck a point, never the tie rule.
+  const double error = 8 * (numeric_limits<float>::epsilon() +
+                            (x.d + max_iterations) * numeric_limits<double>::epsilon());
   for (int iteration = 0; iteration < max_iterations; ++iteration) {
     bool changed = false;
     fill(sums.begin(), sums.end(), 0.);
     array<size_t, max_clusters> count{};
     for (size_t i = 0; i < x.n; ++i) {
       const float *row = x.row(i);
-      int best = 0;
-      double distance = squared_distance(row, centres, x.d);
-      for (int c = 1; c < k; ++c) {
-        const double candidate = squared_distance(row, centres + c * x.d, x.d);
-        if (candidate < distance) {
-          best = c;
-          distance = candidate;
+      int best = fit.labels[i];
+      // Any distance changes by at most the largest centre movement. The
+      // gap between the closest two can thus shrink by at most twice that.
+      gap[i] -= twice_shift;
+      if (!(gap[i] > 0.)) {
+        best = 0;
+        double distance = squared_distance(row, centres, x.d);
+        double runner = numeric_limits<double>::infinity();
+        for (int c = 1; c < k; ++c) {
+          const double candidate = squared_distance(row, centres + c * x.d, x.d);
+          if (candidate < distance) {
+            runner = distance;
+            best = c;
+            distance = candidate;
+          } else {
+            runner = min(runner, candidate);
+          }
         }
+        gap[i] = sqrt(runner) * (1. - error) - sqrt(distance);
+        if (fit.labels[i] != best) changed = true;
+        fit.labels[i] = best;
       }
-      if (fit.labels[i] != best) changed = true;
-      fit.labels[i] = best;
       ++count[best];
       double *sum = sums.data() + best * x.d;
       for (size_t j = 0; j < x.d; ++j) sum[j] += row[j];
     }
+    double shift2 = 0.;
     for (int c = 0; c < k; ++c) {
       if (!count[c]) continue;
-      for (size_t j = 0; j < x.d; ++j)
-        centres[c * x.d + j] = float(sums[c * x.d + j] / count[c]);
+      double moved = 0.;
+      for (size_t j = 0; j < x.d; ++j) {
+        const auto u = c * x.d + j;
+        const float value = float(sums[u] / count[c]);
+        const double delta = double(value) - centres[u];
+        moved += delta * delta;
+        centres[u] = value;
+      }
+      shift2 = max(shift2, moved);
     }
+    twice_shift = 2. * sqrt(shift2);
     if (!changed) break;
   }
   for (size_t i = 0; i < x.n; ++i)
