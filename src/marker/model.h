@@ -7,7 +7,6 @@ struct DepthFeatures {
   Names names;
   std::vector<uint64_t> lengths;
   std::vector<float> x;
-  std::vector<double> factors;
   const float *row(size_t i) const { return x.data() + i * d; }
 };
 

@@ -29,15 +29,9 @@ inline float fisher_weight(double w, std::size_t samples, PmhSimilarity pmh) {
   return float(cutoff + pmh() * (w - cutoff));
 }
 
-// Project the MAPQ half for graph screening and scoring. Post-clustering
-// uses the original coordinates kept in the depth matrix.
-// Return the inverse rank norm. For at most 128 samples, twice each
-// centred rank (including a tied rank) fits exactly in a signed byte.
-inline double project(const float *row, float *out, int samples, int8_t *twice = nullptr) {
-  std::copy_n(row, 2 * samples, out);
-  if (!uses_ranks(samples)) return 0.;
-  row += samples;
-  out += samples;
+// Project one channel at a time. For at most 128 samples, twice each
+// centred midrank fits in a signed byte. Return the inverse rank norm.
+inline double project_ranks(const float *row, float *out, int samples, int8_t *twice = nullptr) {
   std::vector<int> order(samples);
   std::iota(order.begin(), order.end(), 0);
   std::sort(order.begin(), order.end(), [&](int i, int j) { return row[i] < row[j]; });
@@ -90,33 +84,15 @@ struct Similarity {
   double absolute, relative;
 };
 
-// The second half of each projected multi-sample row holds unit MAPQ ranks.
-inline double mapq_rank_similarity(const float *x, const float *y, int samples) {
-  double dot = 0.;
-  for (int j = samples; j < 2 * samples; ++j) dot += double(x[j]) * y[j];
-  return std::clamp(dot, 0., 1.);
-}
-
-// Each input is [sqrt(all-read depth), MAPQ depth or unit ranks].
-// Factors are inverse square roots of mean depth across long contigs.
-inline Similarity compare(const float *x, const float *y, const std::vector<double> &factors) {
-  const int m = int(factors.size());
-  double sum = 0.;
-  for (int j = 0; j < m; ++j) sum += absolute_term(x[j], y[j], factors[j]);
-  const double absolute = absolute_similarity(sum, m);
-  if (!uses_ranks(m)) {
-    Ratios ratios;
-    for (int j = m; j < 2 * m; ++j) ratios.add(x[j], y[j]);
-    return {absolute, ratios.similarity()};
+// Each half is independently centred and normalized. A constant channel
+// contributes zero. Keep the sign of both correlations until after averaging.
+inline double mean_rank_similarity(const float *x, const float *y, int samples) {
+  double a = 0., u = 0.;
+  for (int j = 0; j < samples; ++j) {
+    a += double(x[j]) * y[j];
+    u += double(x[j + samples]) * y[j + samples];
   }
-  return {absolute, mapq_rank_similarity(x, y, m)};
-}
-
-inline double edge_weight(const float *x, const float *y, const std::vector<double> &factors) {
-  const int d = 2 * int(factors.size());
-  if (!observed(x, d) && !observed(y, d)) return 0.;
-  const auto sim = compare(x, y, factors);
-  return std::min(sim.absolute, sim.relative);
+  return .5 * (std::clamp(a, -1., 1.) + std::clamp(u, -1., 1.));
 }
 
 } // namespace rb_coverage

@@ -1,16 +1,17 @@
 // RabbitBin module: rb_graph.cpp
 
 #include "rb_winner_bytes.h"
-#include "rb_mapq_screen.h"
+#include "rb_graph_coverage.h"
 
 // ── Fused top-k graph build ─────────────────────────────────────────────
 // A tiled N²/2 pass accumulates the top-maxEdges PMH neighbours for every
 // contig. Candidate pairs must pass the coverage feasibility checks below;
 // graph emission subsequently applies the mutual-neighbour rule.
-static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const float *profiles,
-                                  const rb_coverage::PackedRanks &ranks) {
-
-  const bool rank_mapq = rb_coverage::uses_ranks(g_coverage_samples);
+static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::InputPool &pool,
+                                                        const float *prepared) {
+  rb_coverage::PackedRanks screen(nobs, g_coverage_samples);
+  rb_coverage::GraphCoverage coverage(&depth_matrix(0, 0), prepared, nobs, g_coverage_samples, screen);
+  const bool use_ranks = rb_coverage::uses_ranks(g_coverage_samples);
   const bool win16 = (g_win_bits == 16);
   const bool comp_ee = g_pmh_m >= 16 &&
                        (!g_win8.empty() || (win16 ? !g_win16.empty() : !g_win_flat.empty())) &&
@@ -156,7 +157,7 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
   // production PMH path packs winners to 16 bits, so charging sizeof(uint32_t)
   // here was also too conservative; row heaps are sparse cross-graph writes, not
   // tile-local reuse, so maxEdges is excluded.  We fill ~2/3 of L2 with the
-  // j-block and leave the rest for the streamed i-row, the MAPQ
+  // j-block and leave the rest for the streamed i-row, the rank
   // filter's own j-block, rowsync lines, and set-associativity headroom (winner
   // rows are ~1 KB-strided, which stresses a set-associative L2).  Everything is
   // derived from CacheSize().
@@ -170,7 +171,7 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
     const size_t block_row_bytes = winner_row + depth_row;
     if (block_row_bytes > 0) {
       // The j winner block is *pinned* in L2 for the whole (tall) i-sweep while
-      // thousands of transient winner and MAPQ rows stream past it, so it must
+      // thousands of transient winner and rank rows stream past it, so it must
       // fit with generous headroom or capacity/conflict misses evict it.  Fill
       // ~45% of L2 with the pinned block; the rest absorbs the streaming churn.
       const size_t usable_l2 = (size_t)(CacheSize() * 1024. * 0.45);
@@ -228,7 +229,7 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
     // A cache-sized square can leave the dense triangle with fewer
     // tasks than workers. Cap its side using the same tile budget as
     // the height below: b blocks per axis give b*(b+1)/2 tasks.
-    if (!rank_mapq && !getenv("RABBIT_TILE") && !getenv("RABBIT_JTILE")) {
+    if (!use_ranks && !getenv("RABBIT_TILE") && !getenv("RABBIT_JTILE")) {
       const size_t blocks_per_axis = size_t(std::ceil(std::sqrt(2.0 * want_tiles)));
       const size_t side = (nobs + blocks_per_axis - 1) / blocks_per_axis;
       J_TILE = std::min(J_TILE, std::max<size_t>(10, side));
@@ -255,7 +256,7 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
     // Traverse diagonals on dense graphs so concurrent tiles do not
     // all contend for the same first rows. Screening makes updates
     // sparse for larger sample counts, where row reuse is preferable.
-    if (!rank_mapq) {
+    if (!use_ranks) {
       for (size_t offset = 0; offset < nj_tiles; ++offset) {
         for (size_t ii = 0; ii < nobs; ii += I_TILE) {
           const size_t jj = ((ii + 1) / J_TILE + offset) * J_TILE;
@@ -421,10 +422,10 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
     const size_t jj = tilepairs[p].second;
     const size_t i_stop = std::min(ii + I_TILE, nobs);
     const size_t j_stop = std::min(jj + J_TILE, nobs);
-    // MAPQ eligibility is independent of PMH and of the (monotone)
+    // Mean-rank eligibility is independent of PMH and of the (monotone)
     // top-N heap thresholds. Test it once before reading winner bytes.
-    if (rank_mapq) {
-      ranks.visit(profiles, ii, std::min(i_stop, j_stop - 1), jj, j_stop, process_pair);
+    if (use_ranks) {
+      screen.visit(coverage.rank_rows(), ii, std::min(i_stop, j_stop - 1), jj, j_stop, process_pair);
     } else {
       for (size_t i = ii; i < i_stop; ++i)
         for (size_t j = std::max(jj, i + 1); j < j_stop; ++j)
@@ -435,7 +436,7 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
   };
   pool.submit(rb_tasks::InputPool::graph, tilepairs.size(), pass).get();
 
-  if (!rank_mapq && !packed.empty()) {
+  if (!use_ranks && !packed.empty()) {
     g_win8 = std::move(packed);
     g_win_bits = 8;
   } else {
@@ -486,4 +487,5 @@ static void build_candidate_graph(Graph &g, rb_tasks::InputPool &pool, const flo
                   "[%.1fGb / %.1fGb]                         \n",
                   g.getEdgeCount(), getUsedPhysMem(),
                   getTotalPhysMem() / 1024 / 1024);
+  return coverage;
 }

@@ -27,7 +27,6 @@ struct Inputs {
   std::vector<uint64_t> lengths;
   const float *large = nullptr, *small = nullptr;
   size_t samples = 0;
-  std::vector<double> factors;
   const float *depth_row(size_t i) const {
     return i < names.nlong ? large + i * 2 * samples
                            : small + (i - names.nlong) * 2 * samples;

@@ -391,8 +391,8 @@ Labels refine_partition(const DepthFeatures &m, FisherBins groups, size_t minimu
                         const vector<MarkerSet> &marks, const Pmh *pmh) {
   Labels labels(m.lengths.size(), -1);
   if (groups.empty()) return labels;
-  if (m.d <= 0 || m.factors.size() * 2 != size_t(m.d))
-    throw invalid_argument("coverage factors do not match depth dimensions");
+  if (m.d <= 0 || m.d % 2 || m.x.size() != m.lengths.size() * size_t(m.d))
+    throw invalid_argument("invalid dual-depth matrix dimensions");
   vector<float> weights;
   if (marks.size() != labels.size()) throw runtime_error("missing contig marker sets");
   vector<MarkerSet> core_marks;

@@ -8,12 +8,12 @@ RabbitBin estimates dual-channel depth from the sorted BAMs and sketches the
 assembly. It constructs a single sparse graph and runs Fisher-style label
 propagation once. The [native marker scanner](../scripts/marker/README.md)
 can run concurrently with graph construction. Marker groups constrain label
-moves, merges and recruitment. The graph and post-clustering use the same
-depth coordinates. No reference genome labels are needed.
+moves, merges and recruitment. Graph scoring and refinement derive their
+features from the same two depth channels. No reference genome labels are needed.
 
 **Contig partitioning**
 
-Contigs are split by length into three groups:
+Contig length determines which stages process each sequence.
 
 | Group | Length | Role |
 |-------|--------|------|
@@ -43,13 +43,24 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    complement of `x`. Palindromic 4-mers (`x = rc(x)`) are counted once and
    therefore use `e_c(x)=P_c(x)` rather than `2P_c(x)`. A denominator at or
    below `1e-14` gives zero weight.
-2. **Bounded candidate graph.** The tiled graph builder uses mutual top-`--max-edges` PMH neighbourhoods
-   (default 200). With at least three samples, a positive PMH pair must satisfy $s_U \ge \tau$ before it can
-   enter either endpoint's top-N heap. Here $s_U$ is the same MAPQ rank
-   similarity used for final coverage edge weights.
-   Screening before admission can change which pairs fill the available
-   slots. With one or two samples the same mutual PMH search runs without
-   a rank screen. The candidate rule is independent of assembly size.
+2. **Bounded candidate graph.** Let $A$ and $U$ denote all-read and
+   MAPQ-filtered depths across $m$ samples. For **three or more samples**,
+   rank each channel separately within each contig. Use raw $A$ and
+   the stabilized MAPQ profile $\tilde U_j=\sqrt{U_j/(\lambda+\sum_t U_t)}$,
+   where $\lambda$ is the mean MAPQ depth over large contigs and samples.
+   A zero denominator gives a zero profile. Average tied ranks and assign
+   zero correlation to a comparison involving a constant profile.
+
+   $$R_{ij}=\frac{\rho(A_i,A_j)+\rho(\tilde U_i,\tilde U_j)}{2}.$$
+
+   Here $\rho$ is Spearman correlation. Both correlations keep their signs.
+   Require $R_{ij}\ge\tau$ **before** a pair can enter either endpoint's
+   top-N heap. This order matters because an ineligible pair could otherwise
+   displace an eligible neighbour. With one or two samples, skip this screen.
+
+   At every sample count and assembly size, rank eligible pairs by
+   background-corrected PMH similarity. Keep only pairs with positive
+   similarity and reciprocal top-N membership (`--max-edges`, default 200).
 
    The portable screen batches dot products of normalized ranks. On CPUs
    supporting AVX-512 VNNI, the program can also use exact integer dot
@@ -58,29 +69,29 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    comparisons in double precision before PMH selection. Edge scoring always
    uses the original normalized ranks. The sample count limit for byte
    encoding places no restriction on the number of worker threads.
-3. **Edge weighting.** For $m$ samples let $A$ and $U$ denote
-   all-read and MAPQ-filtered depths. Let $a_j$ be the mean all-read depth
-   among large contigs in sample $j$. Store $x_j=\sqrt{A_j}$ and use the
-   same absolute similarity for every sample count.
+3. **Edge weighting.** For a raw depth channel $Z\in\{A,U\}$, let
+   $\bar Z_t$ be the mean depth over large contigs in sample $t$.
+   Compute its absolute similarity from square-root depths.
 
-   $$s_A(x,y)=\max\left(0,1-\frac1m\sum_{j=1}^m
-   \frac{|x_j-y_j|}{\sqrt{a_j}}\right).$$
+   $$Q_Z(i,j)=\max\left(0,1-\frac1m\sum_{t=1}^m
+   \frac{|\sqrt{Z_{it}}-\sqrt{Z_{jt}}|}{\sqrt{\bar Z_t}}\right).$$
 
-   For **one or two samples**, store raw $U$ as the relative channel.
-   Its similarity $s_U$ is the mean of the smaller depth divided by the
-   larger, skipping jointly zero entries. If all entries are skipped,
-   $s_U=1$ so the absolute channel determines the score.
+   A column with $\bar Z_t\le 10^{-12}$ contributes zero to the sum.
+   The denominator remains $m$.
 
-   For **three or more samples**, store $\sqrt{U_j/(\lambda+\sum_t U_t)}$,
-   where $\lambda$ is the mean MAPQ depth over large contigs and samples.
-   A zero denominator gives a zero vector. Use Spearman correlation with
-   average ranks for ties as $s_U$, clipping negative values to zero.
-   A constant profile gives zero correlation support.
+   For **three or more samples**, average the two absolute similarities,
+   $Q_{ij}=(Q_A(i,j)+Q_U(i,j))/2$. Use raw $U$ for $Q_U$ and reuse
+   the mean rank correlation $R_{ij}$ from screening.
+
+   For **one or two samples**, use $Q_{ij}=Q_A(i,j)$. Compute $R_{ij}$
+   as the mean of $\min(U_{it},U_{jt})/\max(U_{it},U_{jt})$ over samples
+   with a positive denominator. If there are none, set $R_{ij}=1$.
 
    **At every sample count**, discard pairs with no observed depth in
-   either channel. Apply the same coverage cutoff to all other PMH candidates.
+   either channel. Require both magnitude and relative similarity to
+   reach the graph cutoff.
 
-   $$C=\min(s_A,s_U),\qquad C\ge\tau.$$
+   $$C=\min(Q_{ij},R_{ij}),\qquad C\ge\tau.$$
 
    For each surviving pair, the Fisher edge weight is
 
@@ -137,8 +148,10 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
 
 ### A shared distance for refinement
 
-Use the two stored depth channels described above, before the rank projection
-used in graph construction. For cluster $B$, contig lengths $L_i$ and
+Use $\sqrt{A}$ for all-read depth. The second channel is raw $U$ for
+one or two samples and $\tilde U$ for three or more. Graph ranks and
+column normalization are used only during graph construction.
+For cluster $B$, contig lengths $L_i$ and
 coordinate $j$ in either channel, form the length-weighted centre
 
 $$\mu_{Bj}=\frac{\sum_{i\in B}L_i x_{ij}}{\sum_{i\in B}L_i}.$$

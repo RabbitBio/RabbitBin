@@ -1,4 +1,4 @@
-"""Verify MAPQ screening before PMH top-N and deterministic graph construction."""
+"""Verify dual-depth rank screening before PMH top-N and deterministic graph construction."""
 
 import csv
 import os
@@ -77,6 +77,14 @@ def check_graph(count):
             if not expected or pairs(limit, 4) != expected:
                 raise AssertionError(f"dense mutual top-{limit} changed edges or scores")
 
+    # Requiring both channels to exceed the cutoff or ranking the concatenated
+    # row would select different neighbours from the mean of two correlations.
+    raw = [profiles[name] for name in names[:203]]
+    mapped = [[(v + 2) // 3 for v in row] for row in raw]
+
+    def eligible_pair(i, j):
+        return (spearman(raw[i], raw[j]) + spearman(mapped[i], mapped[j])) / 2 >= DEFAULT_EDGE_CUTOFF
+
     outputs = []
     for threads in (1, 4):
         label = f"threads-{threads}"
@@ -99,13 +107,12 @@ def check_graph(count):
         # eligible lists before truncation, then check the mutual graph.
         # Every third read passes the MAPQ filter in write_bam.
         eligible = {}
-        mapped = [[(v + 2) // 3 for v in profiles[name]] for name in names[:203]]
         for i in range(203):
             if i % 5 == 3:
                 continue
             eligible[i] = [j for j in range(203) if j != i and j % 5 != 3
                            and (j % 5 == 4) == (i % 5 == 4)
-                           and spearman(mapped[i], mapped[j]) >= DEFAULT_EDGE_CUTOFF][:7]
+                           and eligible_pair(i, j)][:7]
         expected = {(names[i], names[j]) for i in eligible for j in eligible[i]
                     if i < j and i in eligible.get(j, [])}
         with dump.open() as stream:
@@ -118,7 +125,7 @@ def check_graph(count):
         outputs.append((graph, bins, prefix.with_suffix(".members.tsv").read_bytes()))
         if outputs[-1] != outputs[0]:
             raise AssertionError(f"graph, bin stats or members differ: {label}")
-    print("MAPQ-screened mutual top-N and final memberships agree across threads")
+    print("Rank-screened mutual top-N and final memberships agree across threads")
 
 
 if __name__ == "__main__":

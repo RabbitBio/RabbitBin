@@ -35,13 +35,6 @@ static rb_marker::Inputs rb_marker_inputs() {
       contig_names.size() != nobs || small_contig_names.size() != nobs1 ||
       seq_lens.size() != nobs || small_seq_lens.size() != nobs1)
     throw std::runtime_error("raw marker inputs unavailable");
-  in.factors.reserve(in.samples);
-  for (size_t j = 0; j < in.samples; ++j) {
-    double sum = 0.;
-    for (size_t i = 0; i < nobs; ++i) sum += depth_matrix(i, j);
-    const double mean = sum / nobs;
-    in.factors.push_back(mean > 1e-12 ? std::sqrt(1. / mean) : 0.);
-  }
   in.names = {contig_names.data(), small_contig_names.data(), nobs, nobs1};
   in.large = &depth_matrix(0, 0);
   in.small = nobs1 ? &small_depth_matrix(0, 0) : nullptr;

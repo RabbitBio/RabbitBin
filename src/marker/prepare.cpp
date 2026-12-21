@@ -17,19 +17,18 @@ DepthFeatures prepare_depth(Inputs in, rb_tasks::InputPool &pool) {
   const size_t n = in.lengths.size(), samples = in.samples;
   const size_t nlong = in.names.nlong;
   // Keep the signed row limit and check dimensions before multiplying.
-  if (!samples || in.factors.size() != samples || !nlong || nlong > n || !in.large || (n > nlong && !in.small) ||
+  if (!samples || !nlong || nlong > n || !in.large || (n > nlong && !in.small) ||
       n > INT32_MAX / 13 || samples > INT32_MAX / 2 || 2 * samples > SIZE_MAX / n)
     throw runtime_error("invalid marker input dimensions");
   const size_t d = 2 * samples;
   DepthFeatures m{};
   m.d = d;
   m.names = in.names;
-  m.factors = std::move(in.factors);
   m.lengths = std::move(in.lengths);
   m.x.resize(n * d);
-  const bool rank_mapq = rb_coverage::uses_ranks(samples);
+  const bool stabilize_mapq = rb_coverage::uses_ranks(samples);
   double prior = 0.;
-  if (rank_mapq) {
+  if (stabilize_mapq) {
     for (size_t i = 0; i < nlong; ++i)
       for (size_t j = samples; j < d; ++j)
         prior += in.depth_row(i)[j];
@@ -48,7 +47,7 @@ DepthFeatures prepare_depth(Inputs in, rb_tasks::InputPool &pool) {
       out[j] = sqrt(a);
       total += u;
     }
-    if (!rank_mapq) std::copy(row + samples, row + d, out + samples);
+    if (!stabilize_mapq) std::copy(row + samples, row + d, out + samples);
     else if (total > 0.)
       for (size_t j = samples; j < d; ++j) out[j] = sqrt(row[j] / total);
   });

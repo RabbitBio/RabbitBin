@@ -2,8 +2,7 @@
 #pragma once
 
 // Edge regression tests inspect weights before the LPA clamp.
-static void dump_coverage_edge_scores(const Graph &g, const float *rows,
-                                      const std::vector<double> &factors) {
+static void dump_coverage_edge_scores(const Graph &g, const rb_coverage::GraphCoverage &coverage) {
   if (num_depth_samples == 0) return;
   const char *path = rb_getenv("RB_PAIR_DUMP");
   if (!path || !*path) return;
@@ -29,11 +28,10 @@ static void dump_coverage_edge_scores(const Graph &g, const float *rows,
     if (edge_is_gfa(g.sComp[e])) continue;
     const size_t i = g.from[e], j = g.to[e];
     if (i >= contig_names.size() || j >= contig_names.size()) continue;
-    const float *x = rows + i * num_depth_samples, *y = rows + j * num_depth_samples;
-    const auto sim = rb_coverage::compare(x, y, factors);
+    const auto sim = coverage.compare(i, j);
     fprintf(f, "%s\t%s\t%.9g\t%.9g\t%.9g\t%.9g\t%.9g\n",
             contig_names[i].c_str(), contig_names[j].c_str(), (double)g.sComp[e],
-            sim.absolute, sim.relative, rb_coverage::edge_weight(x, y, factors),
+            sim.absolute, sim.relative, coverage.edge_weight(i, j),
             (double)g.edgeScore[e]);
   }
   fclose(f);

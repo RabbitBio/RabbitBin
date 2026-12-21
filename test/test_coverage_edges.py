@@ -63,15 +63,20 @@ def check_edges(rows, samples, profiles):
              for s in range(dimensions)]
     if not rows:
         raise AssertionError("fixture produced no candidate edges")
+
+    def magnitude(x, y, start):
+        diff = sum(abs(math.sqrt(x[j] / means[j]) - math.sqrt(y[j] / means[j]))
+                   for j in range(start, start + samples))
+        return max(0.0, 1.0 - diff / samples)
+
     for key, row in rows.items():
         a, b = (profiles[row[n]] for n in ("name_i", "name_j"))
-        diff = sum(abs(math.sqrt(x / mean) - math.sqrt(y / mean))
-                   for x, y, mean in zip(a[:samples], b[:samples], means)) / samples
-        absolute = max(0.0, 1.0 - diff)
+        absolute = magnitude(a, b, 0)
         u, v = a[samples:], b[samples:]
         if samples >= 3:
             # Proportions and their square roots preserve within-row order.
-            relative = max(0.0, spearman(u, v))
+            absolute = (absolute + magnitude(a, b, samples)) / 2
+            relative = (spearman(a[:samples], b[:samples]) + spearman(u, v)) / 2
         else:
             ratios = [min(x, y) / max(x, y) for x, y in zip(u, v) if max(x, y)]
             relative = sum(ratios) / len(ratios) if ratios else 1.0

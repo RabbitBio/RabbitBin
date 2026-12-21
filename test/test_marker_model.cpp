@@ -60,15 +60,15 @@ static void check_shared_workers() {
 static void check_depth() {
   rb_tasks::InputPool pool(2);
   float large[] = {4, 9, 0, 4, 1, 0, 0, 0}, small[] = {0, 16, 1, 2};
-  Inputs input{{nullptr, nullptr, 2}, {2500, 3000, 1500}, large, small, 2, {1., .5}};
+  Inputs input{{nullptr, nullptr, 2}, {2500, 3000, 1500}, large, small, 2};
   const auto depth = prepare_depth(input, pool);
   const std::vector<float> expected = {2, 3, 0, 4, 1, 0, 0, 0, 0, 4, 1, 2};
-  if (depth.d != 4 || depth.x != expected || depth.factors != input.factors)
+  if (depth.d != 4 || depth.x != expected)
     throw std::runtime_error("low-sample depth transform");
 
   // Three samples use the long rows for the prior and damp the short row too.
   float a[] = {4,9,0, 0,3,0}, b[] = {0,16,1, 1,2,0};
-  Inputs multi{{nullptr, nullptr, 1}, {2500,1500}, a, b, 3, {1., .5, 0.}};
+  Inputs multi{{nullptr, nullptr, 1}, {2500,1500}, a, b, 3};
   const auto profiles = prepare_depth(multi, pool);
   if (profiles.x != std::vector<float>{2,3,0, 0,float(std::sqrt(.75)),0,
                                        0,4,1, .5f,float(std::sqrt(.5)),0})
@@ -93,8 +93,7 @@ static void check_cores_and_queries() {
       2,
       {lg, sm, 4, 9},
       {2500, 2500, 2500, 2500, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000},
-      {1, 1, 3, 3, 3, 3, 5, 5, 2, 2, 2, 2, 3, 2, 2, 4, 4, 4, 0, 0, 2, 2, 2, 0, 10, 10},
-      {1.}};
+      {1, 1, 3, 3, 3, 3, 5, 5, 2, 2, 2, 2, 3, 2, 2, 4, 4, 4, 0, 0, 2, 2, 2, 0, 10, 10}};
   const auto marks = marker_presence(depth.names, "a 9 7\nc 9\ne 7\nf 11\nk 11\n");
   for (int n : {1, 4}) {
     const auto ids = refine_partition(depth, {{0, 1}, {2, 3}}, 5000, n, marks);
@@ -126,7 +125,6 @@ static void check_ordered_merges() {
   for (int samples : {1, 3, 17}) {
     DepthFeatures depth;
     depth.d = samples * 2;
-    depth.factors.assign(samples, .8);
     std::vector<std::string> names;
     std::string hits;
     FisherBins groups(n);

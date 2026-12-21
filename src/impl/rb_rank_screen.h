@@ -12,7 +12,7 @@
 namespace rb_coverage {
 
 // Both batched screens return 4 x 16 decisions in row-major order.
-// Pairs in the rounding interval use the original double dot product.
+// Pairs in the rounding interval use both original double dot products.
 struct RankMask {
   uint64_t pass, check;
 
@@ -24,16 +24,16 @@ struct RankMask {
       const size_t r = first + bit / 16, c = base + bit % 16;
       if (r >= end || c <= r || c >= stop) continue;
       if (((check >> bit) & 1) &&
-          mapq_rank_similarity(rows + r * 2 * samples, rows + c * 2 * samples, samples) < cutoff)
+          mean_rank_similarity(rows + r * 2 * samples, rows + c * 2 * samples, samples) < cutoff)
         continue;
       emit(r, c);
     }
   }
 };
 
-// Transpose just the MAPQ ranks of the right tile. The portable screen
-// keeps the projected float values, halving the tile's storage.
-class MapqTile {
+// Concatenate the two unit-rank vectors only after ranking each channel.
+// Their dot product is twice the mean correlation.
+class RankTile {
   static constexpr size_t width = 16;
   using Column = std::array<float, width>;
   using Screen = RankMask (*)(const float *, const float *, const float *, const float *,
@@ -100,31 +100,31 @@ class MapqTile {
   }
 
 public:
-  MapqTile(const float *rows, size_t m, size_t count)
-      : columns(((count + width - 1) / width) * m), samples(m), size(count) {
+  RankTile(const float *rows, size_t m, size_t count)
+      : columns(((count + width - 1) / width) * 2 * m), samples(m), size(count) {
     for (size_t j = 0; j < count; ++j) {
-      const float *rank = rows + j * (2 * m) + m;
-      auto *block = columns.data() + (j / width) * m;
-      for (size_t k = 0; k < m; ++k) block[k][j % width] = rank[k];
+      const float *rank = rows + j * 2 * m;
+      auto *block = columns.data() + (j / width) * 2 * m;
+      for (size_t k = 0; k < 2 * m; ++k) block[k][j % width] = rank[k];
     }
   }
 
   template <class Emit>
   void visit(const float *rows, size_t first, size_t end, size_t start_col, Emit emit) const {
     const auto test = kernel();
-    // The absolute dot error is bounded by m*u/(1-m*u) times sum |x_j*y_j|,
-    // where u = epsilon/2. Projected ranks have unit norm up to float rounding.
-    // Allow extra room for rounding both limits and the reference double sum.
-    const double e = samples * double(std::numeric_limits<float>::epsilon());
-    const double guard = e < .5 ? 2 * e : std::numeric_limits<double>::infinity();
-    const float low = float(cutoff - guard), high = float(cutoff + guard);
+    const size_t d = 2 * samples;
+    // Both unit-vector dots contribute to the error in this sum. Leave
+    // room for float accumulation, clamping each dot and rounding both limits.
+    const double e = d * double(std::numeric_limits<float>::epsilon());
+    const double guard = e < .5 ? 4 * e : std::numeric_limits<double>::infinity();
+    const float low = float(2 * cutoff - guard), high = float(2 * cutoff + guard);
     for (size_t i = first; i < end; i += 4) {
       const size_t n = std::min<size_t>(4, end - i);
-      const auto rank = [&](size_t r) { return rows + (i + std::min(r, n - 1)) * (2 * samples) + samples; };
+      const auto rank = [&](size_t r) { return rows + (i + std::min(r, n - 1)) * d; };
       const size_t start_block = (std::max(i + 1, start_col) - start_col) / width;
       size_t base = start_col + start_block * width;
-      for (size_t k = start_block * samples; k < columns.size(); k += samples, base += width) {
-        const auto mask = test(rank(0), rank(1), rank(2), rank(3), columns.data() + k, samples, low, high);
+      for (size_t k = start_block * d; k < columns.size(); k += d, base += width) {
+        const auto mask = test(rank(0), rank(1), rank(2), rank(3), columns.data() + k, d, low, high);
         mask.visit(rows, samples, i, end, base, start_col + size, emit);
       }
     }
@@ -147,33 +147,37 @@ class PackedRanks {
                      const float *sx, const float *inv, size_t begin, size_t end, RankMask *masks) {
     // Bias once per query row. Centred right ranks sum to zero, so the
     // extra 128 cancels in every unsigned-by-signed VNNI dot product.
-    int32_t biased[4 * 32];
-    for (size_t k = 0; k < 4 * words; ++k) biased[k] = x[k] ^ 0x80808080u;
+    int32_t biased[4 * 2 * 32];
+    for (size_t k = 0; k < 4 * 2 * words; ++k) biased[k] = x[k] ^ 0x80808080u;
     for (size_t col = begin; col < end; ++col) {
-      const auto *y = tile + col * 16 * words;
-      const auto *sy = inv + col * 16;
-      __m512i dot[4]{};
-      for (size_t k = 0; k < words; ++k) {
-        const __m512i b = _mm512_loadu_si512(y + 16 * k);
+      __m512 sums[4]{};
+      for (size_t channel = 0; channel < 2; ++channel) {
+        const size_t block = 2 * col + channel;
+        const auto *y = tile + block * 16 * words;
+        __m512i dot[4]{};
+        for (size_t k = 0; k < words; ++k) {
+          const __m512i b = _mm512_loadu_si512(y + 16 * k);
+          for (int r = 0; r < 4; ++r) {
+            const auto a = _mm512_set1_epi32(biased[(2 * r + channel) * words + k]);
+            dot[r] = _mm512_dpbusd_epi32(dot[r], a, b);
+          }
+        }
+        // Ties can give the two channels different norms.
+        const auto right = _mm512_loadu_ps(inv + block * 16);
         for (int r = 0; r < 4; ++r) {
-          const auto a = _mm512_set1_epi32(biased[r * words + k]);
-          dot[r] = _mm512_dpbusd_epi32(dot[r], a, b);
+          const auto norm = _mm512_mul_ps(_mm512_set1_ps(sx[2 * r + channel]), right);
+          sums[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot[r]), norm, sums[r]);
         }
       }
-      // |dot| <= 128*127^2 < 2^24, exact as both int32 and float. With
-      // unit norms, rounding two scales and two products costs <= 4 unit
-      // roundoffs to first order. The original float ranks contribute <= 2
-      // more by Cauchy-Schwarz. Recheck a wider band (16 unit roundoffs).
-      constexpr double margin = 8 * std::numeric_limits<float>::epsilon();
-      const auto lower = _mm512_set1_ps(float(cutoff - margin));
-      const auto upper = _mm512_set1_ps(float(cutoff + margin));
-      const auto right = _mm512_loadu_ps(sy);
+      // Each integer dot is exact (128*127^2 < 2^24). Recheck a band
+      // covering the scale factors, products, addition and float rank rounding.
+      constexpr double margin = 16 * std::numeric_limits<float>::epsilon();
+      const auto lower = _mm512_set1_ps(float(2 * cutoff - margin));
+      const auto upper = _mm512_set1_ps(float(2 * cutoff + margin));
       uint64_t pass = 0, sure = 0;
       for (int r = 0; r < 4; ++r) {
-        const auto norm = _mm512_mul_ps(_mm512_set1_ps(sx[r]), right);
-        const auto v = _mm512_mul_ps(_mm512_cvtepi32_ps(dot[r]), norm);
-        pass |= uint64_t(_mm512_cmp_ps_mask(v, lower, _CMP_GE_OQ)) << (16 * r);
-        sure |= uint64_t(_mm512_cmp_ps_mask(v, upper, _CMP_GE_OQ)) << (16 * r);
+        pass |= uint64_t(_mm512_cmp_ps_mask(sums[r], lower, _CMP_GE_OQ)) << (16 * r);
+        sure |= uint64_t(_mm512_cmp_ps_mask(sums[r], upper, _CMP_GE_OQ)) << (16 * r);
       }
       masks[col] = {pass, pass ^ sure};
     }
@@ -188,19 +192,21 @@ public:
     if (!__builtin_cpu_supports("avx512f") || !__builtin_cpu_supports("avx512vnni")) return;
 #endif
     // Zero padding accommodates the last four-row batch.
-    codes.resize((n + 3) * words);
-    scale.resize(n + 3);
+    codes.resize(2 * (n + 3) * words);
+    scale.resize(2 * (n + 3));
 #endif
   }
 
-  void project_row(size_t i, const float *row, float *out) {
-    if (codes.empty()) {
-      project(row, out, samples);
-      return;
-    }
+  void project_row(size_t i, const float *all, const float *mapq, float *out) {
+    const float *source[2] = {all, mapq};
     int8_t rank[128];
-    scale[i] = float(.5 * project(row, out, samples, rank));
-    std::memcpy(codes.data() + i * words, rank, samples);
+    for (size_t c = 0; c < 2; ++c) {
+      const double inv = project_ranks(source[c], out + c * samples, samples,
+                                       codes.empty() ? nullptr : rank);
+      if (codes.empty()) continue;
+      scale[2 * i + c] = float(.5 * inv);
+      std::memcpy(codes.data() + (2 * i + c) * words, rank, samples);
+    }
   }
 
   template<class Emit>
@@ -209,18 +215,21 @@ public:
 #if defined(RB_GRAPH_DISPATCH) || defined(__AVX512VNNI__)
     if (!codes.empty()) {
       const size_t blocks = (right - left + 15) / 16;
-      std::vector<int32_t> tile(blocks * words * 16);
-      std::vector<float> inv(blocks * 16);
+      std::vector<int32_t> tile(2 * blocks * words * 16);
+      std::vector<float> inv(2 * blocks * 16);
       for (size_t j = left; j < right; ++j) {
-        size_t col = j - left;
-        inv[col] = scale[j];
-        for (size_t k = 0; k < words; ++k)
-          tile[(col / 16 * words + k) * 16 + col % 16] = codes[j * words + k];
+        const size_t col = j - left;
+        for (size_t c = 0; c < 2; ++c) {
+          const size_t block = 2 * (col / 16) + c;
+          inv[block * 16 + col % 16] = scale[2 * j + c];
+          for (size_t k = 0; k < words; ++k)
+            tile[(block * words + k) * 16 + col % 16] = codes[(2 * j + c) * words + k];
+        }
       }
       std::vector<RankMask> masks(blocks);
       for (size_t i = first; i < end; i += 4) {
         const size_t begin = (std::max(i + 1, left) - left) / 16;
-        screen(codes.data() + i * words, tile.data(), words, scale.data() + i, inv.data(),
+        screen(codes.data() + 2 * i * words, tile.data(), words, scale.data() + 2 * i, inv.data(),
                begin, blocks, masks.data());
         for (size_t b = begin; b < blocks; ++b)
           masks[b].visit(rows, samples, i, end, left + b * 16, right, emit);
@@ -228,7 +237,7 @@ public:
       return;
     }
 #endif
-    MapqTile tile(rows + left * 2 * samples, samples, right - left);
+    RankTile tile(rows + left * 2 * samples, samples, right - left);
     tile.visit(rows, first, end, left, emit);
   }
 };
