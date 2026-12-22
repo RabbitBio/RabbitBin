@@ -45,12 +45,10 @@ struct Ranking {
 
   float similarity(const Pmh::Signature &x, size_t j) const {
     const auto &y = rows[j];
-    size_t matches = 0;
-#pragma omp simd reduction(+:matches)
-    for (size_t k = 0; k < x.size(); ++k)
-      matches += x[k] != 0 && x[k] == y[k];
+    static const auto count = rb_winners::counter(false);
+    const auto matches = count(x.blocks.data(), y.blocks.data(), x.blocks.size());
     const double b = pmh->baseline;
-    const double raw = double(matches) / x.size();
+    const double raw = double(matches) / x.width;
     const double p = rabbit_pmh::clip_similarity(
         rabbit_pmh::can_correct(b) ? (raw - b) / (1. - b) : raw);
     // Preserve the float dissimilarity rounding used to rank close ties.
@@ -343,8 +341,7 @@ private:
       if constexpr (channels) {
         all[b] /= d / 2;
         mapped[b] /= d / 2;
-        // Retain ties in either channel. PMH ranking cannot use these
-        // distance bounds and leaves both at infinity.
+        // Retain ties in either channel.
         keep &= (all[b] <= best_all) | (mapped[b] <= best_mapped);
       }
       if (keep) mask |= uint32_t(1) << b;
@@ -478,6 +475,19 @@ struct UniqueBest {
   }
 };
 
+// A shared positive PMH winner needs both distances below one. This can
+// rule out a whole query before sketching, but never discards a competitor
+// from the subsequent vote.
+bool can_agree_on_depth(const DepthBlocks &centres, const float *x) {
+  bool possible = false;
+  for (int k = 0; k < centres.size() && !possible; k += DepthBlocks::width) {
+    centres.visit<true>(x, k, numeric_limits<float>::infinity(), [&](int, float, float a, float u) {
+      possible |= a < max_distance && u < max_distance;
+    }, max_distance, max_distance);
+  }
+  return possible;
+}
+
 void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres, int threads,
              const vector<MarkerSet> &marks, vector<MarkerSet> core_marks,
              const Ranking &ranking = {}) {
@@ -486,24 +496,28 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
   // candidates carrying markers need to compete with other recruits.
   constexpr float infinity = numeric_limits<float>::infinity();
   vector<float> priority(labels.size(), infinity);
-  rb_tasks::each(labels.size(), threads, [&](size_t i) {
+  auto choose = [&](size_t i) {
     if (labels[i] >= 0) return;
     const auto *x = m.row(i);
     if (!observed(x, m.d) || !mapq_informative(x, m.d)) return;
     const bool dual = observed(x + m.d / 2, m.d / 2);
-    const bool bound_by_depth = dual && !ranking.pmh;
+    if (ranking.pmh && dual && !can_agree_on_depth(centres, x)) return;
+    // With no MAPQ signal the PMH vote uses only the joint score.
+    const float joint_limit = ranking.pmh && !dual ? max_distance : infinity;
+    const float channel_limit = dual ? max_distance : infinity;
     UniqueBest first{ranking.minimum_score()}, mapped{ranking.minimum_score()};
     float distance = infinity;
     Pmh::Signature query;
     // A core outside the joint radius can still win or tie one channel.
+    // Skip PMH only if neither channel can give a positive score.
     for (int k = 0; k < centres.size(); k += DepthBlocks::width) {
-      centres.visit<true>(x, k, infinity, [&](int b, float joint, float a, float u) {
-        if (ranking.pmh && query.empty()) query = ranking.pmh->build({i});
+      centres.visit<true>(x, k, joint_limit, [&](int b, float joint, float a, float u) {
+        if (ranking.pmh && !query.width) query = ranking.pmh->build({i});
         const float p = ranking.pmh ? ranking.similarity(query, b) : 1.f;
         first.add(b, ranking.score(p, dual ? a : joint));
         if (dual) mapped.add(b, ranking.score(p, u));
         if (first.id == b) distance = joint;
-      }, bound_by_depth ? -first.best : infinity, bound_by_depth ? -mapped.best : infinity);
+      }, ranking.pmh ? channel_limit : -first.best, ranking.pmh ? channel_limit : -mapped.best);
     }
     // Apply the joint radius and marker veto only to the selected target.
     if (first.id >= 0 && (!dual || first.id == mapped.id) && centres.accepts(first.id) &&
@@ -511,7 +525,18 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
       labels[i] = first.id;
       if (marks[i].any()) priority[i] = distance;
     }
-  });
+  };
+  if (ranking.pmh) {
+    // Length-sorted input concentrates sketch builds among the short
+    // contigs. Hand out small batches to balance work without per-row dispatch.
+    constexpr size_t batch = 16;
+    rb_tasks::dynamic((labels.size() + batch - 1) / batch, threads, [&](size_t b) {
+      const size_t end = min(labels.size(), (b + 1) * batch);
+      for (size_t i = b * batch; i < end; ++i) choose(i);
+    });
+  } else {
+    rb_tasks::each(labels.size(), threads, choose);
+  }
 
   // Claim all groups together in increasing (distance, contig ID) order.
   // A conflict leaves the contig unassigned. No second choice or refit.

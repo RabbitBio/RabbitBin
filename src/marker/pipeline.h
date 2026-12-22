@@ -1,10 +1,13 @@
 #pragma once
+#include <algorithm>
 #include <bitset>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <vector>
 #include "../impl/rb_input_pool.h"
+#include "../impl/rb_winner_bytes.h"
 
 namespace rb_marker {
 using Labels = std::vector<int32_t>;
@@ -42,7 +45,19 @@ inline bool markers_disjoint(const MarkerSet &a, const MarkerSet &b) {
 // One and two samples use the same PMH estimator for contigs and pooled bins.
 // The caller owns the sequence views until refinement completes.
 struct Pmh {
-  using Signature = std::vector<uint8_t>;
+  // Use the graph's aligned winner blocks. Unused tail bytes stay zero
+  // and do not contribute to either the match count or the sketch width.
+  struct Signature {
+    size_t width;
+    std::vector<rb_winners::WinnerBlock> blocks;
+
+    explicit Signature(size_t n = 0) : width(n), blocks(rb_winners::blocks_per_row(n)) {}
+    Signature(std::initializer_list<uint8_t> codes) : Signature(codes.size()) {
+      std::copy(codes.begin(), codes.end(), data());
+    }
+    uint8_t *data() { return reinterpret_cast<uint8_t *>(blocks.data()); }
+  };
+
   Signature (*build)(const std::vector<size_t> &members);
   double baseline;
 };

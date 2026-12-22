@@ -249,6 +249,47 @@ void verify_pmh_ranking() {
   }
 }
 
+void verify_pmh_blocks() {
+  // Empty registers and zero padding must not count as matches.
+  for (size_t width : {2, 63, 64, 65, 500, 2049}) {
+    Pmh::Signature x(width), y(width);
+    size_t matches = 0;
+    for (size_t i = 0; i < width; ++i) {
+      x.data()[i] = i % 5 ? 1 : 0;
+      y.data()[i] = i % 3 ? x.data()[i] : 2;
+      matches += x.data()[i] && x.data()[i] == y.data()[i];
+    }
+    for (double baseline : {0., .25, 1.}) {
+      const Pmh pmh{nullptr, baseline};
+      const Ranking ranking{&pmh, {y}};
+      const double raw = double(matches) / width;
+      const double p = baseline == .25 ? max(0., (raw - baseline) / (1. - baseline)) : raw;
+      expect(ranking.similarity(x, 0) == 1.f - float(1. - p), "PMH uses the unpadded width");
+    }
+  }
+
+  // A potential common winner in a later block still has to compete
+  // against an outside core in the first block.
+  const int n = DepthBlocks::width + 1;
+  const vector<float> weights{1, 1};
+  DepthBlocks centres(n, weights);
+  const float outside[] = {1, 3}, boundary[] = {2, 1}, inside[] = {1.5f, 1.5f};
+  const float query[] = {1, 1};
+  centres.set(0, outside);
+  centres.set(n - 1, boundary);
+  expect(!can_agree_on_depth(centres, query), "the two positive votes need a common target");
+  centres.set(n - 1, inside);
+  expect(can_agree_on_depth(centres, query), "the last block contains a possible target");
+  const Pmh pmh{[](const vector<size_t> &) -> Pmh::Signature { return {1}; }, 0.};
+  const Ranking ranking{&pmh, vector<Pmh::Signature>(n, {1})};
+  DepthFeatures m;
+  m.d = 2;
+  m.x = {1, 1};
+  Labels labels(1, -1);
+  recruit(m, labels, centres, 1, vector<MarkerSet>(1), vector<MarkerSet>(n), ranking);
+  expect(labels[0] == -1, "the first block must still participate in the PMH vote");
+}
+
 
 // Compare the actual union sequence with a single global sort. Many
 // equal scores and conflicting roots exercise both kinds of permanent veto.
@@ -397,6 +438,7 @@ int main() {
   verify_mapq();
   ranking_boundaries();
   verify_pmh_ranking();
+  verify_pmh_blocks();
   check_merge_order();
   exclusive_recruitment();
   check_dispersion();
