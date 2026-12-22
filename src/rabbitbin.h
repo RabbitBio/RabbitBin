@@ -234,7 +234,7 @@ static void trim_fasta_label(std::string &label) {
 }
 
 std::ostream &printFasta(std::ostream &os, std::string label, std::string_view seq) {
-  int64_t len = seq.size();
+  const size_t len = seq.size();
   if (len == 0) {
     cerr << "Warning attempt to print an empty fasta!" << endl;
     return os;
@@ -248,21 +248,6 @@ std::ostream &printFasta(std::ostream &os, std::string label, std::string_view s
     os << line_delim;
   }
   return os;
-}
-
-// Fisher-Yates shuffle
-// http://stackoverflow.com/questions/9345087/choose-m-elements-randomly-from-a-vector-containing-n-elements
-template <class bidiiter>
-bidiiter random_unique(bidiiter begin, bidiiter end, size_t num_random) {
-  size_t left = std::distance(begin, end);
-  while (num_random--) {
-    bidiiter r = begin;
-    std::advance(r, rand() % left);
-    std::swap(*begin, *r);
-    ++begin;
-    --left;
-  }
-  return begin;
 }
 
 #ifdef __APPLE__

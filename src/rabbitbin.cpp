@@ -682,11 +682,6 @@ static bool parse_fasta_mmap_parallel(
     }
   }
 
-  // Compute actual number of non-empty threads
-  int active_threads = 1;
-  for (int t = 1; t <= nthreads; ++t)
-    if (splits[t] > splits[t - 1]) active_threads = t;
-
   // ── 3. Parallel parse per chunk ─────────────────────────────────────────
   std::vector<std::vector<SketchRec>> tl_large(nthreads);
   std::vector<std::vector<ContigRec>> tl_small(nthreads);
