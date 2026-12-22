@@ -241,12 +241,61 @@ void verify_pmh_ranking() {
 
     vector<Bin> bins{{1, {}, a}, {1, {}, a}, {1, {}, b}};
     const Ranking initial{&pmh, {{1, 1, 1, 1}, {1, 1, 2, 2}, {1, 1, 1, 1}}};
-    auto edges = merge_edges(bins, weights, 2, initial);
+    Labels parent{0, 1, 2};
+    auto ranges = merge_candidates(bins, weights, 2, initial);
+    auto edges = ordered_candidates(ranges.front(), bins, parent, 2);
     expect(edges.size() == 3 && get<1>(edges.front()) == 0 && get<2>(edges.front()) == 2,
            "PMH ranks a stronger pair ahead of identical depths");
   }
 }
 
+
+// Compare the actual union sequence with a single global sort. Many
+// equal scores and conflicting roots exercise both kinds of permanent veto.
+void check_merge_order() {
+  const Pmh composition{nullptr, .125};
+  const int count = 259;
+  for (int samples : {1, 2, 3, 19}) {
+    const vector<float> weights(2 * samples, 1.f);
+    vector<Bin> bins(count);
+    Ranking rank{samples <= 2 ? &composition : nullptr, {}};
+    for (int i = 0; i < count; ++i) {
+      bins[i].bp = 1000 + 173 * i;
+      if (i % 3) bins[i].markers.set(i % 11);
+      for (int k = 0; k < 2 * samples; ++k)
+        bins[i].mean.push_back(float(1 + (i * 7 + k * (i % 6 + 1)) % 13) / 5);
+      rank.rows.push_back({1, 2, uint8_t(i % 5 + 1), uint8_t(i % 7 + 1)});
+    }
+    vector<Edge> all;
+    for (int i = 0; i < count; ++i)
+      for (int j = i + 1; j < count; ++j) {
+        if (!markers_disjoint(bins[i].markers, bins[j].markers)) continue;
+        const float d = depth_distance(bins[i].mean.data(), bins[j].mean.data(), weights);
+        if (d > 1.f) continue;
+        const float score = rank.score(rank.pmh ? rank.similarity(rank.rows[i], j) : 1.f, d);
+        if (score > rank.minimum_score()) all.emplace_back(-score, i, j);
+      }
+    sort(all.begin(), all.end());
+    vector<Edge> expected;
+    auto reference = bins;
+    Labels roots(count);
+    iota(roots.begin(), roots.end(), 0);
+    for (auto edge : all)
+      if (try_join(reference, roots, get<1>(edge), get<2>(edge), weights))
+        expected.push_back(edge);
+    for (int n : {1, 4}) {
+      vector<Edge> accepted;
+      auto actual = bins;
+      Labels parent(count);
+      iota(parent.begin(), parent.end(), 0);
+      for (auto &range : merge_candidates(actual, weights, n, rank))
+        for (auto edge : ordered_candidates(range, actual, parent, n))
+          if (try_join(actual, parent, get<1>(edge), get<2>(edge), weights))
+            accepted.push_back(edge);
+      expect(!expected.empty() && accepted == expected, "global merge order and live marker veto");
+    }
+  }
+}
 
 // Compare the two recruitment search domains with the same closest
 // all-read competitor outside the joint unit radius.
@@ -335,6 +384,7 @@ int main() {
   verify_mapq();
   ranking_boundaries();
   verify_pmh_ranking();
+  check_merge_order();
   exclusive_recruitment();
   check_dispersion();
   check_split_geometry();

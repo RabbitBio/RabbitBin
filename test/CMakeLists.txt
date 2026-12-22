@@ -155,6 +155,7 @@ foreach(test_name IN ITEMS test_depth_blocks test_split_assignments)
 endforeach()
 if(RB_GRAPH_DISPATCH)
   target_compile_definitions(test_split_assignments PRIVATE RB_GRAPH_DISPATCH)
+  target_compile_definitions(test_depth_blocks PRIVATE RB_GRAPH_DISPATCH)
 endif()
 add_test(NAME test_marker_installation
          COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/marker_smoke.sh $<TARGET_FILE:rabbitbin>)

@@ -10,6 +10,9 @@
 #include <stdexcept>
 #include <tuple>
 #include <utility>
+#if defined(RB_GRAPH_DISPATCH) || defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 
 namespace rb_marker {
 using namespace std;
@@ -98,10 +101,11 @@ int root_of(Labels &parent, int i) {
 
 bool try_join(vector<Bin> &bins, Labels &parent, int a, int b, const vector<float> &weights) {
   const int i = root_of(parent, a), j = root_of(parent, b);
-  if (i == j || !mapq_informative(bins[i].mean.data(), weights.size()) ||
+  if (i == j || !markers_disjoint(bins[i].markers, bins[j].markers) ||
+      !mapq_informative(bins[i].mean.data(), weights.size()) ||
       !mapq_informative(bins[j].mean.data(), weights.size())) return false;
-  if (!compatible(depth_distance(bins[i].mean.data(), bins[j].mean.data(), weights),
-                  bins[i].markers, bins[j].markers)) return false;
+  if (!(depth_distance(bins[i].mean.data(), bins[j].mean.data(), weights) <= max_distance))
+    return false;
   bins[i].join(bins[j]);
   parent[j] = i;
   return true;
@@ -240,7 +244,83 @@ public:
              float best_all = numeric_limits<float>::infinity(),
              float best_mapped = numeric_limits<float>::infinity()) const {
     const auto *block = columns.data() + size_t(start / width) * d;
-    Column sum{}, all{}, mapped{};
+    Column sum, all, mapped;
+    uint32_t mask = distances<channels>(block, x, limit, best_all, best_mapped, sum, all, mapped);
+    // Merging needs only eligible endpoints. Recruitment needs the
+    // independent minima over all observed cores before applying a veto.
+    mask &= channels ? valid[start / width] : eligible[start / width];
+    while (mask) {
+      const int b = __builtin_ctz(mask);
+      if (start + b < count) {
+        if constexpr (channels) candidate(start + b, sum[b], all[b], mapped[b]);
+        else candidate(start + b, sum[b]);
+      }
+      mask &= mask - 1;
+    }
+  }
+
+private:
+  struct alignas(64) Column : array<float, width> {};
+
+#if defined(RB_GRAPH_DISPATCH) || defined(__AVX512F__)
+  // Each vector lane owns one centre. Accumulate in the same order as
+  // the portable loop, including the independent second-channel sum.
+  template<bool channels>
+#ifdef RB_GRAPH_DISPATCH
+  __attribute__((target("avx512f")))
+#endif
+  uint32_t distances512(const Column *block, const float *x, float limit,
+                        float best_all, float best_mapped,
+                        Column &sum, Column &all, Column &mapped) const {
+    static_assert(width == 32);
+    __m512 total[2]{}, first[2]{}, second[2]{};
+    const int m = d / 2;
+    for (int c = 0; c < 2; ++c) {
+      for (int j = c * m; j < (c + 1) * m; ++j) {
+        const auto query = _mm512_set1_ps(x[j]);
+        const auto weight = _mm512_set1_ps(weights[j]);
+        for (int r = 0; r < 2; ++r) {
+          const auto dx = _mm512_sub_ps(query, _mm512_load_ps(block[j].data() + 16 * r));
+          const auto term = _mm512_mul_ps(_mm512_mul_ps(dx, dx), weight);
+          total[r] = _mm512_add_ps(total[r], term);
+          if (channels && c == 1) second[r] = _mm512_add_ps(second[r], term);
+        }
+      }
+      if (channels && c == 0) {
+        for (int r = 0; r < 2; ++r) first[r] = total[r];
+      }
+    }
+    uint32_t mask = 0;
+    for (int r = 0; r < 2; ++r) {
+      const auto joint = _mm512_div_ps(total[r], _mm512_set1_ps(d));
+      auto keep = _mm512_cmple_ps_mask(joint, _mm512_set1_ps(limit));
+      _mm512_store_ps(sum.data() + 16 * r, joint);
+      if (channels) {
+        const auto a = _mm512_div_ps(first[r], _mm512_set1_ps(m));
+        const auto u = _mm512_div_ps(second[r], _mm512_set1_ps(m));
+        keep &= _mm512_cmple_ps_mask(a, _mm512_set1_ps(best_all)) |
+                _mm512_cmple_ps_mask(u, _mm512_set1_ps(best_mapped));
+        _mm512_store_ps(all.data() + 16 * r, a);
+        _mm512_store_ps(mapped.data() + 16 * r, u);
+      }
+      mask |= uint32_t(keep) << (16 * r);
+    }
+    return mask;
+  }
+#endif
+
+  template<bool channels>
+  uint32_t distances(const Column *block, const float *x, float limit,
+                     float best_all, float best_mapped,
+                     Column &sum, Column &all, Column &mapped) const {
+#if defined(RB_GRAPH_DISPATCH) || defined(__AVX512F__)
+#ifdef RB_GRAPH_DISPATCH
+    if (__builtin_cpu_supports("avx512f"))
+#endif
+      return distances512<channels>(block, x, limit, best_all, best_mapped, sum, all, mapped);
+#endif
+    sum.fill(0.f);
+    if constexpr (channels) mapped.fill(0.f);
     // The first half is the same prefix of the joint sum. Copy it
     // once and continue in order to preserve joint-distance rounding.
     for (int j = 0; j < d / 2; ++j) {
@@ -271,21 +351,9 @@ public:
       }
       if (keep) mask |= uint32_t(1) << b;
     }
-    // Merging needs only eligible endpoints. Recruitment needs the
-    // independent minima over all observed cores before applying a veto.
-    mask &= channels ? valid[start / width] : eligible[start / width];
-    while (mask) {
-      const int b = __builtin_ctz(mask);
-      if (start + b < count) {
-        if constexpr (channels) candidate(start + b, sum[b], all[b], mapped[b]);
-        else candidate(start + b, sum[b]);
-      }
-      mask &= mask - 1;
-    }
+    return mask;
   }
 
-private:
-  using Column = array<float, width>;
   int count, d;
   vector<Column> columns;
   vector<uint32_t> valid, eligible;
@@ -309,15 +377,22 @@ void order_edges(Edge *begin, Edge *end, int workers) {
 #pragma omp taskwait
 }
 
-vector<Edge> merge_edges(const vector<Bin> &bins, const vector<float> &weights, int threads,
-                         const Ranking &ranking) {
+// Partition the full sort by monotone score ranges. These are work
+// buffers, not thresholds: every edge retains its exact score and IDs.
+using EdgeRange = vector<vector<Edge>>;
+vector<EdgeRange> merge_candidates(const vector<Bin> &bins, const vector<float> &weights,
+                                   int threads, const Ranking &ranking) {
   const int n = bins.size();
   constexpr int width = DepthBlocks::width;
   DepthBlocks index(n, weights);
   for (int i = 0; i < n; ++i) index.set(i, bins[i].mean.data());
 
-  vector<vector<Edge>> rows((n + width - 1) / width);
-  rb_tasks::dynamic(rows.size(), threads, [&](int r) {
+  const int blocks = (n + width - 1) / width;
+  const int ranges = min(64, blocks);
+  const int workers = omp_in_parallel() ? omp_get_num_threads() : threads;
+  vector<EdgeRange> edges(ranges, EdgeRange(workers));
+  rb_tasks::dynamic(blocks, threads, [&](int r) {
+    const int worker = omp_get_thread_num();
     for (int k = r * width; k < n; k += width) {
       for (int i = r * width; i < min(n, (r + 1) * width); ++i) {
         const auto *x = bins[i].mean.data();
@@ -326,10 +401,30 @@ vector<Edge> merge_edges(const vector<Bin> &bins, const vector<float> &weights, 
           if (j <= i || !markers_disjoint(bins[i].markers, bins[j].markers)) return;
           const float p = ranking.pmh ? ranking.similarity(ranking.rows[i], j) : 1.f;
           const float score = ranking.score(p, d);
-          if (score > ranking.minimum_score()) rows[r].emplace_back(-score, i, j);
+          if (!(score > ranking.minimum_score())) return;
+          const float key = ranking.pmh ? 1.f - score : -score;
+          const int range = min(ranges - 1, int(key * ranges));
+          edges[range][worker].emplace_back(-score, i, j);
         });
       }
     }
+  });
+  return edges;
+}
+
+// A union never loses a marker or separates a component. Drop these
+// permanent vetoes before sorting the next range. Centre distances and
+// MAPQ validity can change, so check them only at the actual join.
+vector<Edge> ordered_candidates(EdgeRange &rows, const vector<Bin> &bins,
+                                Labels &parent, int threads) {
+  if (all_of(rows.begin(), rows.end(), [](const auto &row) { return row.empty(); })) return {};
+  for (int i = 0; i < int(parent.size()); ++i) parent[i] = root_of(parent, i);
+  rb_tasks::each(rows.size(), threads, [&](size_t r) {
+    auto &row = rows[r];
+    row.erase(remove_if(row.begin(), row.end(), [&](const Edge &edge) {
+      const int a = parent[get<1>(edge)], b = parent[get<2>(edge)];
+      return a == b || !markers_disjoint(bins[a].markers, bins[b].markers);
+    }), row.end());
   });
   size_t count = 0;
   for (const auto &row : rows) count += row.size();
@@ -347,8 +442,9 @@ DepthBlocks merge_bins(vector<Bin> bins, const vector<float> &weights, Labels &l
                        const Ranking &ranking = {}) {
   Labels parent(bins.size());
   iota(parent.begin(), parent.end(), 0);
-  for (auto [score, a, b] : merge_edges(bins, weights, threads, ranking))
-    try_join(bins, parent, a, b, weights);
+  for (auto &range : merge_candidates(bins, weights, threads, ranking))
+    for (auto [score, a, b] : ordered_candidates(range, bins, parent, threads))
+      try_join(bins, parent, a, b, weights);
 
   // A small component releases its members for the single recruitment pass.
   int count = 0;
