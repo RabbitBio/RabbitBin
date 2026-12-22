@@ -2,10 +2,8 @@
 #include "probmh.h"
 #include <array>
 
-// For a four-base canonical word the random stream is a function of the word,
-// sketch width and seed alone. Weight multiplies each register arrival by
-// 1/weight. Tabulate the unit-weight arrivals with the ordinary generator,
-// including its exact post-permutation winner IDs.
+// The canonical word seeds the PMH random stream. Its dense ID is only
+// used to identify the winner after comparing weighted arrival times.
 namespace rabbit_pmh {
 // ═══════════════════════════════════════════════════════════════════════════
 // 2-bit lex encoding LUT  (A/a→0, C/c→1, G/g→2, T/t→3; else→255)
@@ -31,7 +29,7 @@ static const uint8_t RB_BASE_ENC_LUT[256] = {
 
 constexpr unsigned words = 256;
 constexpr unsigned canonical = 136;
-using Weights = std::array<double, words>;
+using Weights = std::array<double, canonical>;
 
 inline constexpr auto canonical_key = [] {
   std::array<uint8_t, words> result{};
@@ -44,19 +42,31 @@ inline constexpr auto canonical_key = [] {
   return result;
 }();
 
-// Column equality is defined on the folded values, including the zero
-// sentinel. Preserve that definition even when several keys collide.
-inline uint16_t fold16(uint32_t w) {
-  if (!w) return 0;
-  const auto h = uint16_t(w ^ (w >> 16));
-  return h ? h : uint16_t(1);
+// 16 self-reverse-complements and 120 pairs give 136 canonical words.
+// Assign IDs 1..136 in ascending key order, reserving zero for empty slots.
+inline constexpr auto keys = [] {
+  std::array<uint8_t, canonical> result{};
+  unsigned n = 0;
+  for (unsigned k = 0; k < words; ++k)
+    if (canonical_key[k] == k) result[n++] = uint8_t(k);
+  return result;
+}();
+static_assert(canonical <= UINT8_MAX);
+inline constexpr uint8_t winner_id(unsigned index) { return uint8_t(index + 1); }
+
+// Large sketches avoid the arrival table. Use the same keys, weights and
+// tie order, writing IDs exactly when the generator replaces a winner.
+inline void generate(Sketch::ProbMinHash4 &sketch, const Weights &weights, uint8_t *codes) {
+  sketch.reset();
+  std::fill_n(codes, sketch.getM(), uint8_t(0));
+  for (unsigned i = 0; i < canonical; ++i)
+    if (weights[i] > 0) sketch.addHashWithCode(keys[i], weights[i], winner_id(i), codes);
 }
 
 class Table {
   struct Entry {
     double time;
-    uint64_t winner;
-    uint8_t key, code;
+    uint8_t index;
   };
   static constexpr size_t prefix = 4;
   // The common case touches only the first few entries per register. Keep
@@ -71,79 +81,46 @@ public:
   Table(uint32_t m, uint64_t hash_seed) : first(m), rest(m), width(m), seed(hash_seed) {
     Sketch::ProbMinHash4 sketch(m, 4, seed);
     std::vector<std::array<Entry, canonical>> temp(m);
-    unsigned n = 0;
-    for (unsigned key = 0; key < words; ++key) {
-      if (canonical_key[key] != key)
-        continue;
+    for (unsigned i = 0; i < canonical; ++i) {
       sketch.reset();
-      sketch.addHash(key, 1.);
+      sketch.addHash(keys[i], 1.);
       for (unsigned r = 0; r < m; ++r)
-        temp[r][n] = {sketch.getRegisters()[r], sketch.getWinners()[r], uint8_t(key), 0};
-      ++n;
+        temp[r][i] = {sketch.getRegisters()[r], uint8_t(i)};
     }
-    assert(n == canonical);
-    static_assert(canonical <= UINT8_MAX, "canonical keys must fit in a byte");
-    // Number the distinct nonzero folded values once per column. Clear
-    // just the entries touched by that column before building the next.
-    std::vector<uint8_t> codes(1u << 16);
-    auto id = [](uint64_t w) { return fold16(uint32_t(w ^ (w >> 32))); };
     for (unsigned r = 0; r < m; ++r) {
       auto &row = temp[r];
-      uint8_t next = 0;
-      for (auto &entry : row) {
-        const uint16_t h = id(entry.winner);
-        if (h && !codes[h]) codes[h] = ++next;
-        entry.code = codes[h];
-      }
-      for (const auto &entry : row) codes[id(entry.winner)] = 0;
       std::sort(row.begin(), row.end(), [](const Entry &a, const Entry &b) {
-        return a.time < b.time || (a.time == b.time && a.key < b.key);
+        return a.time < b.time || (a.time == b.time && a.index < b.index);
       });
       std::copy_n(row.begin(), prefix, first[r].begin());
       std::copy(row.begin() + prefix, row.end(), rest[r].begin());
     }
   }
 
-  void evaluate(const Weights &weights, uint32_t *folded, uint64_t *full) const {
-    evaluate_impl<false>(weights, folded, full, nullptr);
-  }
-
-  void evaluate_bytes(const Weights &weights, uint8_t *codes) const {
-    evaluate_impl<true>(weights, nullptr, nullptr, codes);
-  }
-
-private:
-  template <bool compact>
-  void evaluate_impl(const Weights &weights, uint32_t *folded, uint64_t *full, uint8_t *codes) const {
+  void evaluate(const Weights &weights, uint8_t *codes) const {
     const double inf = std::numeric_limits<double>::infinity();
     double min_inverse = inf;
     Weights inv;
-    for (unsigned k = 0; k < words; ++k) {
+    for (unsigned k = 0; k < canonical; ++k) {
       inv[k] = weights[k] > 0 ? 1. / weights[k] : inf;
       min_inverse = std::min(min_inverse, inv[k]);
     }
     if (min_inverse == inf) {
-      if constexpr (compact) std::fill_n(codes, width, uint8_t(0));
-      else std::fill_n(folded, width, 0u);
-      if (full)
-        std::fill_n(full, width, 0u);
+      std::fill_n(codes, width, uint8_t(0));
       return;
     }
     for (unsigned r = 0; r < width; ++r) {
       double best = inf;
-      uint64_t winner = 0;
-      unsigned best_key = words;
+      unsigned best_index = canonical;
       auto consider = [&](const Entry &e) {
         // Every remaining arrival has at least this lower bound. Keep
         // exact ties for the earlier word in the original ascending loop.
         if (e.time * min_inverse > best)
           return false;
-        const double value = e.time * inv[e.key];
-        if (value < best || (value == best && value < inf && e.key < best_key)) {
+        const double value = e.time * inv[e.index];
+        if (value < best || (value == best && value < inf && e.index < best_index)) {
           best = value;
-          if constexpr (compact) winner = e.code;
-          else winner = e.winner;
-          best_key = e.key;
+          best_index = e.index;
         }
         return true;
       };
@@ -154,10 +131,7 @@ private:
         for (const auto &e : rest[r])
           if (!consider(e))
             break;
-      if (full)
-        full[r] = winner;
-      if constexpr (compact) codes[r] = uint8_t(winner);
-      else folded[r] = uint32_t(winner ^ (winner >> 32));
+      codes[r] = best_index == canonical ? 0 : winner_id(best_index);
     }
   }
 };

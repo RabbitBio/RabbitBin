@@ -42,7 +42,7 @@ inline bool markers_disjoint(const MarkerSet &a, const MarkerSet &b) {
 // One and two samples use the same PMH estimator for contigs and pooled bins.
 // The caller owns the sequence views until refinement completes.
 struct Pmh {
-  using Signature = std::vector<uint32_t>;
+  using Signature = std::vector<uint8_t>;
   Signature (*build)(const std::vector<size_t> &members);
   double baseline;
 };

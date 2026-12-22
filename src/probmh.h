@@ -162,6 +162,10 @@ public:
     /** Insert one element from raw k-mer hash @p h with weight @p weight (default 1). */
     void addHash(uint64_t h, double weight = 1.0);
 
+    /** Also record a caller-supplied element ID on each winning update.
+     *  Use the same zero-initialized m-byte buffer for the whole sketch. */
+    void addHashWithCode(uint64_t h, double weight, uint8_t code, uint8_t* codes);
+
     /**
      * Reset the sketch to the freshly-constructed empty state for reuse with
      * the SAME m / kmer_size / seed, WITHOUT releasing and re-allocating the
@@ -282,7 +286,8 @@ public:
     }
 
 private:
-    void addHashFromRng(uint64_t rng, double weight);
+    void addHashFromRng(uint64_t rng, double weight, uint8_t code = 0,
+                        uint8_t* codes = nullptr);
     void addHashFromRngInv(uint64_t rng, double wInv);
     void updateWeightedImpl(const char* seq, uint64_t length,
                             const double* weight_per_kmer_start,

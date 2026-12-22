@@ -2,42 +2,39 @@
 
 #include <random>
 #include <stdexcept>
+#include <vector>
 
 int main() {
   using namespace rb_winners;
   std::mt19937 rng(43);
-  const size_t rows = 19;
-  for (size_t width : {1, 63, 64, 65, 448, 449, 500, 512, 513, 2048}) {
-    const size_t blocks = (width + 63) / 64;
+  constexpr size_t rows = 9;
+  // Cross SIMD tails, the table limit and the 255-block accumulator limit.
+  for (size_t width : {1, 2, 63, 64, 65, 448, 449, 500, 512, 513, 2048, 2049, 16320, 16321, 32769}) {
+    const size_t blocks = blocks_per_row(width);
     for (bool dense : {false, true}) {
-      std::vector<uint16_t> input(width * rows);
-      for (auto &x : input) x = uint16_t(1 + rng() % 17);
-      if (!dense)
-        for (size_t i = 0; i < input.size(); i += 3) input[i] = 0;
-      bool complete = !dense;
-      auto codes = pack_winner_bytes(input, rows, width, complete);
-      if (complete != dense || codes.size() != rows * blocks)
-        throw std::runtime_error("wrong winner packing");
+      std::vector<WinnerBlock> codes(rows * blocks);
+      for (size_t i = 0; i < rows; ++i)
+        for (size_t k = 0; k < width; ++k) {
+          const bool empty = !dense && (i == 0 || (i + k) % 3 == 0);
+          codes[i * blocks + k / 64].code[k % 64] = empty ? 0 : uint8_t(1 + rng() % 136);
+        }
       const auto count = counter(dense);
+      const auto portable = dense ? count_bytes<true> : count_bytes<false>;
+      const auto padding = dense ? blocks * 64 - width : 0;
       for (size_t i = 0; i < rows; ++i) {
         const auto *a = codes.data() + i * blocks;
         for (size_t j = i; j < rows; ++j) {
           const auto *b = codes.data() + j * blocks;
-          uint32_t expected = dense ? uint32_t(blocks * 64 - width) : 0;
+          size_t expected = 0;
           for (size_t k = 0; k < width; ++k) {
-            const auto x = input[i * width + k];
-            expected += x != 0 && x == input[j * width + k];
+            const auto x = a[k / 64].code[k % 64];
+            expected += x != 0 && x == b[k / 64].code[k % 64];
           }
-          const auto portable = dense ? count_bytes<true> : count_bytes<false>;
-          if (portable(a, b, blocks) != expected || count(a, b, blocks) != expected)
-            throw std::runtime_error("byte count differs from original winners");
+          if (portable(a, b, blocks) != expected + padding ||
+              count(a, b, blocks) != expected + padding)
+            throw std::runtime_error("PMH count disagrees with nonempty byte equality");
         }
       }
     }
   }
-  std::vector<uint16_t> input(256);
-  for (size_t i = 0; i < input.size(); ++i) input[i] = uint16_t(i + 1);
-  bool complete;
-  if (!pack_winner_bytes(input, input.size(), 1, complete).empty())
-    throw std::runtime_error("byte overflow must fall back to the original winners");
 }

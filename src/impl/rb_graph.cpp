@@ -11,29 +11,13 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
                                                         const float *prepared) {
   rb_coverage::GraphCoverage coverage(&depth_matrix(0, 0), prepared, nobs, g_coverage_samples);
   const bool use_ranks = rb_coverage::uses_ranks(g_coverage_samples);
-  const bool win16 = (g_win_bits == 16);
-  const bool comp_ee = g_pmh_m >= 16 &&
-                       (!g_win8.empty() || (win16 ? !g_win16.empty() : !g_win_flat.empty())) &&
-                       (getenv("RABBIT_NO_COMP_EE") == nullptr);
-
   using rb_winners::WinnerBlock;
-  // The byte path counts the full row in one pass. Keep the progressive
-  // path for custom checkpoints, wider sketches and other word sizes.
-  std::vector<WinnerBlock> packed = std::move(g_win8);
-  bool complete = !packed.empty() && g_win8_complete;
-  const size_t blocks = (size_t(g_pmh_m) + 63) / 64;
-  if (comp_ee && win16 && g_pmh_k == 4 && g_pmh_m <= 2048 && !getenv("RABBIT_COMP_EE_STEP")) {
-    packed = rb_winners::pack_winner_bytes(g_win16, nobs, g_pmh_m, complete);
-    if (!packed.empty()) std::vector<uint16_t>().swap(g_win16);
-  }
-  if (!packed.empty()) {
-    numa_interleave_buffer(packed.data(), packed.size() * sizeof(WinnerBlock));
-    verbose_message("Lossless PMH byte codes: %zu bytes per row including padding (%s)\n",
-                    blocks * sizeof(WinnerBlock), complete ? "dense" : "masked");
-  }
-  const auto count = rb_winners::counter(complete);
-  // Padding matches only on the dense path, which skips the zero test.
-  const uint32_t padding = complete ? uint32_t(64 * blocks - g_pmh_m) : 0;
+  const size_t blocks = rb_winners::blocks_per_row(g_pmh_m);
+  const auto *packed = g_win8.data();
+  numa_interleave_buffer(g_win8.data(), g_win8.size() * sizeof(WinnerBlock));
+  const auto count = rb_winners::counter(g_win8_complete);
+  // The dense kernel counts equal zero padding. The masked one ignores it.
+  const uint32_t padding = g_win8_complete ? uint32_t(64 * blocks - g_pmh_m) : 0;
 
   // Triangle pass: each unordered pair {i,j} is evaluated exactly once and used
   // to update BOTH endpoints' heaps (graph_sim is symmetric), halving the
@@ -151,8 +135,7 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
   // across the left tile. Heap updates are sparse cross-graph writes.
   size_t TILE = 10;
   try {
-    size_t winner_row = size_t(g_pmh_m) * (win16 ? sizeof(uint16_t) : sizeof(uint32_t));
-    if (!packed.empty()) winner_row = blocks * sizeof(WinnerBlock);
+    const size_t winner_row = blocks * sizeof(WinnerBlock);
     const size_t depth_row = num_depth_samples > 1
                                  ? (size_t)num_depth_samples * sizeof(float)
                                  : 0;
@@ -255,42 +238,18 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
       "Fused graph (triangle): nobs=%zu I_TILE=%zu J_TILE=%zu tilepairs=%zu\n",
       nobs, I_TILE, J_TILE, tilepairs.size());
 
-  // For the default PMH winners metric a pair can only become an edge if its
-  // similarity beats at least one endpoint's current heap threshold.  After
-  // matching the first EE_P winners we have an upper bound on the full match
-  // fraction (= all remaining winners also match), hence — after the monotone
-  // baseline correction — an upper bound on the similarity sv.  If that upper
-  // bound is below BOTH endpoints' (monotonically rising) thresholds the pair
-  // can never be kept, so the remaining (g_pmh_m − EE_P) winner comparisons are
-  // skipped. This is exact with respect to the retained top-k heaps.
-  // RABBIT_NO_COMP_EE=1 disables this optimization.
-  // A PMH score depends only on an integer match count in [0,m]. Compute the
-  // SAME correction/clamp once per count, rather than for every checkpoint
-  // of every pair. This table also preserves float ties in the heap bound.
-  std::vector<StoredDistance> pmh_count_scores;
-  if (comp_ee) {
-    pmh_count_scores.resize((size_t)g_pmh_m + 1);
-    for (size_t c = 0; c < pmh_count_scores.size(); ++c)
-      pmh_count_scores[c] = (StoredDistance)pmh_sv_from_count((uint32_t)c);
-  }
-  const uint32_t EE_P = (g_pmh_m >= 64) ? 64u : g_pmh_m;
-  // Progressive re-check granularity (registers) after the EE_P prefix.
-  // RABBIT_COMP_EE_STEP overrides; 0 or >= m restores the single check.
-  uint32_t EE_STEP = 128u;
-  if (const char *e = getenv("RABBIT_COMP_EE_STEP")) {
-    long v = atol(e);
-    EE_STEP = (v <= 0 || v >= (long)g_pmh_m) ? g_pmh_m : (uint32_t)v;
-  }
+  // Keep the same correction and float tie handling for scores and bounds.
+  std::vector<StoredDistance> pmh_count_scores(size_t(g_pmh_m) + 1);
+  for (size_t c = 0; c < pmh_count_scores.size(); ++c)
+    pmh_count_scores[c] = StoredDistance(pmh_sv_from_count(uint32_t(c)));
 
-  // Spread the large read-mostly winner array over both memory controllers so
-  // the all-pairs scan is not bottlenecked on the first-touch socket's DRAM.
-  if (win16) {
-    if (!g_win16.empty())
-      numa_interleave_buffer(g_win16.data(), g_win16.size() * sizeof(uint16_t));
-  } else if (!g_win_flat.empty()) {
-    numa_interleave_buffer(g_win_flat.data(),
-                           g_win_flat.size() * sizeof(uint32_t));
-  }
+  // Ordinary sketches use one SIMD pass. For wide sketches or requested
+  // checkpoints, test the upper bound after the first block and then at
+  // whole-block intervals. The last block always includes any padding.
+  const char *step = getenv("RABBIT_COMP_EE_STEP");
+  const bool progressive = (g_pmh_m > 2048 || step) && !getenv("RABBIT_NO_COMP_EE");
+  const long interval = step ? atol(step) : 128;
+  const size_t step_blocks = interval > 0 ? rb_winners::blocks_per_row(interval) : blocks;
 
   // Each graph tile can run on the same workers as any remaining input
   // tasks. Once the last such task finishes, every worker can take tiles.
@@ -344,62 +303,23 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
     };
 
     auto process_pair = [&](size_t i, size_t j) {
-      StoredDistance sv;
-      if (comp_ee) {
-        // Partial winner match → exact upper bound on sv; prune if it cannot
-        // beat either endpoint's heap threshold.  Result is bit-identical to
-        // graph_sim(i,j) on the non-pruned path (same total match count).
-        uint32_t cFull;
-        if (!packed.empty()) {
-          const auto *a = packed.data() + i * blocks;
-          const auto *b = packed.data() + j * blocks;
-          cFull = count(a, b, blocks) - padding;
-        } else if (win16) {
-          // Progressive exact early exit: after p registers with c matches the
-          // full count is ≤ c + (m − p), so the baseline-corrected similarity
-          // is bounded above; once that bound is below BOTH endpoints' current
-          // heap thresholds (monotonically rising, read once) the pair can
-          // never be kept and the remaining registers are skipped.  Checked
-          // after EE_P, then every EE_STEP registers.
-          const uint16_t *aw = g_win16.data() + i * (size_t)g_pmh_m;
-          const uint16_t *bw = g_win16.data() + j * (size_t)g_pmh_m;
-          const float ti = rowsync[i].threshold();
-          const float tj = rowsync[j].threshold();
-          const float tmin = ti < tj ? ti : tj;
-          auto bound_below = [&](uint32_t c, uint32_t p) -> bool {
-            return pmh_count_scores[c + (g_pmh_m - p)] < tmin;
-          };
-          uint32_t c = pmh_match_count16(aw, bw, EE_P);
-          uint32_t p = EE_P;
-          if (bound_below(c, p)) {
-            return;  // exact: unkeepable
-          }
-          while (p < g_pmh_m) {
-            const uint32_t step = std::min<uint32_t>(EE_STEP, g_pmh_m - p);
-            c += pmh_match_count16(aw + p, bw + p, step);
-            p += step;
-            if (p < g_pmh_m && bound_below(c, p)) {
-              return;  // exact: unkeepable
-            }
-          }
-          cFull = c;
-        } else {
-          const uint32_t *aw = g_win_flat.data() + i * (size_t)g_pmh_m;
-          const uint32_t *bw = g_win_flat.data() + j * (size_t)g_pmh_m;
-          const uint32_t cP = pmh_match_count(aw, bw, EE_P);
-          const StoredDistance up = pmh_count_scores[cP + (g_pmh_m - EE_P)];
-          const float ti = rowsync[i].threshold();
-          const float tj = rowsync[j].threshold();
-          if (up < (ti < tj ? ti : tj)) {
-            return;  // exact: unkeepable
-          }
-          cFull = cP + pmh_match_count(aw + EE_P, bw + EE_P, g_pmh_m - EE_P);
-        }
-        sv = pmh_count_scores[cFull];
+      const auto *a = packed + i * blocks;
+      const auto *b = packed + j * blocks;
+      uint32_t matches;
+      if (!progressive || blocks == 1) {
+        matches = count(a, b, blocks);
       } else {
-        sv = (StoredDistance)graph_sim(i, j);
+        const auto threshold = std::min(rowsync[i].threshold(), rowsync[j].threshold());
+        matches = count(a, b, 1);
+        for (size_t done = 1; done < blocks;) {
+          // Even a perfect suffix must still be able to enter one heap.
+          if (pmh_count_scores[matches + (g_pmh_m - done * 64)] < threshold) return;
+          const size_t n = std::min(step_blocks, blocks - done);
+          matches += count(a + done, b + done, n);
+          done += n;
+        }
       }
-      offer(i, j, sv);
+      offer(i, j, pmh_count_scores[matches - padding]);
     };
 
     const size_t ii = tilepairs[p].first;
@@ -417,12 +337,8 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
   };
   pool.submit(rb_tasks::InputPool::graph, tilepairs.size(), pass).get();
 
-  if (!use_ranks && !packed.empty()) {
-    g_win8 = std::move(packed);
-    g_win_bits = 8;
-  } else {
-    std::vector<WinnerBlock>().swap(packed);
-  }
+  // One and two samples still need the full-precision PMH score for edge weights.
+  if (use_ranks) std::vector<WinnerBlock>().swap(g_win8);
 
   // Emit positive-similarity top-k candidates; no absolute PMH cutoff.
   verbose_message("Starting Building Similarity Graph (Fusion D). "

@@ -3,7 +3,8 @@
 RabbitBin groups assembled metagenomic contigs into genome bins using sequence
 composition, coverage and marker genes. `rabbitbin bin` reads
 an assembly FASTA and coordinate-sorted BAMs. It builds one sparse graph
-from ProbMinHash sketches and dual-channel depth. At every sample count,
+from ProbMinHash sketches and dual-channel depth. Each PMH register stores
+the winning canonical 4-mer's one-byte identifier. At every sample count,
 RabbitBin screens pairs by the mean absolute similarity of square-root depths
 across both channels before selecting mutual PMH neighbours. It then computes
 relative similarity in each channel using weighted Jaccard for one or two samples

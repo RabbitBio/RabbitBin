@@ -43,6 +43,15 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    complement of `x`. Palindromic 4-mers (`x = rc(x)`) are counted once and
    therefore use `e_c(x)=P_c(x)` rather than `2P_c(x)`. A denominator at or
    below `1e-14` gives zero weight.
+
+   The 256 possible 4-mers form 120 reverse-complement pairs and 16
+   self-reverse-complementary words. RabbitBin assigns the 136 canonical
+   words byte IDs 1–136 in ascending canonical key order. Each register
+   stores the winning word's ID directly. Zero denotes an empty register.
+   SIMD comparisons count equal nonzero IDs at corresponding positions.
+   This encoding distinguishes all canonical words exactly. The empirical
+   background correction still accounts for unrelated contigs that share
+   genuine winners.
 2. **Absolute depth screening.** At every sample count $m$, compute the
    absolute similarity of large contigs $i$ and $j$ in each raw depth channel
    $Z\in\{A,U\}$. Here $A$ denotes all-read depth, $U$ denotes MAPQ-filtered

@@ -25,7 +25,7 @@ static int rb_validate_pmh_neighbourhoods(const std::string &gold_path,
                                           const std::string &report_path,
                                           size_t requested_queries,
                                           size_t requested_top) {
-  if ((g_win16.empty() && g_win_flat.empty())) {
+  if (g_win8.empty()) {
     cerr << "[Error!] --validate-pmh-gold requires the PMH winner representation\n";
     return 1;
   }
@@ -106,11 +106,7 @@ static int rb_validate_pmh_neighbourhoods(const std::string &gold_path,
   std::vector<uint32_t> possible(nq, 0);
   const auto started = std::chrono::steady_clock::now();
 
-  if (!g_win16.empty())
-    numa_interleave_buffer(g_win16.data(), g_win16.size() * sizeof(uint16_t));
-  else
-    numa_interleave_buffer(g_win_flat.data(),
-                           g_win_flat.size() * sizeof(uint32_t));
+  numa_interleave_buffer(g_win8.data(), g_win8.size() * sizeof(rb_winners::WinnerBlock));
 
 #pragma omp parallel for schedule(dynamic, 1) num_threads(numThreads)
   for (size_t qi = 0; qi < nq; ++qi) {
@@ -188,7 +184,7 @@ static int rb_validate_pmh_neighbourhoods(const std::string &gold_path,
       const uint32_t fr = first_same_rank[qi];
       if (fr && fr <= ranks[ri]) mrr += 1.0 / (double)fr;
     }
-    report << g_pmh_m << '\t' << g_pmh_k << '\t' << g_win_bits << '\t'
+    report << g_pmh_m << '\t' << g_pmh_k << '\t' << 8 << '\t'
            << nobs << '\t' << labelled << '\t' << genome_to_id.size() << '\t'
            << nq << '\t' << ranks[ri] << '\t' << candidates << '\t' << hits
            << '\t' << (candidates ? (double)hits / candidates : 0.0)

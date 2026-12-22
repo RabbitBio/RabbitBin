@@ -626,12 +626,16 @@ ProbMinHash4& ProbMinHash4::operator=(ProbMinHash4 other) {
 // ═══════════════════════════════════════════════════════════════════════════
 
 void ProbMinHash4::addHash(uint64_t h, double weight) {
-    if (!(weight > 0.0)) return;
-    total_weight_ += weight;
-    addHashFromRng(mc::murmur3_fmix(h, seed_), weight);
+    addHashWithCode(h, weight, 0, nullptr);
 }
 
-void ProbMinHash4::addHashFromRng(uint64_t rng, double weight) {
+void ProbMinHash4::addHashWithCode(uint64_t h, double weight, uint8_t code, uint8_t* codes) {
+    if (!(weight > 0.0)) return;
+    total_weight_ += weight;
+    addHashFromRng(mc::murmur3_fmix(h, seed_), weight, code, codes);
+}
+
+void ProbMinHash4::addHashFromRng(uint64_t rng, double weight, uint8_t code, uint8_t* codes) {
     if (!(weight > 0.0))
         return;
     const double wInv = 1.0 / weight;
@@ -663,8 +667,14 @@ void ProbMinHash4::addHashFromRng(uint64_t rng, double weight) {
     const uint32_t m = m_;
     uint32_t updates = 0;
     uint32_t i = 1;
+    auto update_register = [&] {
+        const uint32_t reg = perm_.next(rng);
+        if (!tracker_.update(reg, hv)) return;
+        winners_[reg] = rng;
+        if (codes) codes[reg] = code;
+    };
     while (hv < cur_max) {
-        { uint32_t reg = perm_.next(rng); if (tracker_.update(reg, hv)) winners_[reg] = rng; }
+        update_register();
         cur_max = tracker_.getMax();                                // refresh
         if (++updates >= L) break;                                  // ← Top-L
         if (!(wInv * ted[i - 1].boundary < cur_max)) break;
@@ -675,10 +685,7 @@ void ProbMinHash4::addHashFromRng(uint64_t rng, double weight) {
         } else {
             hv = wInv * (ted[m - 2].boundary +
                          firstBoundaryInv_ * zig_exponential(rng));
-            if (updates < L && hv < cur_max) {                      // ← Top-L
-                uint32_t reg = perm_.next(rng);
-                if (tracker_.update(reg, hv)) winners_[reg] = rng;
-            }
+            if (updates < L && hv < cur_max) update_register();
             break;
         }
         ++i;
