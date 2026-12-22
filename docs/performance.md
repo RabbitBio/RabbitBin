@@ -17,7 +17,8 @@ depth screen uses the same calculation as final edge scoring. Only pairs
 that pass the screen need a PMH comparison for neighbour selection.
 Both endpoints receive the same PMH score. After mutual top-N selection,
 the graph builder evaluates relative depth using precomputed ranks for
-three or more samples and raw depth ratios for one or two samples.
+three or more samples and per-channel weighted Jaccard on raw depths for
+one or two samples.
 
 For coordinate-sorted BAM input, byte-range workers write complete interior
 contigs directly to their depth column and retain only boundary contigs for

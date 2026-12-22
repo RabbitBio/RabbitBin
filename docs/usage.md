@@ -21,8 +21,9 @@ configured with `-DRABBITBIN_ENABLE_MAP=ON`.
 
 Each sample contributes an all-read channel and a MAPQ-filtered channel.
 The graph uses the smaller of two channel means, one for absolute depth
-and one for relative coverage. Relative coverage uses depth ratios for
-one or two samples and Spearman correlations for three or more.
+and one for relative coverage. For one or two samples, RabbitBin computes
+weighted Jaccard on raw depths separately for each channel. For three or
+more samples, it computes Spearman correlations.
 
 During Fisher propagation, a shared marker blocks a move to the winning
 label. [Post-clustering](pipeline.md#post-clustering) estimates depth

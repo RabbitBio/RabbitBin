@@ -33,8 +33,8 @@ PROFILES = {
     "seven_reads": (7, 7, 0, 0),
     "near_left": (10, 9, 20, 30),
     "near_right": (9, 10, 20, 30),
-    "ratio_left": (100, 10, 20, 30),
-    "ratio_right": (90, 5, 20, 30),
+    "uneven_left": (100, 10, 20, 30),
+    "uneven_right": (90, 5, 20, 30),
     "sparse_left": (10, 0, 20, 30),
     "sparse_right": (9, 0, 20, 30),
 }
@@ -83,15 +83,15 @@ def check_edges(rows, samples, profiles):
     if not expected or set(rows) != expected:
         raise AssertionError(f"unexpected absolute screen for {samples} samples: {set(rows) ^ expected}")
 
-    def ratio(a, b):
-        valid = [min(x, y) / max(x, y) for x, y in zip(a, b) if max(x, y)]
-        return sum(valid) / len(valid) if valid else 1.0
+    def weighted_jaccard(a, b):
+        union = sum(map(max, a, b))
+        return sum(map(min, a, b)) / union if union else 1.0
 
+    # The stabilized MAPQ transform preserves within-row order.
+    relative_score = spearman if samples >= 3 else weighted_jaccard
     for key, row in rows.items():
         a, b = (profiles[row[n]] for n in ("name_i", "name_j"))
         absolute = score(a, b)
-        # The stabilized MAPQ transform preserves within-row order.
-        relative_score = spearman if samples >= 3 else ratio
         relative = (relative_score(a[:samples], b[:samples]) +
                     relative_score(a[samples:], b[samples:])) / 2
         raw = min(absolute, relative) if any(a) or any(b) else 0.0
@@ -167,15 +167,20 @@ def main():
         check_edges(rows, samples, features)
         if samples <= 2:
             near(float(rows["near_left", "near_right"]["relative"]), (.9 + .75) / 2,
-                 "one and two samples average both ratios")
+                 "one and two samples average both channel similarities")
             weak = rows["seven_reads", "six_reads"]
             near(float(weak["raw"]), (6 / 7 + 2 / 3) / 2, "joint depth support")
             assert float(weak["weight"]) >= DEFAULT_EDGE_CUTOFF
             missing = rows[low_mapq]
-            all_read = 10 / 11 if samples == 1 else (10 / 11 + 12 / 13) / 2
+            all_read = 10 / 11 if samples == 1 else 22 / 24
             near(float(missing["relative"]), (all_read + 1) / 2, "jointly absent MAPQ")
             assert float(missing["weight"]) > 0
             assert float(rows["zero", "zero_again"]["weight"]) == 0
+            if samples == 2:
+                uneven = rows["uneven_left", "uneven_right"]
+                near(float(uneven["relative"]), (95 / 110 + 32 / 38) / 2,
+                     "weighted Jaccard within each raw depth channel")
+                assert float(uneven["weight"]) >= DEFAULT_EDGE_CUTOFF
         else:
             assert float(rows["anchor", "identical"]["weight"]) > 0
             assert any(float(row["relative"]) < DEFAULT_EDGE_CUTOFF and

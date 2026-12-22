@@ -78,16 +78,17 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
 
    Here $\rho$ is Spearman correlation. Both correlations keep their signs.
 
-   For **one or two samples**, let $T_Z$ contain samples
-   where at least one contig has positive depth in channel $Z$. Compute
+   For **one or two samples**, compute weighted Jaccard on the raw depths
+   of each channel $Z\in\{A,U\}$, then average the two similarities.
 
-   $$R_Z(i,j)=\frac{1}{|T_Z|}\sum_{t\in T_Z}
-   \frac{\min(Z_{it},Z_{jt})}{\max(Z_{it},Z_{jt})},
+   $$R_Z(i,j)=
+   \frac{\sum_{t=1}^{m}\min(Z_{it},Z_{jt})}
+        {\sum_{t=1}^{m}\max(Z_{it},Z_{jt})},
    \qquad R_{ij}=\frac{R_A(i,j)+R_U(i,j)}{2}.$$
 
-   Set $R_Z=1$ when $T_Z$ is empty. The two channels have equal weight even
-   when their numbers of observed samples differ. Discard a pair if both
-   contigs have zero depth throughout. Require both means to reach the cutoff.
+   If both profiles are zero throughout a channel, set $R_Z=1$.
+   Discard the pair if both contigs have zero depth in both channels.
+   At every sample count, require both means to reach the cutoff.
 
    $$C=\min(Q_{ij},R_{ij}),\qquad C\ge\tau.$$
 

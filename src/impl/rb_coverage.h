@@ -11,8 +11,7 @@ namespace rb_coverage {
 // Neutral point of two equal-weight Fisher supports.
 inline constexpr double cutoff = 0.7153318629591614;
 
-// Use rank correlations from three samples onward. Smaller profiles use
-// within-sample depth ratios and PMH support after neighbour selection.
+// One or two samples use weighted Jaccard and PMH support after neighbour selection.
 inline constexpr bool uses_ranks(std::size_t samples) { return samples >= 3; }
 
 inline bool observed(const float *row, int d) {
@@ -65,19 +64,14 @@ inline double mean_absolute_similarity(const float *ax, const float *ay,
   return .5 * (std::max(0., 1. - a / samples) + std::max(0., 1. - u / samples));
 }
 
-// Each channel contributes one vote, even when the number of observed
-// samples differs. Joint absence across a channel gives a ratio of one.
-inline double ratio_similarity(const float *x, const float *y, int samples) {
-  double sum = 0.;
-  int count = 0;
+// Sum raw depths within one channel. Joint absence gives full agreement.
+inline double weighted_jaccard(const float *x, const float *y, int samples) {
+  double intersection = 0., union_depth = 0.;
   for (int j = 0; j < samples; ++j) {
-    const double hi = std::max(x[j], y[j]);
-    if (hi > 0.) {
-      sum += std::min(x[j], y[j]) / hi;
-      ++count;
-    }
+    intersection += std::min(x[j], y[j]);
+    union_depth += std::max(x[j], y[j]);
   }
-  return count ? sum / count : 1.;
+  return union_depth > 0. ? intersection / union_depth : 1.;
 }
 
 struct Similarity {

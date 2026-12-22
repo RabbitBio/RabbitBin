@@ -6,7 +6,7 @@ an assembly FASTA and coordinate-sorted BAMs. It builds one sparse graph
 from ProbMinHash sketches and dual-channel depth. At every sample count,
 RabbitBin screens pairs by the mean absolute similarity of square-root depths
 across both channels before selecting mutual PMH neighbours. It then computes
-relative similarity in each channel using depth ratios for one or two samples
+relative similarity in each channel using weighted Jaccard for one or two samples
 and Spearman correlation for three or more. The [coverage score](docs/pipeline.md)
 is the smaller of the mean absolute and mean relative similarities.
 

@@ -50,14 +50,14 @@ static void dual_magnitudes() {
     throw std::runtime_error("absolute similarity must average both raw depth channels");
 }
 
-static void dual_ratios() {
-  // Two informative all-read samples and one informative MAPQ sample.
-  // Pooling all active columns would give 2/3 instead of 5/8.
+static void dual_weighted_jaccard() {
+  // The two channels have different total depths but equal weight.
   const float raw[] = {4, 8, 4, 0, 4, 4, 2, 0};
   const float prepared[] = {2, std::sqrt(8.f), 4, 0, 2, 2, 2, 0};
   const rb_coverage::GraphCoverage graph(raw, prepared, 2, 2);
-  if (graph.edge_weight(0, 1) != .625)
-    throw std::runtime_error("two-sample ratios must give the channels equal weight");
+  const double expected = .5 * (8. / 12. + 2. / 4.);
+  if (graph.compare(0, 1).relative != expected || graph.edge_weight(1, 0) != expected)
+    throw std::runtime_error("average the two depth Jaccards after summing over samples");
 
   // Clip each magnitude separately, even when the MAPQ discrepancy exceeds one.
   const float single[] = {16, 16, 16, 0}, roots[] = {4, 16, 4, 0};
@@ -79,7 +79,7 @@ static void empty_profiles() {
 
 int main() {
   empty_profiles();
-  dual_ratios();
+  dual_weighted_jaccard();
   dual_ranks();
   dual_magnitudes();
   boundary(114, {31, 102, 111, 113}, false);

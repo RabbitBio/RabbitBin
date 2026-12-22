@@ -10,9 +10,8 @@
 namespace rb_marker {
 using namespace std;
 
-// The graph and refinement share these features. Keep raw MAPQ depths
-// for ratios with one or two samples. Otherwise damp weakly supported
-// profiles before averaging them into bin centres.
+// Refinement uses raw MAPQ depths with one or two samples. With more
+// samples, damp weakly supported profiles before computing ranks and centres.
 DepthFeatures prepare_depth(Inputs in, rb_tasks::InputPool &pool) {
   const size_t n = in.lengths.size(), samples = in.samples;
   const size_t nlong = in.names.nlong;

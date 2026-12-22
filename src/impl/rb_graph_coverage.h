@@ -16,8 +16,8 @@ class GraphCoverage {
     const size_t x = i * 2 * samples, y = j * 2 * samples;
     if (uses_ranks(samples))
       return mean_rank_similarity(ranks.data() + x, ranks.data() + y, samples);
-    return .5 * (ratio_similarity(raw + x, raw + y, samples) +
-                 ratio_similarity(raw + x + samples, raw + y + samples, samples));
+    return .5 * (weighted_jaccard(raw + x, raw + y, samples) +
+                 weighted_jaccard(raw + x + samples, raw + y + samples, samples));
   }
 
 public:
@@ -55,8 +55,7 @@ public:
 
   double edge_weight(size_t i, size_t j) const {
     const int d = 2 * samples;
-    // Two empty profiles already have zero rank correlation. Only the
-    // ratio path assigns a positive score to joint absence.
+    // Empty profiles agree in both Jaccard terms but cannot support an edge.
     if (!uses_ranks(samples) && !observed(raw + i * d, d) && !observed(raw + j * d, d)) return 0.;
     const auto sim = compare(i, j);
     return std::min(sim.absolute, sim.relative);
