@@ -213,6 +213,23 @@ void exclusive_recruitment() {
     recruit(q, ids, centres, n, marks, vector<MarkerSet>(2));
     expect(ids == Labels{-1, 0, 0, 1, 0}, "all-or-none claims per core");
   }
+
+  // Row 1 beats the closer row 0 on joint support. Rows 2 to 4 all score
+  // 3/8, so row 3 wins on distance over row 2 and on ID over row 4.
+  const Pmh pmh{[](const vector<size_t> &group) {
+    const size_t matches[] = {2, 4, 4, 3, 3};
+    Pmh::Signature signature(8);
+    fill_n(signature.data(), matches[group.front()], 1);
+    return signature;
+  }, 0.};
+  const Ranking ranking{&pmh, {{1, 1, 1, 1, 1, 1, 1, 1}}};
+  DepthBlocks core(1, weights);
+  core.set(0, a);
+  q.x = {1, 1, 1.5f, 1.5f, 1.5f, 1.5f, 1, 1, 1, 1};
+  for (size_t i = 0; i < marks.size(); ++i) marks[i] = MarkerSet(i < 2 ? 1 : 2);
+  Labels ids(5, -1);
+  recruit(q, ids, core, 2, marks, vector<MarkerSet>(1), ranking);
+  expect(ids == Labels{-1, 0, -1, 0, -1}, "marker claims by PMH support, distance and ID");
 }
 
 void verify_pmh_ranking() {

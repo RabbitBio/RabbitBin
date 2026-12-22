@@ -35,8 +35,7 @@ The two channels must agree on a unique core when the query has MAPQ
 signal. With one or two samples and no MAPQ signal, the query uses the
 joint score. With three or more samples, constant MAPQ profiles cannot
 form new links. A shared marker vetoes recruitment after the target is
-chosen. Core centres stay fixed. Recruits with markers reserve their
-groups in increasing distance order, with internal contig ID breaking ties.
+chosen. Core centres stay fixed.
 
 Binning requires sorted BAMs, including when marker hits are cached. A depth
 TSV can still be exported for use by other tools.

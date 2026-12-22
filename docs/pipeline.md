@@ -285,10 +285,6 @@ are also ineligible.
 2. Test only that target. Require $D\le 1$ and disjoint marker groups.
    With three or more samples a core with constant MAPQ still competes
    in the search but cannot accept a recruit.
-3. Resolve competition among eligible recruits carrying markers in order of
-   increasing joint distance, breaking ties by internal contig ID. Accept a
-   contig only if all its groups are still free in the target. Reserve all
-   its groups together. This includes hits on both long and short contigs.
 
 Even a core with $D>1$ can win or tie one channel and prevent agreement.
 Ties in the core search, channel disagreements and marker conflicts

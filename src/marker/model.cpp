@@ -496,6 +496,7 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
   // candidates carrying markers need to compete with other recruits.
   constexpr float infinity = numeric_limits<float>::infinity();
   vector<float> priority(labels.size(), infinity);
+  vector<float> support(ranking.pmh ? labels.size() : 0);
   auto choose = [&](size_t i) {
     if (labels[i] >= 0) return;
     const auto *x = m.row(i);
@@ -507,6 +508,7 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
     const float channel_limit = dual ? max_distance : infinity;
     UniqueBest first{ranking.minimum_score()}, mapped{ranking.minimum_score()};
     float distance = infinity;
+    float winner_similarity = 0.f;
     Pmh::Signature query;
     // A core outside the joint radius can still win or tie one channel.
     // Skip PMH only if neither channel can give a positive score.
@@ -516,14 +518,20 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
         const float p = ranking.pmh ? ranking.similarity(query, b) : 1.f;
         first.add(b, ranking.score(p, dual ? a : joint));
         if (dual) mapped.add(b, ranking.score(p, u));
-        if (first.id == b) distance = joint;
+        if (first.id == b) {
+          distance = joint;
+          winner_similarity = p;
+        }
       }, ranking.pmh ? channel_limit : -first.best, ranking.pmh ? channel_limit : -mapped.best);
     }
     // Apply the joint radius and marker veto only to the selected target.
     if (first.id >= 0 && (!dual || first.id == mapped.id) && centres.accepts(first.id) &&
         compatible(distance, marks[i], core_marks[first.id])) {
       labels[i] = first.id;
-      if (marks[i].any()) priority[i] = distance;
+      if (marks[i].any()) {
+        priority[i] = distance;
+        if (ranking.pmh) support[i] = ranking.score(winner_similarity, distance);
+      }
     }
   };
   if (ranking.pmh) {
@@ -538,12 +546,14 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
     rb_tasks::each(labels.size(), threads, choose);
   }
 
-  // Claim all groups together in increasing (distance, contig ID) order.
+  // Claim all groups together by joint support, then distance and contig ID.
+  // With depth alone, descending support is already ascending distance.
   // A conflict leaves the contig unassigned. No second choice or refit.
   vector<size_t> ranked;
   for (size_t i = 0; i < priority.size(); ++i)
     if (isfinite(priority[i])) ranked.push_back(i);
   sort(ranked.begin(), ranked.end(), [&](size_t a, size_t b) {
+    if (ranking.pmh && support[a] != support[b]) return support[a] > support[b];
     return tie(priority[a], a) < tie(priority[b], b);
   });
   for (size_t i : ranked) {
