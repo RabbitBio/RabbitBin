@@ -112,7 +112,9 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    Here $p$ is the fraction of matching nonempty PMH registers corrected
    for the median random-pair background $b_0$ on large contigs.
    For $b_0<1$, use $p=\mathrm{clip}((\mathrm{matches}/k-b_0)/(1-b_0),0,1-10^{-6})$
-   with $k$ registers. Compute this support in double precision.
+   with $k$ registers. At $b_0=1$ the correction has a zero denominator,
+   so graph construction, merging and recruitment all use the raw match
+   fraction capped at $1-10^{-6}$. Compute this support in double precision.
    The single-precision values in the neighbour heaps can round differently.
    Optional GFA links keep their fixed weight.
 
@@ -234,10 +236,9 @@ distances separately when both are observed. The search domains differ.
 | One or two | $p(1-d)$ | Observed cores within $D\le 1$ | Strictly positive |
 | Three or more | $-d$ | All observed cores | No per-channel cutoff |
 
-With PMH, nonpositive scores cannot win, so clipping to zero is unnecessary.
-Empty registers never match, and a background of one gives no support in
-refinement. For depth alone the implementation drops the constant one from
-$1-d$ to avoid rounding distinct distances to a tie. In both modes, the
+Empty registers never match. A nonpositive ranking score $S(P,d)$ cannot
+win in the PMH path. For depth alone the implementation drops the constant
+one from $1-d$ to avoid rounding distinct distances to a tie. In both modes, the
 final joint radius and marker veto still apply. The graph and refinement
 use different depth scales.
 

@@ -1,5 +1,6 @@
 #include "model.h"
 #include "../impl/rb_coverage.h"
+#include "../impl/rb_pmh_similarity.h"
 #include "../impl/rb_tasks.h"
 #include <algorithm>
 #include <array>
@@ -47,7 +48,8 @@ struct Ranking {
       matches += x[k] != 0 && x[k] == y[k];
     const double b = pmh->baseline;
     const double raw = double(matches) / x.size();
-    const double p = b < 1. ? clamp((raw - b) / (1. - b), 0., 1. - 1e-6) : 0.;
+    const double p = rabbit_pmh::clip_similarity(
+        rabbit_pmh::can_correct(b) ? (raw - b) / (1. - b) : raw);
     // Preserve the float dissimilarity rounding used to rank close ties.
     return 1.f - float(1. - p);
   }

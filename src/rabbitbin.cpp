@@ -19,6 +19,7 @@
 #include "phmap.h"
 #include "probmh.h"
 #include "rabbit_pmh_table.h"
+#include "impl/rb_pmh_similarity.h"
 #include "impl/rb_winner_bytes.h"
 #include <queue>
 #ifdef __GLIBC__
@@ -229,12 +230,9 @@ static inline void rb_release_scratch_pages() {
 // Apply the same background correction to all winner-match counts.
 static inline double pmh_sv_from_count(uint32_t cnt) {
   double j = (double)cnt * g_inv_pmh_m;
-  if (g_pmh_baseline > 0.0 && g_pmh_baseline < 1.0) {
+  if (rabbit_pmh::can_correct(g_pmh_baseline))
     j = (j - g_pmh_baseline) * g_inv_one_minus_b0;
-    if (j < 0.0) j = 0.0;
-  }
-  if (j > 1.0 - 1e-6) j = 1.0 - 1e-6;
-  return j;
+  return rabbit_pmh::clip_similarity(j);
 }
 
 // Estimate the chance-collision baseline b0 = median raw winner-match over
@@ -2363,11 +2361,11 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   // composition similarities use the corrected scale.
   {
     g_pmh_baseline = estimate_pmh_baseline(nobs);
-    g_inv_one_minus_b0 = (g_pmh_baseline < 1.0)
-                         ? (1.0 / (1.0 - g_pmh_baseline)) : 1.0;
+    const bool correct = rabbit_pmh::can_correct(g_pmh_baseline);
+    g_inv_one_minus_b0 = correct ? 1.0 / (1.0 - g_pmh_baseline) : 1.0;
     verbose_message("PMH baseline b0 = %.4f (median winner-match over random "
-                    "pairs); similarities rescaled to (s-b0)/(1-b0)\n",
-                    g_pmh_baseline);
+                    "pairs), %s\n", g_pmh_baseline,
+                    correct ? "similarities rescaled to (s-b0)/(1-b0)" : "using raw match fractions");
   }
 
   // Gold-aware representation validation is a terminal diagnostic.  It uses
