@@ -297,8 +297,7 @@ void check_merge_order() {
   }
 }
 
-// Compare the two recruitment search domains with the same closest
-// all-read competitor outside the joint unit radius.
+// An observed core can affect either channel before the joint radius check.
 void ranking_boundaries() {
   const Pmh pmh{[](const vector<size_t> &) -> Pmh::Signature { return {1}; }, 0.};
   const Ranking composition{&pmh, {{1}, {1}}};
@@ -318,10 +317,24 @@ void ranking_boundaries() {
     return label[0];
   };
 
-  expect(decide(composition, {1,1}, {1,1}, {1.25f,1}, {1,3}) == 0,
-         "PMH ranking searches within the joint radius");
-  expect(decide(composition, {1,1}, {1,0}, {1,1}, {0,0}) == 0,
-         "no MAPQ signal uses joint support");
+  for (int samples : {1, 2}) {
+    const vector<float> weights(2 * samples, 1.f), query(2 * samples, 1.f);
+    const vector<float> target(2 * samples, 1.5f), empty(2 * samples);
+    expect(decide(composition, weights, query, target, empty) == 0,
+           "a unique positive PMH target is accepted");
+    for (int channel : {0, 1}) {
+      vector<float> outside(2 * samples, 3.f);
+      auto start = outside.begin() + channel * samples;
+      fill_n(start, samples, 1.f);
+      expect(decide(composition, weights, query, target, outside) == -1,
+             "an outside core can win one PMH vote");
+      fill_n(start, samples, 1.5f);
+      expect(decide(composition, weights, query, target, outside) == -1,
+             "an outside core can tie one PMH vote");
+    }
+  }
+  expect(decide(composition, {1,1}, {1,0}, {1,1}, {1,2}) == 0,
+         "without MAPQ signal an outside core has no positive joint support");
   expect(decide(composition, {1,1}, {1,1}, {2,2}, {0,0}) == -1,
          "PMH score must be strictly positive");
 

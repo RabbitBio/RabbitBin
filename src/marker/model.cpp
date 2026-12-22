@@ -64,8 +64,6 @@ struct Ranking {
   }
 
   float minimum_score() const { return pmh ? 0.f : -numeric_limits<float>::infinity(); }
-  // Depth-only recruitment applies the radius after both nearest-core votes.
-  float search_radius() const { return pmh ? max_distance : numeric_limits<float>::infinity(); }
 };
 
 bool compatible(float distance, const MarkerSet &a, const MarkerSet &b) {
@@ -247,7 +245,7 @@ public:
     Column sum, all, mapped;
     uint32_t mask = distances<channels>(block, x, limit, best_all, best_mapped, sum, all, mapped);
     // Merging needs only eligible endpoints. Recruitment needs the
-    // independent minima over all observed cores before applying a veto.
+    // independent channel winners over all observed cores.
     mask &= channels ? valid[start / width] : eligible[start / width];
     while (mask) {
       const int b = __builtin_ctz(mask);
@@ -486,7 +484,8 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
   if (centres.size() == 0) return;
   // First choose a unique target against the frozen centres. Only
   // candidates carrying markers need to compete with other recruits.
-  vector<float> priority(labels.size(), numeric_limits<float>::infinity());
+  constexpr float infinity = numeric_limits<float>::infinity();
+  vector<float> priority(labels.size(), infinity);
   rb_tasks::each(labels.size(), threads, [&](size_t i) {
     if (labels[i] >= 0) return;
     const auto *x = m.row(i);
@@ -494,19 +493,19 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
     const bool dual = observed(x + m.d / 2, m.d / 2);
     const bool bound_by_depth = dual && !ranking.pmh;
     UniqueBest first{ranking.minimum_score()}, mapped{ranking.minimum_score()};
-    float distance = numeric_limits<float>::infinity();
+    float distance = infinity;
     Pmh::Signature query;
+    // A core outside the joint radius can still win or tie one channel.
     for (int k = 0; k < centres.size(); k += DepthBlocks::width) {
-      centres.visit<true>(x, k, ranking.search_radius(), [&](int b, float joint, float a, float u) {
+      centres.visit<true>(x, k, infinity, [&](int b, float joint, float a, float u) {
         if (ranking.pmh && query.empty()) query = ranking.pmh->build({i});
         const float p = ranking.pmh ? ranking.similarity(query, b) : 1.f;
         first.add(b, ranking.score(p, dual ? a : joint));
         if (dual) mapped.add(b, ranking.score(p, u));
         if (first.id == b) distance = joint;
-      }, bound_by_depth ? -first.best : numeric_limits<float>::infinity(),
-         bound_by_depth ? -mapped.best : numeric_limits<float>::infinity());
+      }, bound_by_depth ? -first.best : infinity, bound_by_depth ? -mapped.best : infinity);
     }
-    // Check marker conflicts only after choosing the unique target.
+    // Apply the joint radius and marker veto only to the selected target.
     if (first.id >= 0 && (!dual || first.id == mapped.id) && centres.accepts(first.id) &&
         compatible(distance, marks[i], core_marks[first.id])) {
       labels[i] = first.id;

@@ -234,13 +234,14 @@ For a refinement distance $d$, rank by decreasing support
 
 $$S(P,d)=P(1-d).$$
 
-Merging uses the joint distance. Recruitment compares the two channel
-distances separately when both are observed. The search domains differ.
+Merging ranks pairs within the joint radius. Recruitment ranks all
+observed cores before testing the radius, using each channel's distance
+separately when both channels are observed.
 
-| Samples | Refinement ranking key (higher wins) | Recruitment search | Score requirement |
-|---|---|---|---|
-| One or two | $p(1-d)$ | Observed cores within $D\le 1$ | Strictly positive |
-| Three or more | $-d$ | All observed cores | No per-channel cutoff |
+| Samples | Refinement ranking key (higher wins) | Score requirement |
+|---|---|---|
+| One or two | $p(1-d)$ | Strictly positive |
+| Three or more | $-d$ | No per-channel cutoff |
 
 Empty registers never match. A nonpositive ranking score $S(P,d)$ cannot
 win in the PMH path. For depth alone the implementation drops the constant
@@ -276,11 +277,11 @@ components enter one parallel recruitment pass. Queries with no depth
 are ineligible. For three or more samples, queries with constant MAPQ
 are also ineligible.
 
-1. With one or two samples, search observed cores within $D\le 1$.
-   Require the same unique positive maximum of $S(p,D_A)$ and $S(p,D_U)$.
-   For a query without MAPQ signal use the unique positive maximum of
-   $S(p,D)$ instead. With three or more samples, search all observed
-   cores and require the same unique minimum distance in both channels.
+1. Rank all observed cores. With one or two samples, the same core must
+   uniquely maximize both $S(p,D_A)$ and $S(p,D_U)$ with positive scores.
+   For a query without MAPQ signal, use the unique positive maximum of
+   $S(p,D)$ instead. With three or more samples, both channels must
+   select the same unique nearest core.
 2. Test only that target. Require $D\le 1$ and disjoint marker groups.
    With three or more samples a core with constant MAPQ still competes
    in the search but cannot accept a recruit.
@@ -289,6 +290,7 @@ are also ineligible.
    contig only if all its groups are still free in the target. Reserve all
    its groups together. This includes hits on both long and short contigs.
 
+Even a core with $D>1$ can win or tie one channel and prevent agreement.
 Ties in the core search, channel disagreements and marker conflicts
 leave the query unassigned. Recruitment never retries a different target.
 Core centres stay fixed throughout the pass.
