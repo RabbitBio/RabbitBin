@@ -1,6 +1,7 @@
-#include "../src/impl/rb_graph_coverage.h"
+#include "../src/impl/rb_absolute_screen.h"
 #include <cmath>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -77,7 +78,72 @@ static void empty_profiles() {
   }
 }
 
+// Every unordered pair has to appear exactly once if it passes the
+// original double-precision test, including on partial or overlapping tiles.
+static void check_screen(const std::vector<float> &raw, int m) {
+  const size_t n = raw.size() / (2 * m);
+  std::vector<float> prepared(raw.size());
+  std::transform(raw.begin(), raw.end(), prepared.begin(), [](float x) { return std::sqrt(x); });
+  const rb_coverage::GraphCoverage coverage(raw.data(), prepared.data(), n, m);
+  const rb_coverage::AbsoluteScreen screen(coverage, n, m);
+  std::vector<int> seen(n * n);
+  for (size_t i = 0; i < n; i += 41) {
+    const size_t end = std::min(n, i + 41);
+    for (size_t j = 0; j < n; j += 19) {
+      if (!screen.overlaps(end, j)) continue;
+      screen.visit(i, end, j, std::min(n, j + 19), [&](size_t a, size_t b) {
+        if (a >= n || b >= n || a >= b) throw std::runtime_error("invalid screen positions");
+        a = screen.id(a);
+        b = screen.id(b);
+        if (a >= n || b >= n || a == b) throw std::runtime_error("invalid screen endpoints");
+        if (a > b) std::swap(a, b);
+        ++seen[a * n + b];
+      });
+    }
+  }
+  for (size_t i = 0; i < n; ++i)
+    for (size_t j = i + 1; j < n; ++j)
+      if (seen[i * n + j] != int(coverage.absolute(i, j) >= rb_coverage::cutoff))
+        throw std::runtime_error("screen changed the PMH candidate pool");
+}
+
+static void screening() {
+  check_screen({}, 3);
+  std::mt19937 rng(42);
+  for (int m : {1, 2, 3, 7, 8, 9, 16, 17, 24, 25, 32, 33, 257, 258}) {
+    std::vector<float> raw(133 * 2 * m);
+    for (int i = 1; i < 133; ++i) {
+      for (int j = 0; j < m; ++j) {
+        const int k = i * (2 * m) + j;
+        if (j % 7 == 6) continue; // zero coverage column
+        raw[k] = i == 132 && !j ? 1e12f : float(rng() % 43);
+        raw[k + m] = i % 3 ? raw[k] : float(rng() % 43);
+      }
+    }
+    check_screen(raw, m);
+    std::fill(raw.begin(), raw.end(), 0.f);
+    check_screen(raw, m);
+  }
+  // Opposite profiles have equal norms. Their byte differences can
+  // saturate, so test both the saturating kernel and scalar fallback.
+  for (int m : {1024, 3600}) {
+    std::vector<float> raw(8 * 2 * m);
+    for (int i = 0; i < 8; ++i)
+      for (int j = 0; j < 2 * m; ++j)
+        raw[i * 2 * m + j] = ((i + j) % 2) ? float(10 + i) : 0.f;
+    check_screen(raw, m);
+  }
+  // Two symmetric rows with mean depth one, straddling the cutoff by
+  // a few float ULPs. A large projection error must not decide either case.
+  const double d = 1. - rb_coverage::cutoff;
+  const float h = float(d * std::sqrt(1. - d * d / 4));
+  for (float e : {h - 1e-6f, h + 1e-6f})
+    check_screen({1.f + e, 1.f + e, 1.f - e, 1.f - e}, 1);
+  check_screen({2.f, 0.f, 0.f, 2.f}, 1);
+}
+
 int main() {
+  screening();
   empty_profiles();
   dual_weighted_jaccard();
   dual_ranks();

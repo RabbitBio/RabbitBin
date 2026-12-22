@@ -1,37 +1,34 @@
 // RabbitBin module: rb_graph.cpp
 
 #include "rb_winner_bytes.h"
-#include "rb_graph_coverage.h"
+#include "rb_absolute_screen.h"
 
-// ── Fused top-k graph build ─────────────────────────────────────────────
-// A tiled N²/2 pass accumulates the top-maxEdges PMH neighbours for every
-// contig. Candidate pairs must pass the coverage feasibility checks below;
-// graph emission subsequently applies the mutual-neighbour rule.
+// Each depth-eligible pair is offered once to both top-N lists. Emit
+// reciprocal neighbours in original ID order for subsequent edge scoring.
 static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::InputPool &pool,
                                                         const float *prepared) {
   rb_coverage::GraphCoverage coverage(&depth_matrix(0, 0), prepared, nobs, g_coverage_samples);
+  const rb_coverage::AbsoluteScreen screen(coverage, nobs, g_coverage_samples);
   const bool use_ranks = rb_coverage::uses_ranks(g_coverage_samples);
   using rb_winners::WinnerBlock;
   const size_t blocks = rb_winners::blocks_per_row(g_pmh_m);
+  // Keep sketch loads contiguous in screen order. With one or two
+  // samples the weighting pass still needs sketches in original ID order.
+  if (use_ranks) {
+    std::vector<WinnerBlock> ordered(g_win8.size());
+#pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < nobs; ++i)
+      std::copy_n(g_win8.data() + screen.id(i) * blocks, blocks, ordered.data() + i * blocks);
+    ordered.swap(g_win8);
+  }
   const auto *packed = g_win8.data();
   numa_interleave_buffer(g_win8.data(), g_win8.size() * sizeof(WinnerBlock));
   const auto count = rb_winners::counter(g_win8_complete);
   // The dense kernel counts equal zero padding. The masked one ignores it.
   const uint32_t padding = g_win8_complete ? uint32_t(64 * blocks - g_pmh_m) : 0;
 
-  // Triangle pass: each unordered pair {i,j} is evaluated exactly once and used
-  // to update BOTH endpoints' heaps (graph_sim is symmetric), halving the
-  // similarity computations vs the old full-N² scan.  Because every heap can now
-  // be touched by multiple threads, each row gets a lock and an atomic threshold.
-  // Each threshold mirrors its full heap's weakest entry, so the common
-  // low-similarity candidate is rejected with a single relaxed atomic read and
-  // never contends for the lock.  Correctness is re-verified inside the lock.
-  // Reuse the threshold's packed order in the heap itself. For graph_sim's
-  // nonnegative similarities, IEEE float bits have the same order as values;
-  // the complemented id retains the original smaller-id-wins tie-break.
-  // Sifting therefore needs one integer comparison per level, with no float
-  // comparison or second branch for equal scores. Both the kept set and the
-  // pop order are unchanged. Each edge still occupies eight bytes.
+  // Positive IEEE floats have the same bit and numeric ordering.
+  // Complementing the original ID gives smaller IDs priority on ties.
   static_assert(sizeof(StoredDistance) == 4 &&
                     std::numeric_limits<StoredDistance>::is_iec559,
                 "packed edge key requires an IEEE-754 32-bit similarity");
@@ -55,11 +52,7 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
       return a.key > b.key;
     }
   };
-  // Minimal binary min-heap (CompareEdge32 order) with a single-pass
-  // replace_top: a kept candidate on a FULL heap used to cost pop()+push()
-  // (sift-down then sift-up); overwriting the root and sifting down once does
-  // the same job.  Element set and pop order are unchanged (strict total order).
-  // Each row keeps at most maxEdges neighbours, weakest at the heap top.
+  // Keep the weakest retained neighbour at the root of a full heap.
   struct Heap {
     std::vector<Edge32> v;
     size_t size() const noexcept { return v.size(); }
@@ -88,8 +81,6 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
         size_t l = 2 * k + 1;
         if (l >= n) break;
         size_t r = l + 1;
-        // child that must move up = the one "kept-preferred" by CompareEdge32
-        // (std::push_heap puts the comparator-maximal element at the root).
         size_t m = (r < n && c(v[l], v[r])) ? r : l;
         if (!c(e, v[m])) break;
         v[k] = v[m];
@@ -99,24 +90,12 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
     }
   };
 
-  // Per-row sync state (threshold + spinlock) co-located on its OWN cache line.
-  // The triangle tiling makes every row r's heap a target for every thread that
-  // processes a tile-pair containing r, so the spinlock's acquire RMW and the
-  // threshold store are hammered concurrently.  Packing them as separate 1-byte
-  // / 4-byte entries in two flat arrays put 64 locks (or 16 thresholds) per
-  // cache line, so an update to row r falsely invalidated the line for up to 63
-  // neighbouring rows.  alignas(64) gives each row a private line: a row update
-  // touches exactly one line and never false-shares with other rows.  True
-  // same-row contention (correct and unavoidable) is unchanged.
-  // The critical section is a single heap push/pop, so a futex-backed omp_lock
-  // is overkill: a relaxed test-and-test-and-set spinlock keeps the hot path in
-  // user space.  Most candidates never reach here (rejected by the threshold
-  // fast-path), so contention is brief.
-  // The packed weakest key handles both score and tie-break in one
-  // relaxed load. Zero means that the heap has room for another offer.
+  // Each row owns one cache line. Concurrent tiles check the monotone
+  // threshold before locking, then verify the current heap under the lock.
+  // Rows follow the depth scan order. The keys inside each heap still
+  // refer to original IDs. The best possible zero-score key is the initial
+  // threshold, rejecting every nonpositive offer even in an unfilled row.
   struct alignas(64) RowSync {
-    // A successful update already owns this line. Keep the vector metadata
-    // here as well so adjacent rows no longer share a mutable cache line.
     Heap heap;
     std::atomic<uint64_t> thresh_key;
     std::atomic<uint8_t>  spin;
@@ -127,7 +106,7 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
   };
   std::vector<RowSync> rowsync(nobs);
   for (size_t r = 0; r < nobs; ++r) {
-    rowsync[r].thresh_key.store(0, std::memory_order_relaxed);
+    rowsync[r].thresh_key.store(Edge32::pack(0.f, 0), std::memory_order_relaxed);
     rowsync[r].spin.store(0, std::memory_order_relaxed);
   }
 
@@ -156,24 +135,14 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
       if (depth_row > winner_row / 2) TILE = std::min((size_t)256, TILE);
     }
   } catch (...) {}
-  // TILE only affects blocking (never the result), so it is a safe speed knob.
-  // The default sizes a tile-pair's j winner block for L2; larger tiles let more
-  // i-rows reuse that resident block, but once it no longer fits L2 the reuse
-  // spills to DRAM and the pass slows again.  RABBIT_TILE forces an override.
+  // Align the automatic tile to whole screening masks where possible.
+  TILE = rb_coverage::AbsoluteScreen::tile_size(TILE);
   if (const char *e = getenv("RABBIT_TILE")) {
     long v = atol(e);
     if (v >= 10) TILE = (size_t)v;
   }
 
-  // Asymmetric blocking.  The j-block (winner rows) is what must stay L2-resident
-  // across a tile-pair, and it is *reused once per i-row* in the tile.  Survivors
-  // of the abundance screen are sparse, so with a square tile a given j winner
-  // row is only revisited by a couple of i-rows before eviction — the PMH stage
-  // then re-streams winner rows from DRAM and becomes bandwidth-bound.  Keeping
-  // the j-block narrow (L2-resident) but making the i-block *tall* multiplies how
-  // many i-rows reuse each resident winner row, cutting winner-row DRAM traffic
-  // several-fold.  The i-block costs no extra L2 (its rows are streamed one at a
-  // time), so its height is bounded only by load-balance granularity, not cache.
+  // Reuse a cache-sized right block while streaming a taller left block.
   size_t J_TILE = TILE;                 // L2-resident winner-block width
   size_t iMul = 32;                     // i-block is iMul × taller than j-block
   if (const char *e = getenv("RABBIT_ITILE_MUL")) {
@@ -215,10 +184,7 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
     }
   }
 
-  // Flatten the upper-triangle tile-pairs into a list so dynamic scheduling
-  // balances load evenly.  Tiles are I_TILE (rows) × J_TILE (cols); a tile is
-  // kept only if it can contain a pair with j>i, i.e. its top-right corner lies
-  // above the diagonal.  Straddling tiles clamp j_begin per row to max(jj,i+1).
+  // Keep upper-triangle tiles that overlap the sorted depth band.
   std::vector<std::pair<uint32_t, uint32_t>> tilepairs;
   {
     const size_t ni_tiles = (nobs + I_TILE - 1) / I_TILE;
@@ -229,6 +195,7 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
       for (size_t ii = 0; ii < nobs; ii += I_TILE) {
         const size_t jj = ((ii + 1) / J_TILE + offset) * J_TILE;
         if (jj >= nobs) break;
+        if (!screen.overlaps(std::min(ii + I_TILE, nobs), jj)) continue;
         tilepairs.emplace_back(uint32_t(ii), uint32_t(jj));
       }
     }
@@ -254,24 +221,18 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
   // Each graph tile can run on the same workers as any remaining input
   // tasks. Once the last such task finishes, every worker can take tiles.
   auto pass = [&](size_t p) {
-    const int tid = omp_get_thread_num();
-
-    // Heap keys and atomic thresholds use the same total order. The weakest
-    // kept key only increases, so a stale relaxed load cannot reject a winner.
     static const CompareEdge32 cmp_edge{};
     auto store_thresh = [&](RowSync &rs, const Edge32 &top) {
       rs.thresh_key.store(top.key, std::memory_order_relaxed);
     };
     auto acquire_row = [&](RowSync &rs) {
-      // ── acquire spinlock (test-and-test-and-set) ──
       if (rs.spin.exchange(1, std::memory_order_acquire)) {
         do {
-        while (rs.spin.load(std::memory_order_relaxed))
+          while (rs.spin.load(std::memory_order_relaxed)) {
 #if defined(__x86_64__) || defined(__i386__)
-          __builtin_ia32_pause();
-#else
-          ;
+            __builtin_ia32_pause();
 #endif
+          }
         } while (rs.spin.exchange(1, std::memory_order_acquire));
       }
     };
@@ -294,22 +255,15 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
       rs.spin.store(0, std::memory_order_release);  // release spinlock
     };
 
-    auto offer = [&](size_t i, size_t j, StoredDistance sv) {
-      // The emission pass discards non-positive edges. Such an edge
-      // cannot displace any positive edge from either heap.
-      if (sv <= 0.f) return;
-      update_row(i, j, sv);
-      update_row(j, i, sv);
-    };
-
-    auto process_pair = [&](size_t i, size_t j) {
-      const auto *a = packed + i * blocks;
-      const auto *b = packed + j * blocks;
+    auto process_pair = [&](size_t left, size_t right) {
+      const size_t i = screen.id(left), j = screen.id(right);
+      const auto *a = packed + (use_ranks ? left : i) * blocks;
+      const auto *b = packed + (use_ranks ? right : j) * blocks;
       uint32_t matches;
       if (!progressive || blocks == 1) {
         matches = count(a, b, blocks);
       } else {
-        const auto threshold = std::min(rowsync[i].threshold(), rowsync[j].threshold());
+        const auto threshold = std::min(rowsync[left].threshold(), rowsync[right].threshold());
         matches = count(a, b, 1);
         for (size_t done = 1; done < blocks;) {
           // Even a perfect suffix must still be able to enter one heap.
@@ -319,7 +273,9 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
           done += n;
         }
       }
-      offer(i, j, pmh_count_scores[matches - padding]);
+      const auto score = pmh_count_scores[matches - padding];
+      update_row(left, j, score);
+      update_row(right, i, score);
     };
 
     const size_t ii = tilepairs[p].first;
@@ -328,12 +284,7 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
     const size_t j_stop = std::min(jj + J_TILE, nobs);
     // Only absolute depth limits the PMH ranking pool. Even constant
     // profiles can occupy a slot before relative depth is tested.
-    for (size_t i = ii; i < i_stop; ++i)
-      for (size_t j = std::max(jj, i + 1); j < j_stop; ++j)
-        if (coverage.absolute(i, j) >= rb_coverage::cutoff)
-          process_pair(i, j);
-    if (verbose && tid == 0 && (p & 0x3FFu) == 0)
-      verbose_message("Fusion D %zu/%zu\r", p, tilepairs.size());
+    screen.visit(ii, std::min(i_stop, j_stop), jj, j_stop, process_pair);
   };
   pool.submit(rb_tasks::InputPool::graph, tilepairs.size(), pass).get();
 
@@ -341,22 +292,27 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
   if (use_ranks) std::vector<WinnerBlock>().swap(g_win8);
 
   // Emit positive-similarity top-k candidates; no absolute PMH cutoff.
-  verbose_message("Starting Building Similarity Graph (Fusion D). "
+  verbose_message("Selecting mutual PMH neighbours. "
                   "nobs=%zu maxEdges=%zu\n", nobs, maxEdges);
 
   // Every pair was offered symmetrically with the same float score.
   // A full row's final weakest key defines its entire top-k set among
   // those offers, including ties. An unfilled row keeps every positive
-  // offer (threshold zero). Test the reverse key without probing heap j.
+  // offer. Gather thresholds by original ID to test the reverse key
+  // without touching the other heap or changing the output order.
+  std::vector<uint64_t> weakest(nobs);
+  for (size_t row = 0; row < nobs; ++row)
+    weakest[screen.id(row)] = rowsync[row].thresh_key.load(std::memory_order_relaxed);
+
   std::vector<size_t> offsets(nobs + 1);
 #pragma omp parallel for num_threads(numThreads) schedule(dynamic, 64)
-  for (size_t i = 0; i < nobs; ++i) {
-    auto &row = rowsync[i].heap.v;
+  for (size_t pos = 0; pos < nobs; ++pos) {
+    const auto i = screen.id(pos);
+    auto &row = rowsync[pos].heap.v;
     row.erase(std::remove_if(row.begin(), row.end(), [&](const Edge32 &edge) {
       const auto j = edge.id();
       if (j <= i) return true;
-      const auto weakest = rowsync[j].thresh_key.load(std::memory_order_relaxed);
-      return Edge32::pack(edge.sv(), uint32_t(i)) < weakest;
+      return Edge32::pack(edge.sv(), i) < weakest[j];
     }), row.end());
     std::sort(row.begin(), row.end(),
               [](const Edge32 &a, const Edge32 &b) { return a.id() < b.id(); });
@@ -369,9 +325,10 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
   g.to.resize(offsets.back());
   g.sComp.resize(offsets.back());
 #pragma omp parallel for num_threads(numThreads) schedule(static)
-  for (size_t i = 0; i < nobs; ++i) {
+  for (size_t pos = 0; pos < nobs; ++pos) {
+    const auto i = screen.id(pos);
     size_t out = offsets[i];
-    for (const auto &edge : rowsync[i].heap.v) {
+    for (const auto &edge : rowsync[pos].heap.v) {
       g.from[out] = GraphNodeId(i);
       g.to[out] = edge.id();
       g.sComp[out++] = edge.sv();

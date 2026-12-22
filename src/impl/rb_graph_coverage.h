@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rb_coverage.h"
+#include <utility>
 
 namespace rb_coverage {
 
@@ -23,6 +24,7 @@ class GraphCoverage {
 public:
   GraphCoverage(const float *depth, const float *prepared, size_t n, int m)
       : raw(depth), features(prepared), samples(m), factors(2 * m), mapq_roots(n * m) {
+    if (!n) return;
     for (size_t i = 0; i < n; ++i)
       for (size_t j = 0; j < factors.size(); ++j)
         factors[j] += raw[i * 2 * m + j];
@@ -41,6 +43,11 @@ public:
         project_ranks(prepared + i * 2 * m + m, out + m, m);
       }
     }
+  }
+
+  std::pair<double, double> normalized(size_t i, size_t j) const {
+    return {features[i * 2 * samples + j] * factors[j],
+            mapq_roots[i * samples + j] * factors[samples + j]};
   }
 
   double absolute(size_t i, size_t j) const {
