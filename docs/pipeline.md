@@ -43,35 +43,10 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    complement of `x`. Palindromic 4-mers (`x = rc(x)`) are counted once and
    therefore use `e_c(x)=P_c(x)` rather than `2P_c(x)`. A denominator at or
    below `1e-14` gives zero weight.
-2. **Bounded candidate graph.** Let $A$ and $U$ denote all-read and
-   MAPQ-filtered depths across $m$ samples. For **three or more samples**,
-   rank each channel separately within each contig. Use raw $A$ and
-   the stabilized MAPQ profile $\tilde U_j=\sqrt{U_j/(\lambda+\sum_t U_t)}$,
-   where $\lambda$ is the mean MAPQ depth over large contigs and samples.
-   A zero denominator gives a zero profile. Average tied ranks and assign
-   zero correlation to a comparison involving a constant profile.
-
-   $$R_{ij}=\frac{\rho(A_i,A_j)+\rho(\tilde U_i,\tilde U_j)}{2}.$$
-
-   Here $\rho$ is Spearman correlation. Both correlations keep their signs.
-   Require $R_{ij}\ge\tau$ **before** a pair can enter either endpoint's
-   top-N heap. This order matters because an ineligible pair could otherwise
-   displace an eligible neighbour. With one or two samples, skip this screen.
-
-   At every sample count and assembly size, rank eligible pairs by
-   background-corrected PMH similarity. Keep only pairs with positive
-   similarity and reciprocal top-N membership (`--max-edges`, default 200).
-
-   The portable screen batches dot products of normalized ranks. On CPUs
-   supporting AVX-512 VNNI, the program can also use exact integer dot
-   products when twice the centered ranks fit in signed bytes. This works
-   through 128 samples, including tied ranks. Both paths recheck uncertain
-   comparisons in double precision before PMH selection. Edge scoring always
-   uses the original normalized ranks. The sample count limit for byte
-   encoding places no restriction on the number of worker threads.
-3. **Edge weighting.** For a raw depth channel $Z\in\{A,U\}$, let
-   $\bar Z_t$ be the mean depth over large contigs in sample $t$.
-   Compute its absolute similarity from square-root depths.
+2. **Absolute depth screening.** At every sample count $m$, compute the
+   absolute similarity of large contigs $i$ and $j$ in each raw depth channel
+   $Z\in\{A,U\}$. Here $A$ denotes all-read depth, $U$ denotes MAPQ-filtered
+   depth and $\bar Z_t$ is the mean over large contigs in sample $t$.
 
    $$Q_Z(i,j)=\max\left(0,1-\frac1m\sum_{t=1}^m
    \frac{|\sqrt{Z_{it}}-\sqrt{Z_{jt}}|}{\sqrt{\bar Z_t}}\right).$$
@@ -84,8 +59,26 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
 
    $$Q_{ij}=\frac{Q_A(i,j)+Q_U(i,j)}{2}.$$
 
-   For **three or more samples**, reuse the mean rank correlation $R_{ij}$
-   from screening. For **one or two samples**, let $T_Z$ contain samples
+   A pair must satisfy $Q_{ij}\ge\tau$ to enter the PMH neighbour search,
+   where $\tau=0.7153318629591614$ is the Fisher cutoff.
+3. **Mutual PMH neighbours.** Rank eligible neighbours by background-corrected
+   PMH similarity. Keep pairs with positive similarity and reciprocal top-N
+   membership (`--max-edges`, default 200). Even a constant profile can occupy
+   a slot at this step. Pairs rejected at the next step leave the list shorter,
+   so moving relative depth screening before ranking can change the graph.
+4. **Edge weighting.** Compute the mean relative similarity $R_{ij}$ for
+   mutual neighbours. For **three or more samples**,
+   rank each channel separately within each contig. Use raw $A$ and
+   the stabilized MAPQ profile $\tilde U_j=\sqrt{U_j/(\lambda+\sum_t U_t)}$,
+   where $\lambda$ is the mean MAPQ depth over large contigs and samples.
+   A zero denominator gives a zero profile. Average tied ranks and assign
+   zero correlation to a comparison involving a constant profile.
+
+   $$R_{ij}=\frac{\rho(A_i,A_j)+\rho(\tilde U_i,\tilde U_j)}{2}.$$
+
+   Here $\rho$ is Spearman correlation. Both correlations keep their signs.
+
+   For **one or two samples**, let $T_Z$ contain samples
    where at least one contig has positive depth in channel $Z$. Compute
 
    $$R_Z(i,j)=\frac{1}{|T_Z|}\sum_{t\in T_Z}
@@ -113,9 +106,8 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    The single-precision values in the neighbour heaps can round differently.
    Optional GFA links keep their fixed weight.
 
-   Edges below `tau = 0.7153318629591614` are dropped. This fixed cutoff
-   is the neutral point at which two equal-weight Fisher supports have the
-   same score as one support. It is the unique solution in `(0, 1)` of
+   The fixed cutoff $\tau$ is the neutral point at which two equal-weight
+   Fisher supports have the same score as one support. It is the unique solution in `(0, 1)` of
 
    $$(1-\tau)[1-2\ln(1-\tau)]=1.$$
 

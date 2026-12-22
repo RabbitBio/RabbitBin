@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rb_rank_screen.h"
+#include "rb_coverage.h"
 
 namespace rb_coverage {
 
@@ -12,19 +12,16 @@ class GraphCoverage {
   std::vector<double> factors;
   std::vector<float> mapq_roots, ranks;
 
-  Similarity compare_profiles(size_t i, size_t j, int m) const {
-    const size_t x = i * 2 * m, y = j * 2 * m;
-    const double absolute = mean_absolute_similarity(features + x, features + y,
-        mapq_roots.data() + i * m, mapq_roots.data() + j * m, factors.data(), m);
-    const double relative = uses_ranks(m)
-        ? mean_rank_similarity(ranks.data() + x, ranks.data() + y, m)
-        : .5 * (ratio_similarity(raw + x, raw + y, m) +
-                ratio_similarity(raw + x + m, raw + y + m, m));
-    return {absolute, relative};
+  double relative(size_t i, size_t j) const {
+    const size_t x = i * 2 * samples, y = j * 2 * samples;
+    if (uses_ranks(samples))
+      return mean_rank_similarity(ranks.data() + x, ranks.data() + y, samples);
+    return .5 * (ratio_similarity(raw + x, raw + y, samples) +
+                 ratio_similarity(raw + x + samples, raw + y + samples, samples));
   }
 
 public:
-  GraphCoverage(const float *depth, const float *prepared, size_t n, int m, PackedRanks &screen)
+  GraphCoverage(const float *depth, const float *prepared, size_t n, int m)
       : raw(depth), features(prepared), samples(m), factors(2 * m), mapq_roots(n * m) {
     for (size_t i = 0; i < n; ++i)
       for (size_t j = 0; j < factors.size(); ++j)
@@ -38,18 +35,22 @@ public:
     for (size_t i = 0; i < n; ++i) {
       const float *row = raw + i * 2 * m;
       for (int j = 0; j < m; ++j) mapq_roots[i * m + j] = std::sqrt(row[m + j]);
-      if (uses_ranks(m))
-        screen.project_row(i, row, prepared + i * 2 * m + m, ranks.data() + i * 2 * m);
+      if (uses_ranks(m)) {
+        float *out = ranks.data() + i * 2 * m;
+        project_ranks(row, out, m);
+        project_ranks(prepared + i * 2 * m + m, out + m, m);
+      }
     }
   }
 
-  const float *rank_rows() const { return ranks.data(); }
+  double absolute(size_t i, size_t j) const {
+    return mean_absolute_similarity(features + i * 2 * samples, features + j * 2 * samples,
+                                    mapq_roots.data() + i * samples, mapq_roots.data() + j * samples,
+                                    factors.data(), samples);
+  }
 
   Similarity compare(size_t i, size_t j) const {
-    // Fixed lengths let the compiler unroll the two short ratio profiles.
-    if (samples == 1) return compare_profiles(i, j, 1);
-    if (samples == 2) return compare_profiles(i, j, 2);
-    return compare_profiles(i, j, samples);
+    return {absolute(i, j), relative(i, j)};
   }
 
   double edge_weight(size_t i, size_t j) const {

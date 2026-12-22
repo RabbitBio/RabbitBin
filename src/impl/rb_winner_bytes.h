@@ -83,47 +83,19 @@ inline uint32_t count_bytes512(const WinnerBlock *a, const WinnerBlock *b, size_
   return count;
 }
 
-// A complete row scan reuses each loaded block of the query four times.
-template <bool dense>
-#ifdef RB_GRAPH_DISPATCH
-__attribute__((target("avx512f,avx512bw,popcnt")))
 #endif
-inline void count_run(const WinnerBlock *a, const WinnerBlock *b, size_t blocks,
-                      size_t n, uint32_t *out) {
-  size_t j = 0;
-  for (; j + 4 <= n; j += 4) {
-    uint32_t counts[4]{};
-    for (size_t k = 0; k < blocks; ++k) {
-      const __m512i x = _mm512_load_si512(a + k);
-      const __mmask64 valid = dense ? ~__mmask64(0) : _mm512_test_epi8_mask(x, x);
-      for (int u = 0; u < 4; ++u) {
-        const auto y = _mm512_load_si512(b + (j + u) * blocks + k);
-        counts[u] += __builtin_popcountll(_mm512_mask_cmpeq_epi8_mask(valid, x, y));
-      }
-    }
-    std::copy_n(counts, 4, out + j);
-  }
-  for (; j < n; ++j) out[j] = count_bytes512<dense>(a, b + j * blocks, blocks);
-}
-#endif
-
-struct Counters {
-  Counter pair;
-  void (*run)(const WinnerBlock *, const WinnerBlock *, size_t, size_t, uint32_t *);
-};
 
 // Choose once per graph. Never execute a specialized function on an
 // unsupported CPU, including when the executable was built elsewhere.
-inline Counters counters(bool dense) {
+inline Counter counter(bool dense) {
 #if defined(RB_GRAPH_DISPATCH) || defined(__AVX512BW__)
 #ifdef RB_GRAPH_DISPATCH
   if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
       __builtin_cpu_supports("popcnt"))
 #endif
-    return dense ? Counters{count_bytes512<true>, count_run<true>}
-                 : Counters{count_bytes512<false>, count_run<false>};
+    return dense ? count_bytes512<true> : count_bytes512<false>;
 #endif
-  return {dense ? count_bytes<true> : count_bytes<false>, nullptr};
+  return dense ? count_bytes<true> : count_bytes<false>;
 }
 
 } // namespace rb_winners

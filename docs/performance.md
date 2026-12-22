@@ -11,16 +11,13 @@ Build with `-DNO_TESTING=OFF` and run `ctest --test-dir build` for the
 edge and depth regression checks. Only the uninstalled test driver exports
 the internal edge scores and depth matrices used by these tests.
 
-With three or more samples, the graph builder ranks the all-read and
-MAPQ-filtered channels independently. Each worker transposes the right
-tile and tests four rows against 16 neighbours before loading PMH winners.
-The floating-point kernel sums the two normalized dot products. The
-AVX-512 VNNI kernel computes integer dots and scales each channel by its
-own rank norms. Both compare the sum with twice the cutoff. Near the
-boundary they recompute both correlations in double precision using the
-same normalized ranks as final scoring. A rejected pair cannot enter
-either top-N heap. With one or two samples the same PMH search runs
-without rank screening.
+The graph builder scans the upper triangle in tiles. It computes the
+square-root depths and column normalization factors once. The absolute
+depth screen uses the same calculation as final edge scoring. Only pairs
+that pass the screen need a PMH comparison for neighbour selection.
+Both endpoints receive the same PMH score. After mutual top-N selection,
+the graph builder evaluates relative depth using precomputed ranks for
+three or more samples and raw depth ratios for one or two samples.
 
 For coordinate-sorted BAM input, byte-range workers write complete interior
 contigs directly to their depth column and retain only boundary contigs for

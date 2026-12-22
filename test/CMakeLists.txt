@@ -32,9 +32,9 @@ if(Python3_Interpreter_FOUND)
                    ${CMAKE_CURRENT_SOURCE_DIR}/test_coverage_edges.py
                    $<TARGET_FILE:rabbitbin_test_driver>
                    ${CMAKE_BINARY_DIR}/test-coverage-edges)
-  add_test(NAME test_rank_candidate_graph
+  add_test(NAME test_absolute_candidate_graph
            COMMAND ${Python3_EXECUTABLE}
-                   ${CMAKE_CURRENT_SOURCE_DIR}/test_rank_candidate_graph.py
+                   ${CMAKE_CURRENT_SOURCE_DIR}/test_absolute_candidate_graph.py
                    $<TARGET_FILE:rabbitbin_test_driver>
                    ${CMAKE_BINARY_DIR}/test-abundance-filter-graph)
   find_program(SAMTOOLS_EXECUTABLE samtools)
@@ -178,12 +178,7 @@ endif()
 add_test(NAME test_winner_bytes COMMAND test_winner_bytes)
 set_tests_properties(test_winner_bytes PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=3")
 
-add_executable(test_rank_screen test_rank_screen.cpp)
-target_link_libraries(test_rank_screen PRIVATE OpenMP::OpenMP_CXX)
-add_test(NAME test_rank_screen COMMAND test_rank_screen)
-if(RB_GRAPH_DISPATCH)
-  add_executable(test_rank_screen_dispatch test_rank_screen.cpp)
-  target_compile_definitions(test_rank_screen_dispatch PRIVATE RB_GRAPH_DISPATCH)
-  target_link_libraries(test_rank_screen_dispatch PRIVATE OpenMP::OpenMP_CXX)
-  add_test(NAME test_rank_screen_dispatch COMMAND test_rank_screen_dispatch)
-endif()
+add_executable(test_graph_coverage test_graph_coverage.cpp)
+target_link_libraries(test_graph_coverage PRIVATE OpenMP::OpenMP_CXX)
+add_test(NAME test_graph_coverage COMMAND test_graph_coverage)
+set_tests_properties(test_graph_coverage PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=3")

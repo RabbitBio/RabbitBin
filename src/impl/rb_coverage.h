@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <cstdint>
 #include <numeric>
 #include <vector>
 
@@ -29,9 +28,8 @@ inline float fisher_weight(double w, std::size_t samples, PmhSimilarity pmh) {
   return float(cutoff + pmh() * (w - cutoff));
 }
 
-// Project one channel at a time. For at most 128 samples, twice each
-// centred midrank fits in a signed byte. Return the inverse rank norm.
-inline double project_ranks(const float *row, float *out, int samples, int8_t *twice = nullptr) {
+// Center and normalize average ranks for a single channel.
+inline void project_ranks(const float *row, float *out, int samples) {
   std::vector<int> order(samples);
   std::iota(order.begin(), order.end(), 0);
   std::sort(order.begin(), order.end(), [&](int i, int j) { return row[i] < row[j]; });
@@ -44,7 +42,6 @@ inline double project_ranks(const float *row, float *out, int samples, int8_t *t
     const double rank = (i + j - samples) * .5;
     for (int k = i; k < j; ++k) {
       out[order[k]] = float(rank);
-      if (twice) twice[order[k]] = int8_t(i + j - samples);
       norm += rank * rank;
     }
     i = j;
@@ -52,9 +49,7 @@ inline double project_ranks(const float *row, float *out, int samples, int8_t *t
   if (norm > 0.) {
     const double inv = 1. / std::sqrt(norm);
     for (int j = 0; j < samples; ++j) out[j] = float(out[j] * inv);
-    return inv;
   }
-  return 0.;
 }
 
 // Square roots retain the input precision. Normalize differences by the

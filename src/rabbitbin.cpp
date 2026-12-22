@@ -131,7 +131,7 @@ static inline uint16_t fold_win16(uint32_t w) { return rabbit_pmh::fold16(w); }
 static inline uint32_t pmh_match_bytes(size_t i, size_t j) {
   const size_t blocks = (size_t(g_pmh_m) + 63) / 64;
   // The masked kernel ignores both padding and genuinely empty registers.
-  static const auto count = rb_winners::counters(false).pair;
+  static const auto count = rb_winners::counter(false);
   return count(g_win8.data() + i * blocks, g_win8.data() + j * blocks, blocks);
 }
 
@@ -682,8 +682,7 @@ static void mge_write_table(const std::vector<size_t> &contig_binnum) {
   verbose_message("MGE: %zu circular/DTR contigs flagged -> %s\n", ncirc, path.c_str());
 }
 
-// Return the same coverage features for scoring after the temporary
-// packed screen and top-N heaps have been released.
+// Reuse the screening features for scoring after releasing the top-N heaps.
 static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::InputPool &pool,
                                                         const float *prepared);
 
@@ -2641,8 +2640,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   }
 
   // ── Build composition sketches ────────────────────────────────────────
-  verbose_message("Building composition sketches%s. nobs=%zd k=%d m=%d\n",
-                  (use_ranks ? " + dual-depth rank screening" : ""),
+  verbose_message("Building composition sketches with absolute depth screening. nobs=%zd k=%d m=%d\n",
                   nobs, g_pmh_k, sketch_size);
 
   verbose_message("Edge weighting: S=%zu, %s, coverage columns=%zu\n",
@@ -2767,7 +2765,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       for (size_t e = 0; e < ne; ++e) {
         size_t i = g.from[e], j = g.to[e];
         if (edge_is_gfa(g.sComp[e])) {
-          // GFA adjacency: fixed high weight, bypass the depth-correlation gate.
+          // GFA adjacency: fixed high weight, bypass coverage scoring.
           g.edgeScore[e] = (StoredDistance)g_gfa_weight;
           continue;
         }

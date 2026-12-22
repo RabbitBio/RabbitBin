@@ -118,10 +118,10 @@ install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/checkm2_helpers/"
 include(CheckCXXSourceCompiles)
 check_cxx_source_compiles([=[
   #include <immintrin.h>
-  __attribute__((target("avx512f,avx512bw,avx512vnni")))
-  __m512i dot(__m512i x) { return _mm512_dpbusd_epi32(x, x, x); }
+  __attribute__((target("avx512f,avx512bw,popcnt")))
+  int matches(__m512i x, __m512i y) { return __builtin_popcountll(_mm512_cmpeq_epi8_mask(x, y)); }
   int main() {
-    return __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512bw")
+    return __builtin_cpu_supports("avx512bw")
         && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("popcnt");
   }
 ]=] RB_GRAPH_DISPATCH)

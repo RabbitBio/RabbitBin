@@ -1,4 +1,4 @@
-"""Verify dual-depth rank screening before PMH top-N and deterministic graph construction."""
+"""Verify absolute depth screening before PMH top-N and deterministic graph construction."""
 
 import csv
 import os
@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from test_coverage_edges import write_bam, spearman, DEFAULT_EDGE_CUTOFF
+from test_coverage_edges import write_bam, absolute_score, DEFAULT_EDGE_CUTOFF
 
 
 def check_graph(count):
@@ -24,9 +24,9 @@ def check_graph(count):
     with fasta.open("w") as stream:
         for i, name in enumerate(names):
             seq = sequence
-            if i < 203 and i % 5 == 3:
+            if i >= 203 or i % 5 == 3:
                 seq = "N" * len(sequence)
-            if i < 203 and i % 5 == 4:
+            elif count == 203 and i % 5 == 4:
                 seq = other
             stream.write(f">{name}\n{seq}\n")
 
@@ -48,8 +48,8 @@ def check_graph(count):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("RABBIT_", "RB_", "OMP_"))}
     if count == 203:
-        # All pairs from the one-sample graph give an independent top-k
-        # oracle. Include exact ties, empty sketches and partial tiles.
+        # Compare bounded heaps with the full set of magnitude-qualified
+        # one-sample pairs, including exact ties and partial tiles.
         def pairs(limit, threads):
             prefix = work / f"dense-{limit}"
             dump = prefix.with_suffix(".edges.tsv")
@@ -77,13 +77,14 @@ def check_graph(count):
             if not expected or pairs(limit, 4) != expected:
                 raise AssertionError(f"dense mutual top-{limit} changed edges or scores")
 
-    # Requiring both channels to exceed the cutoff or ranking the concatenated
-    # row would select different neighbours from the mean of two correlations.
-    raw = [profiles[name] for name in names[:203]]
-    mapped = [[(v + 2) // 3 for v in row] for row in raw]
+    # Compute Q independently. Include all large contigs in column means,
+    # even the empty sketches padding the larger assembly. Every third read
+    # passes the MAPQ filter in write_bam.
+    depth = {k: v + [(x + 2) // 3 for x in v] for k, v in profiles.items()}
+    absolute = absolute_score(depth, dims)
 
     def eligible_pair(i, j):
-        return (spearman(raw[i], raw[j]) + spearman(mapped[i], mapped[j])) / 2 >= DEFAULT_EDGE_CUTOFF
+        return absolute(depth[names[i]], depth[names[j]]) >= DEFAULT_EDGE_CUTOFF
 
     outputs = []
     for threads in (1, 4):
@@ -105,13 +106,13 @@ def check_graph(count):
             raise AssertionError(f"{label}: fixture produced no edges")
         # Equal nonzero PMH scores tie by smaller ID. Construct the expected
         # eligible lists before truncation, then check the mutual graph.
-        # Every third read passes the MAPQ filter in write_bam.
+        # The smaller fixture has two distinct positive PMH groups.
         eligible = {}
         for i in range(203):
             if i % 5 == 3:
                 continue
             eligible[i] = [j for j in range(203) if j != i and j % 5 != 3
-                           and (j % 5 == 4) == (i % 5 == 4)
+                           and (count > 203 or (j % 5 == 4) == (i % 5 == 4))
                            and eligible_pair(i, j)][:7]
         expected = {(names[i], names[j]) for i in eligible for j in eligible[i]
                     if i < j and i in eligible.get(j, [])}
@@ -125,7 +126,7 @@ def check_graph(count):
         outputs.append((graph, bins, prefix.with_suffix(".members.tsv").read_bytes()))
         if outputs[-1] != outputs[0]:
             raise AssertionError(f"graph, bin stats or members differ: {label}")
-    print("Rank-screened mutual top-N and final memberships agree across threads")
+    print("Absolute-depth-screened mutual top-N and final memberships agree across threads")
 
 
 if __name__ == "__main__":

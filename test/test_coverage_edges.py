@@ -2,6 +2,7 @@
 
 import csv
 import math
+from itertools import combinations
 import os
 from pathlib import Path
 import random
@@ -57,17 +58,30 @@ def near(actual, expected, label):
         raise AssertionError(f"{label}: got {actual}, expected {expected}")
 
 
-def check_edges(rows, samples, profiles):
+def absolute_score(profiles, samples):
     dimensions = len(next(iter(profiles.values())))
     means = [sum(p[s] for p in profiles.values()) / len(profiles) or 1.0
              for s in range(dimensions)]
-    if not rows:
-        raise AssertionError("fixture produced no candidate edges")
 
     def magnitude(x, y, start):
         diff = sum(abs(math.sqrt(x[j] / means[j]) - math.sqrt(y[j] / means[j]))
                    for j in range(start, start + samples))
         return max(0.0, 1.0 - diff / samples)
+
+    def score(x, y):
+        return (magnitude(x, y, 0) + magnitude(x, y, samples)) / 2
+
+    return score
+
+
+def check_edges(rows, samples, profiles):
+    # Here every sequence is identical and top-N has room for all pairs.
+    # The candidate dump precedes the final relative-depth rejection.
+    score = absolute_score(profiles, samples)
+    expected = {tuple(sorted((i, j))) for i, j in combinations(profiles, 2)
+                if score(profiles[i], profiles[j]) >= DEFAULT_EDGE_CUTOFF}
+    if not expected or set(rows) != expected:
+        raise AssertionError(f"unexpected absolute screen for {samples} samples: {set(rows) ^ expected}")
 
     def ratio(a, b):
         valid = [min(x, y) / max(x, y) for x, y in zip(a, b) if max(x, y)]
@@ -75,7 +89,7 @@ def check_edges(rows, samples, profiles):
 
     for key, row in rows.items():
         a, b = (profiles[row[n]] for n in ("name_i", "name_j"))
-        absolute = (magnitude(a, b, 0) + magnitude(a, b, samples)) / 2
+        absolute = score(a, b)
         # The stabilized MAPQ transform preserves within-row order.
         relative_score = spearman if samples >= 3 else ratio
         relative = (relative_score(a[:samples], b[:samples]) +
@@ -163,9 +177,9 @@ def main():
             assert float(missing["weight"]) > 0
             assert float(rows["zero", "zero_again"]["weight"]) == 0
         else:
-            assert ("anchor", "constant") not in rows
-            assert ("anchor", "reverse") not in rows
-            assert ("anchor", "identical") in rows
+            assert float(rows["anchor", "identical"]["weight"]) > 0
+            assert any(float(row["relative"]) < DEFAULT_EDGE_CUTOFF and
+                       float(row["weight"]) == 0 for row in rows.values())
 
     # A pair of identical contigs is one core. Test both sides of the
     # inclusive default threshold, the same IDs and optional FASTA output.

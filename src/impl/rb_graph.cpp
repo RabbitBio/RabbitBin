@@ -9,10 +9,8 @@
 // graph emission subsequently applies the mutual-neighbour rule.
 static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::InputPool &pool,
                                                         const float *prepared) {
-  rb_coverage::PackedRanks screen(nobs, g_coverage_samples);
-  rb_coverage::GraphCoverage coverage(&depth_matrix(0, 0), prepared, nobs, g_coverage_samples, screen);
+  rb_coverage::GraphCoverage coverage(&depth_matrix(0, 0), prepared, nobs, g_coverage_samples);
   const bool use_ranks = rb_coverage::uses_ranks(g_coverage_samples);
-  const size_t active = screen.group_rows(coverage.rank_rows(), nobs);
   const bool win16 = (g_win_bits == 16);
   const bool comp_ee = g_pmh_m >= 16 &&
                        (!g_win8.empty() || (win16 ? !g_win16.empty() : !g_win_flat.empty())) &&
@@ -33,7 +31,7 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
     verbose_message("Lossless PMH byte codes: %zu bytes per row including padding (%s)\n",
                     blocks * sizeof(WinnerBlock), complete ? "dense" : "masked");
   }
-  const auto count = rb_winners::counters(complete);
+  const auto count = rb_winners::counter(complete);
   // Padding matches only on the dense path, which skips the zero test.
   const uint32_t padding = complete ? uint32_t(64 * blocks - g_pmh_m) : 0;
 
@@ -149,19 +147,8 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
     rowsync[r].spin.store(0, std::memory_order_relaxed);
   }
 
-  // Tile size: keep one tile-pair's *j-block* resident in a core's L2.  The loop
-  // structure is `for i in i-tile: screen j-tile; process survivors`, so the data
-  // reused across the whole i-loop is the j-tile's winner rows (and, on the
-  // abundance-per-pair paths, its depth rows).  The i-side is streamed one row at
-  // a time, so only a single block — not two — needs to stay resident.  (The old
-  // heuristic charged 2×, which halved the block and left it undersized.)  The
-  // production PMH path packs winners to 16 bits, so charging sizeof(uint32_t)
-  // here was also too conservative; row heaps are sparse cross-graph writes, not
-  // tile-local reuse, so maxEdges is excluded.  We fill ~2/3 of L2 with the
-  // j-block and leave the rest for the streamed i-row, the rank
-  // filter's own j-block, rowsync lines, and set-associativity headroom (winner
-  // rows are ~1 KB-strided, which stresses a set-associative L2).  Everything is
-  // derived from CacheSize().
+  // Size the right tile for reuse of winner and square-root depth rows
+  // across the left tile. Heap updates are sparse cross-graph writes.
   size_t TILE = 10;
   try {
     size_t winner_row = size_t(g_pmh_m) * (win16 ? sizeof(uint16_t) : sizeof(uint32_t));
@@ -172,13 +159,13 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
     const size_t block_row_bytes = winner_row + depth_row;
     if (block_row_bytes > 0) {
       // The j winner block is *pinned* in L2 for the whole (tall) i-sweep while
-      // thousands of transient winner and rank rows stream past it, so it must
+      // thousands of transient winner and depth rows stream past it, so it must
       // fit with generous headroom or capacity/conflict misses evict it.  Fill
       // ~45% of L2 with the pinned block; the rest absorbs the streaming churn.
       const size_t usable_l2 = (size_t)(CacheSize() * 1024. * 0.45);
       TILE = usable_l2 / block_row_bytes;
       TILE = std::max((size_t)10, std::min((size_t)1024, TILE));
-      // With hundreds of abundance dimensions the dot-product stream, dynamic
+      // With hundreds of abundance dimensions the depth stream, dynamic
       // work balance, and early heap-threshold formation benefit from more tile
       // pairs than the capacity-only estimate provides.  On this path cap the
       // block at 256 rows; low/medium-dimensional data still use the larger L2
@@ -230,16 +217,16 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
     // A cache-sized square can leave the dense triangle with fewer
     // tasks than workers. Cap its side using the same tile budget as
     // the height below: b blocks per axis give b*(b+1)/2 tasks.
-    if (!use_ranks && !getenv("RABBIT_TILE") && !getenv("RABBIT_JTILE")) {
+    if (!getenv("RABBIT_TILE") && !getenv("RABBIT_JTILE")) {
       const size_t blocks_per_axis = size_t(std::ceil(std::sqrt(2.0 * want_tiles)));
-      const size_t side = (active + blocks_per_axis - 1) / blocks_per_axis;
+      const size_t side = (nobs + blocks_per_axis - 1) / blocks_per_axis;
       J_TILE = std::min(J_TILE, std::max<size_t>(10, side));
     }
-    const size_t nj_tiles = (active + J_TILE - 1) / J_TILE;
+    const size_t nj_tiles = (nobs + J_TILE - 1) / J_TILE;
     if (nj_tiles > 0) {
       size_t min_i_tiles = (want_tiles + nj_tiles - 1) / nj_tiles;
       if (min_i_tiles < 1) min_i_tiles = 1;
-      size_t cap = (active + min_i_tiles - 1) / min_i_tiles;
+      size_t cap = (nobs + min_i_tiles - 1) / min_i_tiles;
       if (cap < J_TILE) cap = J_TILE;
       if (I_TILE > cap) I_TILE = cap;
     }
@@ -251,24 +238,16 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
   // above the diagonal.  Straddling tiles clamp j_begin per row to max(jj,i+1).
   std::vector<std::pair<uint32_t, uint32_t>> tilepairs;
   {
-    const size_t ni_tiles = (active + I_TILE - 1) / I_TILE;
-    const size_t nj_tiles = (active + J_TILE - 1) / J_TILE;
+    const size_t ni_tiles = (nobs + I_TILE - 1) / I_TILE;
+    const size_t nj_tiles = (nobs + J_TILE - 1) / J_TILE;
     tilepairs.reserve(ni_tiles * nj_tiles);
-    // Traverse diagonals on dense graphs so concurrent tiles do not
-    // all contend for the same first rows. Screening makes updates
-    // sparse for larger sample counts, where row reuse is preferable.
-    if (!use_ranks) {
-      for (size_t offset = 0; offset < nj_tiles; ++offset) {
-        for (size_t ii = 0; ii < active; ii += I_TILE) {
-          const size_t jj = ((ii + 1) / J_TILE + offset) * J_TILE;
-          if (jj >= active) break;
-          tilepairs.emplace_back(uint32_t(ii), uint32_t(jj));
-        }
+    // Traverse diagonals so concurrent tiles do not all contend for the same rows.
+    for (size_t offset = 0; offset < nj_tiles; ++offset) {
+      for (size_t ii = 0; ii < nobs; ii += I_TILE) {
+        const size_t jj = ((ii + 1) / J_TILE + offset) * J_TILE;
+        if (jj >= nobs) break;
+        tilepairs.emplace_back(uint32_t(ii), uint32_t(jj));
       }
-    } else {
-      for (size_t ii = 0; ii < active; ii += I_TILE)
-        for (size_t jj = ((ii + 1) / J_TILE) * J_TILE; jj < active; jj += J_TILE)
-          tilepairs.emplace_back(uint32_t(ii), uint32_t(jj));
     }
   }
 
@@ -374,7 +353,7 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
         if (!packed.empty()) {
           const auto *a = packed.data() + i * blocks;
           const auto *b = packed.data() + j * blocks;
-          cFull = count.pair(a, b, blocks) - padding;
+          cFull = count(a, b, blocks) - padding;
         } else if (win16) {
           // Progressive exact early exit: after p registers with c matches the
           // full count is ≤ c + (m − p), so the baseline-corrected similarity
@@ -425,27 +404,14 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
 
     const size_t ii = tilepairs[p].first;
     const size_t jj = tilepairs[p].second;
-    const size_t i_stop = std::min(ii + I_TILE, active);
-    const size_t j_stop = std::min(jj + J_TILE, active);
-    // Mean-rank eligibility is independent of PMH and of the (monotone)
-    // top-N heap thresholds. Test it once before reading winner bytes.
-    if (use_ranks) {
-      screen.visit(coverage.rank_rows(), ii, std::min(i_stop, j_stop - 1), jj, j_stop, process_pair);
-    } else if (comp_ee && !packed.empty() && count.run) {
-      // Without rank screening, every neighbour in the row is contiguous.
-      std::vector<uint32_t> counts(j_stop - jj);
-      for (size_t i = ii; i < std::min(i_stop, j_stop - 1); ++i) {
-        const size_t begin = std::max(jj, i + 1);
-        count.run(packed.data() + i * blocks, packed.data() + begin * blocks, blocks,
-                  j_stop - begin, counts.data());
-        for (size_t j = begin; j < j_stop; ++j)
-          offer(i, j, pmh_count_scores[counts[j - begin] - padding]);
-      }
-    } else {
-      for (size_t i = ii; i < i_stop; ++i)
-        for (size_t j = std::max(jj, i + 1); j < j_stop; ++j)
+    const size_t i_stop = std::min(ii + I_TILE, nobs);
+    const size_t j_stop = std::min(jj + J_TILE, nobs);
+    // Only absolute depth limits the PMH ranking pool. Even constant
+    // profiles can occupy a slot before relative depth is tested.
+    for (size_t i = ii; i < i_stop; ++i)
+      for (size_t j = std::max(jj, i + 1); j < j_stop; ++j)
+        if (coverage.absolute(i, j) >= rb_coverage::cutoff)
           process_pair(i, j);
-    }
     if (verbose && tid == 0 && (p & 0x3FFu) == 0)
       verbose_message("Fusion D %zu/%zu\r", p, tilepairs.size());
   };
