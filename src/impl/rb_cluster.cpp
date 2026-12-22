@@ -35,12 +35,59 @@ static inline double lpa_combine(int m, double acc) {
 // score-equivalent labels from generating spurious updates and lets the main
 // propagation loop stop on a full sweep with zero actual label changes.
 static constexpr double LPA_SCORE_EPS = 1e-12;
-// Canonical CSR view used by the label-propagation hot loop.  Graph::incs stores
-// an edge id for every incidence, which makes each visit chase that id through
-// from[]/to[] (plus a branch in getOtherNode) and then through logsscr[].  Flatten
-// the already neighbour-sorted incidence lists once into an 8-byte, contiguous
-// {neighbour, weight} stream.  Iterating each row in the same order preserves the
-// exact floating-point accumulation and first-max tie-break of the legacy path.
+
+// Count and fill disjoint slots in parallel. The slot assignment depends
+// on scheduling, so restore input edge order before any Fisher reductions.
+// Mutual PMH edges arrive in (source, target) order. Only extra assembly
+// links require a second ordering by neighbour.
+static size_t build_incidence(Graph &g, bool has_assembly_links) {
+  constexpr StoredDistance max_weight = 1.f - 1e-6f;  // keep log(1-w) finite
+  g.requireCompactEdgeIds();
+  const size_t n = g.getNodeCount(), edges = g.getEdgeCount();
+  g.incs.resize(n);
+  std::vector<std::atomic<GraphEdgeId>> cursor(n);
+  for (auto &c : cursor) c.store(0, std::memory_order_relaxed);
+  size_t connected = 0;
+#pragma omp parallel num_threads(numThreads) reduction(+:connected)
+  {
+#pragma omp for schedule(static)
+    for (size_t e = 0; e < edges; ++e) {
+      if (!(g.edgeScore[e] > 0)) continue;
+      g.edgeScore[e] = std::min(max_weight, g.edgeScore[e]);
+      cursor[g.from[e]].fetch_add(1, std::memory_order_relaxed);
+      cursor[g.to[e]].fetch_add(1, std::memory_order_relaxed);
+    }
+#pragma omp for schedule(static)
+    for (size_t v = 0; v < n; ++v) {
+      const auto degree = cursor[v].load(std::memory_order_relaxed);
+      connected += degree != 0;
+      g.incs[v].resize(degree);
+      cursor[v].store(0, std::memory_order_relaxed);
+    }
+#pragma omp for schedule(static)
+    for (size_t e = 0; e < edges; ++e) {
+      if (!(g.edgeScore[e] > 0)) continue;
+      for (auto v : {g.from[e], g.to[e]}) {
+        const auto slot = cursor[v].fetch_add(1, std::memory_order_relaxed);
+        g.incs[v][slot] = GraphEdgeId(e);
+      }
+    }
+#pragma omp for schedule(static)
+    for (size_t v = 0; v < n; ++v) {
+      auto &inc = g.incs[v];
+      std::sort(inc.begin(), inc.end());
+      if (has_assembly_links)
+        std::sort(inc.begin(), inc.end(), [&](size_t a, size_t b) {
+          return g.getOtherNode(a, v) < g.getOtherNode(b, v);
+        });
+    }
+  }
+  return connected;
+}
+
+// Store vertices in seeded sweep order so level construction and serial
+// sweeps stream through the CSR. The neighbour list *within* each row
+// keeps its original order for the Fisher sum and first-maximum tie break.
 struct LpaArc {
   uint32_t neighbor;
   StoredDistance weight;
@@ -52,23 +99,22 @@ struct LpaCsr {
   std::vector<LpaArc> arcs;
 };
 
-static LpaCsr build_lpa_csr(Graph &g,
-                            const std::vector<StoredDistance> &edge_weight) {
-  const size_t n = g.getNodeCount();
+static LpaCsr build_lpa_csr(const Graph &g, const std::vector<StoredDistance> &edge_weight,
+                            const std::vector<size_t> &order) {
+  const size_t n = order.size();
+  std::vector<GraphNodeId> position(n);
   LpaCsr csr;
   csr.offsets.resize(n + 1, 0);
-  for (size_t v = 0; v < n; ++v)
-    csr.offsets[v + 1] = csr.offsets[v] + g.incs[v].size();
+  for (size_t i = 0; i < n; ++i) {
+    position[order[i]] = GraphNodeId(i);
+    csr.offsets[i + 1] = csr.offsets[i] + g.incs[order[i]].size();
+  }
   csr.arcs.resize(csr.offsets[n]);
-
-  rb_tasks::each(n, numThreads, [&](size_t v) {
-    size_t out = csr.offsets[v];
-    const std::vector<GraphEdgeId> &inc = g.incs[v];
-    for (size_t j = 0; j < inc.size(); ++j) {
-      const size_t edge = inc[j];
-      csr.arcs[out++] = LpaArc{(uint32_t)g.getOtherNode(edge, v),
-                               edge_weight[edge]};
-    }
+  rb_tasks::each(n, numThreads, [&](size_t i) {
+    const auto v = order[i];
+    size_t out = csr.offsets[i];
+    for (auto edge : g.incs[v])
+      csr.arcs[out++] = {position[g.getOtherNode(edge, v)], edge_weight[edge]};
   });
   return csr;
 }
@@ -134,13 +180,12 @@ struct alignas(64) FisherScores {
 // Orient dependencies by the seeded sweep order, without changing the graph.
 // Neighbours depend on each other's labels. Non-neighbours carrying a common
 // marker can compete for a label or release that marker for a later move.
-static void fisher_levels(const LpaCsr &csr, const std::vector<size_t> &order,
-                          const std::vector<rb_marker::MarkerSet> &marks,
+static void fisher_levels(const LpaCsr &csr, const std::vector<rb_marker::MarkerSet> &marks,
                           std::vector<size_t> &offsets, std::vector<GraphNodeId> &vertices) {
-  std::vector<GraphNodeId> level(order.size(), 0);
+  std::vector<GraphNodeId> level(marks.size(), 0);
   std::array<GraphNodeId, rb_marker::MarkerSet{}.size()> last{};
   size_t max_level = 0;
-  for (size_t v : order) {
+  for (size_t v = 0; v < level.size(); ++v) {
     if (csr.offsets[v] == csr.offsets[v + 1]) continue;
     GraphNodeId predecessor = 0;
     for (size_t e = csr.offsets[v]; e < csr.offsets[v + 1]; ++e)
@@ -167,17 +212,24 @@ static void fisher_levels(const LpaCsr &csr, const std::vector<size_t> &order,
 }
 
 static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &labels,
-                                      const std::vector<size_t> &order,
                                       const std::vector<rb_marker::MarkerSet> &marks) {
   const size_t n = labels.size();
   // Each vertex starts in its own label. The veto preserves at most one
   // owner per marker in a label, so removing a vertex can clear its bits.
-  std::vector<rb_marker::MarkerSet> occupied(marks.begin(), marks.begin() + n);
+  auto occupied = marks;
   std::vector<size_t> offsets;
   std::vector<GraphNodeId> vertices;
-  if (omp_get_num_threads() > 1) fisher_levels(csr, order, marks, offsets, vertices);
+  size_t workers = 1;
+  if (numThreads > 1) {
+    fisher_levels(csr, marks, offsets, vertices);
+    // Size the team to the available parallelism. A short level should
+    // not pay a full-team barrier for a handful of vertices.
+    constexpr size_t per_line = alignof(FisherScores) / sizeof(GraphNodeId);
+    const size_t mean_width = vertices.size() / std::max<size_t>(1, offsets.size() - 2);
+    workers = std::min(numThreads, 1 + mean_width / per_line);
+  }
 
-  std::vector<FisherScores> scores(omp_get_num_threads());
+  std::vector<FisherScores> scores(workers);
   std::vector<std::atomic<unsigned char>> active(n);
   for (size_t v = 0; v < n; ++v)
     active[v].store(csr.offsets[v] != csr.offsets[v + 1], std::memory_order_relaxed);
@@ -188,7 +240,7 @@ static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &la
   std::vector<GraphNodeId> first_departed(n, UINT32_MAX);
   std::vector<std::vector<GraphNodeId>> other_departed(n);
   auto update = [&](GraphNodeId v, FisherScores &scratch, size_t &changed) {
-    if (frozen[v] || !active[v].load(std::memory_order_relaxed)) return;
+    if (!active[v].load(std::memory_order_relaxed) || frozen[v]) return;
     active[v].store(0, std::memory_order_relaxed);
     const auto *first = csr.arcs.data() + csr.offsets[v];
     const auto *last = csr.arcs.data() + csr.offsets[v + 1];
@@ -239,39 +291,24 @@ static void propagate_fisher_in_order(const LpaCsr &csr, std::vector<size_t> &la
   const size_t parallel_cutoff = std::max<size_t>(256, vertices.size() / 150);
   size_t changed = n;
   while (changed) {
-    if (vertices.empty() || changed < parallel_cutoff) {
+    if (workers == 1 || changed < parallel_cutoff) {
       changed = 0;
-      auto &scratch = scores[omp_get_thread_num()];
-      for (size_t v : order) update(v, scratch, changed);
+      for (size_t v = 0; v < n; ++v) update(v, scores[0], changed);
       continue;
     }
-    std::atomic<size_t> moved{0};
-    size_t serial = 0;
-    constexpr size_t chunk = 256;
-    for (size_t k = 1; k + 1 < offsets.size(); ++k) {
-      const size_t last = offsets[k + 1];
-      // A single task cannot exploit the team. Execute that level
-      // inline after the preceding taskgroup has finished.
-      if (last - offsets[k] <= chunk) {
-        auto &scratch = scores[omp_get_thread_num()];
-        for (size_t i = offsets[k]; i < last; ++i) update(vertices[i], scratch, serial);
-        continue;
-      }
-#pragma omp taskgroup
-      {
-        for (size_t start = offsets[k]; start < last; start += chunk) {
-          const size_t stop = std::min(last, start + chunk);
-#pragma omp task firstprivate(start, stop) shared(scores, vertices, update, moved)
-          {
-            size_t local = 0;
-            auto &scratch = scores[omp_get_thread_num()];
-            for (size_t i = start; i < stop; ++i) update(vertices[i], scratch, local);
-            if (local) moved.fetch_add(local, std::memory_order_relaxed);
-          }
-        }
+    // An implicit barrier after each level makes all earlier label
+    // updates visible. No task queue or shared change counter is needed.
+    size_t moved = 0;
+#pragma omp parallel num_threads(workers) reduction(+:moved)
+    {
+      auto &scratch = scores[omp_get_thread_num()];
+      for (size_t k = 1; k + 1 < offsets.size(); ++k) {
+#pragma omp for schedule(static)
+        for (size_t i = offsets[k]; i < offsets[k + 1]; ++i)
+          update(vertices[i], scratch, moved);
       }
     }
-    changed = serial + moved.load(std::memory_order_relaxed);
+    changed = moved;
   }
 }
 
@@ -307,10 +344,16 @@ static void cluster_by_propagation(Graph &g, std::vector<size_t> &membership,
     cerr << "edgeScore must be non-negative" << endl;
     exit(1);
   }
-  const auto csr = build_lpa_csr(g, logsscr);
-  rb_tasks::run(numThreads, [&] {
-    propagate_fisher_in_order(csr, membership, node_order, marks);
-  });
+  const auto csr = build_lpa_csr(g, logsscr, node_order);
+  std::vector<rb_marker::MarkerSet> ordered_marks(no_of_nodes);
+  for (size_t i = 0; i < no_of_nodes; ++i) ordered_marks[i] = marks[node_order[i]];
+  propagate_fisher_in_order(csr, membership, ordered_marks);
+
+  // Both the row and its assigned label are sweep positions at this point.
+  std::vector<size_t> original(no_of_nodes);
+  for (size_t i = 0; i < no_of_nodes; ++i)
+    original[node_order[i]] = node_order[membership[i]];
+  membership.swap(original);
 }
 
 // ── Per-node assignment confidence + soft (second-choice) assignment ─────────

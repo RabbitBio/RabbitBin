@@ -2425,48 +2425,8 @@ static int rb_cmd_bin(int ac, char *av[]) try {
 
     std::vector<StoredDistance>().swap(g.sComp);
 
-    // ── 4. Build incidence list ────────────────────────────────────────
-    // Clamp edgeScore to (0, 1-eps): Boost 1.66 cdf(chi_squared, x) throws when
-    // x = -2*LOG(1-edgeScore) is non-finite (LOG(0) = -inf when edgeScore >= 1.0).
-    static constexpr StoredDistance SSCR_MAX = 1.0f - 1e-6f;
-    g.requireCompactEdgeIds();
-    g.incs.resize(nobs);
-    {
-      // Allocate each adjacency list once, before the serial ordered fill.
-      std::vector<GraphEdgeId> degree(nobs);
-      for (size_t e = 0; e < g.getEdgeCount(); ++e) {
-        if (g.edgeScore[e] <= 0) continue;
-        ++degree[g.from[e]];
-        ++degree[g.to[e]];
-      }
-#pragma omp parallel for schedule(static)
-      for (size_t v = 0; v < nobs; ++v) g.incs[v].reserve(degree[v]);
-    }
-    for (size_t e = 0; e < g.getEdgeCount(); ++e) {
-      if (g.edgeScore[e] > 0) {
-        if (g.edgeScore[e] > SSCR_MAX) g.edgeScore[e] = SSCR_MAX;
-        g.incs[g.from[e]].push_back((GraphEdgeId)e);
-        g.incs[g.to[e]].push_back((GraphEdgeId)e);
-      }
-    }
-    // Mutual edges are emitted in (i,j) order with i < j. For each
-    // vertex the lower neighbours arrive first, then the higher ones,
-    // both in ID order. Extra GFA links can break this ordering.
-    if (!g_gfa_file.empty()) {
-#pragma omp parallel for schedule(dynamic, 256)
-      for (size_t v = 0; v < nobs; ++v) {
-        auto &inc = g.incs[v];
-        std::sort(inc.begin(), inc.end(), [&](size_t e1, size_t e2) {
-          return g.getOtherNode(e1, v) < g.getOtherNode(e2, v);
-        });
-      }
-    }
-    // A node is "connected" iff it has ≥1 positive-weight incident edge, i.e.
-    // its incidence list is non-empty — so we read that directly instead of
-    // maintaining a separate unordered_set (which cost ~2·|E| hash inserts).
-    size_t n_connected = 0;
-    for (size_t i = 0; i < nobs; ++i) if (!g.incs[i].empty()) ++n_connected;
-
+    // ── 4. Build incidence lists ──────────────────────────────────────
+    const size_t n_connected = build_incidence(g, !g_gfa_file.empty());
 
     // ── 5. Label propagation ───────────────────────────────────────────
     verbose_message("Starting Label Propagation. connected=%zu nobs=%d "

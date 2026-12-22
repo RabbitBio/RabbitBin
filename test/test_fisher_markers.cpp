@@ -34,6 +34,26 @@ void check(Graph &g, const vector<size_t> &order, const vector<MarkerSet> &marks
   }
 }
 
+void incidence_order() {
+  Graph g(6);
+  g.from = {0, 0, 0, 1, 1, 2};
+  g.to = {1, 2, 4, 2, 4, 3};
+  g.edgeScore = {.8f, 0.f, .9f, 1.f, .8f, .9f};
+  const vector<vector<GraphEdgeId>> expected{{0, 2}, {0, 3, 4}, {3, 5}, {5}, {2, 4}, {}};
+  for (int workers : {1, 4}) {
+    numThreads = workers;
+    if (build_incidence(g, false) != 5 || g.incs != expected || g.edgeScore[3] != 1.f - 1e-6f)
+      throw std::runtime_error("positive incidence lists must retain input order");
+  }
+  // An assembly link appended out of order belongs before node 4 in row 0.
+  g.from.push_back(0);
+  g.to.push_back(3);
+  g.edgeScore.push_back(.95f);
+  if (build_incidence(g, true) != 5 || g.incs[0] != vector<GraphEdgeId>{0, 6, 2} ||
+      g.incs[3] != vector<GraphEdgeId>{6, 5})
+    throw std::runtime_error("assembly links must restore neighbour order");
+}
+
 void combined_support() {
   // Before 0 votes, vertices 1 and 2 join 3, and 4 joins 5. Three .8
   // edges give label 3 a Fisher score of .860, beating the .85 edge to 5.
@@ -108,7 +128,7 @@ void release_and_retry() {
 }
 
 void contested_label() {
-  // Nonadjacent leaves in different task chunks compete for the centre.
+  // Nonadjacent leaves compete for the centre across parallel levels.
   // Reverse ID order to distinguish sweep order from vertex order.
   constexpr size_t n = 1025;
   Graph g(n);
@@ -129,6 +149,7 @@ void contested_label() {
 int main() {
   Graph empty(0);
   check(empty, {}, {}, {});
+  incidence_order();
   combined_support();
   label_scores();
   best_label_only();
