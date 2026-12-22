@@ -10,7 +10,6 @@ source build, a system-compiler build, or Docker. You do not need all four.
 | Run the precompiled release | Linux x86-64, glibc 2.28+; non-glibc runtime libraries are bundled |
 | Compile from source | CMake 3.20+, C++17 compiler with OpenMP (GCC 7+ or recent Clang), Make, Git, pkg-config, GNU patch, OpenSSL development headers, Boost 1.66+, zlib 1.2.11+, HTSlib 1.13+, libdeflate development libraries |
 | Build missing libraries automatically | Also Autoconf, Automake, Libtool, and network access |
-| Run the optional full regression suite | Also Python 3.6+ and external `samtools`; see [testing](docs/testing.md) |
 | Generate a marker map for optional QC | Prodigal, HMMER (`hmmsearch`), and a single-copy-marker HMM collection |
 
 Normal BAM binning requires **neither Python nor external `samtools`**.
@@ -137,30 +136,12 @@ under `/work` (including paths inside a BAM list). The runtime image does not
 explicitly install Python, Perl, or external `samtools`; optional helper
 scripts needing those tools are outside the default image workflow.
 
-## Troubleshooting
-
-- **`rabbitbin: command not found`:** activate the Conda environment, add the
-  installation's `bin/` directory to PATH, or use the full executable path.
-- **Missing HTSlib/Boost or a loader error:** use a fresh build directory and
-  the correct `CMAKE_PREFIX_PATH`. Installed binaries preserve non-system
-  library locations; do not move/remove those dependencies after installing.
-  A precompiled release must keep its sibling `lib/` directory.
-- **No bin FASTA files:** add `--bin-fasta`; the default output is TSV tables.
-- **Small assemblies** can produce empty output tables. All nonempty clusters
-  can merge. Only clusters that reach `--min-bin-size` after merging can
-  recruit contigs. The default minimum is 200,000 bp.
-  Recruitment requires at least one merged core that meets the output minimum.
-- **BAM/depth contigs do not match:** check that the exact same assembly was
-  used for mapping and that IDs match its first whitespace-delimited headers.
-- **Full tests are skipped:** the documented normal build uses `NO_TESTING=ON`;
-  follow [docs/testing.md](docs/testing.md) if you want the regression suite.
+## Advanced build options and provenance
 
 Use a **fresh build directory** after changing dependency environments or
 pulling code that changes the build configuration. CMake caches library
 locations. `CMAKE_PREFIX_PATH` also supports non-Conda prefixes;
 `HTSLIB_ROOT` can locate an HTSlib-only installation.
-
-## Advanced build options and provenance
 
 - `RABBITBIN_NATIVE_ARCH=OFF` (default): portable CPU baseline.
 - `RABBITBIN_NATIVE_ARCH=ON`: tune for the build host; use only on compatible CPUs.

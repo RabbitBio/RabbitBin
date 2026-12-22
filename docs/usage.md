@@ -71,13 +71,8 @@ rabbitbin amber \
 | `-s, --min-bin-size` | 200000 | Minimum Fisher cluster length for splitting and merged core length for recruitment (bp) |
 | `--max-edges` | 200 | Maximum PMH neighbours per contig among production-feasible pairs, before mutual filtering |
 | `--sketch-m` | 500 | Number of ProbMinHash registers |
-| `--validate-pmh-gold` | — | Evaluate sequence-only PMH top-N neighbourhoods against CAMI gold, write TSV, and exit |
-| `--validate-pmh-queries` | 1000 | Seed-controlled labelled queries used by PMH validation |
-| `--validate-pmh-top` | 400 | Largest neighbourhood retained by PMH validation |
-| `--audit-graph-gold` | — | Audit production candidate and abundance-retained edges against CAMI gold without changing binning |
 | `--seed` | 42 | Random seed for binning. Use 0 for a time-based seed |
 | `--dual-depth` | 5 | MAPQ threshold for the second depth channel, from 1 to 255 |
-| `--export-fragment-depth` | — | Optional diagnostic prefix for half-contig depths. This export does not affect binning. |
 | `--bin-fasta` | off | Write one FASTA file per bin |
 | `--unbinned` | off | Write unassigned contigs to a FASTA file |
 | `--bioboxes` | off | Write CAMI binning format |

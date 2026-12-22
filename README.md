@@ -27,7 +27,7 @@ across contigs, including those recruited in the same pass.
 Binning works offline without Python or external `samtools`.
 
 [Install](#installation) · [Prepare inputs](#input-requirements) ·
-[Run](#quick-start) · [Outputs](#outputs) · [Troubleshooting](INSTALL.md#troubleshooting)
+[Run](#quick-start) · [Outputs](#outputs) · [Options](docs/usage.md)
 
 ## Installation
 
@@ -94,9 +94,7 @@ bash test/core_smoke.sh "$CONDA_PREFIX/bin/rabbitbin"
 
 ### Option C: build without Conda, or use Docker
 
-See [INSTALL.md](INSTALL.md) for system packages, Docker, source archives,
-and troubleshooting. Full regression tests and their optional dependencies
-are documented in [docs/testing.md](docs/testing.md), not required for installation.
+See [INSTALL.md](INSTALL.md) for system packages, Docker and source archives.
 
 ## Input requirements
 
@@ -117,7 +115,6 @@ uses the first whitespace-delimited word of each FASTA header as the ID:
   `samtools` is needed when the sorted BAMs already exist.
 - Map and sort reads before running `rabbitbin bin`. The native reader
   computes both depth channels. Merging and recruitment use whole contigs.
-  The optional `--export-fragment-depth` diagnostic has no effect on binning.
   The standalone `rabbitbin depth` command remains available for TSV export.
 
 For several samples, `bams.txt` is a plain-text file with one path per line:
@@ -194,17 +191,14 @@ rabbitbin checkm2 --python /path/to/checkm2/env/bin/python \
 
 Read `results/quality/quality_report.tsv` for completeness and contamination.
 See [CheckM2 setup and acceleration](docs/checkm2.md) for the optional
-optimized Prodigal and DIAMOND builds, runtime selection and verification.
+optimized Prodigal and DIAMOND builds and runtime selection.
 
 ## Further documentation
 
-- [Installation, dependencies, and troubleshooting](INSTALL.md)
-- [Optional tests](docs/testing.md)
-- [Additional commands and options](docs/usage.md): depth, AMBER evaluation,
-  markers, and the convenience wrapper
-- [Default pipeline and PMH validation](docs/pipeline.md)
-- [Performance diagnostics and optimization checks](docs/performance.md)
-- [Historical marker benchmarks](docs/marker-performance.md)
+- [Installation and dependencies](INSTALL.md)
+- [Default binning pipeline](docs/pipeline.md)
+- [Commands and options](docs/usage.md)
+- [CheckM2 quality estimates](docs/checkm2.md)
 
 Run `rabbitbin bin --help` or `rabbitbin <command> --help` for the full options.
 `--markers FILE` supplies a contig map for optional QC annotations only.

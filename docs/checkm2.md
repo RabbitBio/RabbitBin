@@ -84,7 +84,7 @@ one job and at most one per batch. Independent searches each load a database
 and use scratch space. Use `--diamond-jobs 1` to run them sequentially,
 `--lowmem` for CheckM2's smaller block size, or `--tmpdir` for scratch space.
 
-## Reuse and verification
+## Reusing a completed run
 
 Use a new output directory for each run. `--resume` accepts a completed
 RabbitBin CheckM2 run with matching inputs, driver, executables, models,
@@ -92,20 +92,3 @@ thread count and retained intermediates. It checks the database by path, size,
 modification time, device and inode. It rebuilds features and predictions.
 `--remove-intermediates` disables later reuse. `--force` replaces an existing
 RabbitBin-owned output directory and deletes its prior contents.
-
-To compare a fresh run against the official implementation, activate the same
-CheckM2 environment, use the same database and inputs, and choose new output
-directories. For example, with the same set of `.fa` bins in `bins/`, run
-
-```bash
-checkm2 predict -i bins -x fa -o reference -t 72 --allmodels --dbg_cos --dbg_vectors
-rabbitbin checkm2 -i bins -x fa -o native -t 72 --allmodels --dbg_cos --dbg_vectors
-python test/checkm2_compare.py reference native --json comparison.json
-```
-
-The comparator checks report and feature values exactly, compares proteins
-and annotations, and verifies the query order and raw alignment bytes.
-Tool versions, runtime libraries and filesystem iteration order can affect
-the results. For additional tests without the database, configure the build
-with `-DRABBITBIN_CHECKM2_TEST_PYTHON=/path/to/checkm2/env/bin/python`
-and run `ctest --test-dir build -R checkm2 --output-on-failure`.

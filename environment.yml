@@ -1,5 +1,4 @@
-# Source-build dependencies only. Optional regression tools are documented in
-# docs/testing.md; core BAM binning needs neither Python nor external samtools.
+# Source-build dependencies for RabbitBin.
 name: rabbitbin
 channels:
   - conda-forge

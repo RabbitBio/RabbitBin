@@ -1,4 +1,4 @@
-# Default pipeline and PMH validation
+# Default binning pipeline
 
 [Back to the README](../README.md)
 
@@ -70,6 +70,10 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
 
    A pair must satisfy $Q_{ij}\ge\tau$ to enter the PMH neighbour search,
    where $\tau=0.7153318629591614$ is the Fisher cutoff.
+   RabbitBin scans rows in order of their summed normalised square-root
+   depths. Conservative distance bounds skip unnecessary comparisons.
+   Pairs near the cutoff use the original double-precision calculation.
+   The scan order preserves contig IDs and PMH tie breaks.
 3. **Mutual PMH neighbours.** Rank eligible neighbours by background-corrected
    PMH similarity. Keep pairs with positive similarity and reciprocal top-N
    membership (`--max-edges`, default 200). Even a constant profile can occupy
@@ -143,7 +147,9 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    sweep can retry if another member has moved out. An accepted move
    releases the groups in the source label and reserves them in the target.
    The parallel schedule preserves the seeded order for neighbours and
-   for contigs sharing any marker group.
+   for contigs sharing any marker group. Sparse rows follow the seeded
+   sweep order while neighbours within each row retain their original
+   order. Fisher labels map back to the original contig IDs before refinement.
    A contig that returns to an earlier label is frozen to break cycles.
    Propagation stops after a complete sweep with no changes.
 
@@ -256,8 +262,11 @@ eligible centres, including singletons. Keep pairs within the radius
 with disjoint marker sets. With one or two samples, process positive
 $S(p,D)$ scores in descending order. With three or more, process distances
 in ascending order. Break ties by the pair of component IDs. The order
-stays fixed as roots change. The blocked search evaluates
-up to 32 centres at once and covers the full radius.
+stays fixed as roots change. The blocked search covers the full radius.
+Workers process consecutive score ranges in order. Within each range,
+pairs already joined or sharing a marker can be discarded before sorting.
+Both exclusions are permanent because each union retains all marker
+groups. The ordered merge still checks the current centres at each join.
 
 ### Marker-constrained recruitment
 
@@ -283,36 +292,3 @@ are also ineligible.
 Ties in the core search, channel disagreements and marker conflicts
 leave the query unassigned. Recruitment never retries a different target.
 Core centres stay fixed throughout the pass.
-
-## PMH representation validation
-
-`--validate-pmh-gold` is a terminal, gold-aware diagnostic for testing the PMH
-candidate representation independently of abundance and clustering. It samples
-large contigs under `--seed`, computes their exact sequence-only PMH top-N lists
-from the same packed winner representation used by graph construction, writes a
-TSV, and exits before constructing the production graph. Gold labels never enter
-the normal binning path.
-
-```bash
-rabbitbin bin \
-  --assembly contigs.fa \
-  --bam-list bams.txt \
-  --output validation/run \
-  --sketch-m 500 \
-  --seed 42 \
-  --validate-pmh-gold gold.binning \
-  --validate-pmh-queries 1000 \
-  --validate-pmh-top 400
-```
-
-The report includes candidate precision, recall against all recoverable
-same-genome contigs, the fractions of queries with at least 1, 5, and 10
-same-genome neighbours, and MRR at N = 50, 100, 200, and 400. This mode is for
-controlled evaluation only and requires CAMI/bioboxes-style gold assignments.
-
-`--audit-graph-gold` is the complementary production-path diagnostic. It loads
-gold labels only after candidate generation and abundance edge scoring, reports
-true/false candidate and retained edges plus per-contig true-neighbour coverage,
-and then lets the unchanged binning path continue. The pure-PMH and production
-reports must not be conflated: the latter also reflects the abundance-feasibility
-gate and mutual-neighbour requirement.
