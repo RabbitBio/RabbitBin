@@ -12,23 +12,20 @@ static void rb_format_bin_rows(const ContigVector &cluster, size_t id, RbBinRows
     const size_t idx = large ? c : c - nobs;
     const size_t len = large ? seq_lens[idx] : small_seq_lens[idx];
     const auto &sequence_name = large ? contig_names[idx] : small_contig_names[idx];
+    // The first block already includes reads passing the MAPQ filter.
+    const auto &depth = large ? depth_matrix : small_depth_matrix;
     double total = 0.0;
-    if (large && g_coverage_samples >= 3) {
-      // The published TotalDepth field sums one-based average ranks for
-      // multi-sample long contigs. Ties preserve this triangular sum.
-      total = double(num_depth_samples) * (num_depth_samples + 1.) / 2.;
-    } else {
-      for (size_t i = 0; i < num_depth_samples; ++i)
-        total += large ? depth_matrix(idx, i) : small_depth_matrix(idx, i);
-    }
+    for (size_t i = 0; i < g_coverage_samples; ++i) total += depth(idx, i);
     row.weighted += len * total;
     ss << id << "\t" << sequence_name << "\t" << total;
     if (g_emit_confidence) {
-      if (large && idx < g_node_confidence.size() && g_node_confidence[idx] >= 0.0f)
-        ss << "\t" << std::fixed << std::setprecision(4) << g_node_confidence[idx];
-      else
+      if (large && idx < g_node_confidence.size() && g_node_confidence[idx] >= 0.0f) {
+        const auto precision = ss.precision(4);
+        ss << "\t" << std::fixed << g_node_confidence[idx] << std::defaultfloat;
+        ss.precision(precision);
+      } else {
         ss << "\tNA";
-      ss.unsetf(std::ios::fixed);
+      }
     }
     ss << "\n";
   }
@@ -158,9 +155,10 @@ void output_bins(BinMap &cls) {
           if (do_qc) {
             const char *tier = is_hq ? "HQ"
                              : (comp >= g_mq_comp && cont < g_mq_cont) ? "MQ" : "LQ";
-            os_info << "\t" << std::fixed << std::setprecision(2) << comp
-                    << "\t" << cont << "\t" << tier;
-            os_info.unsetf(std::ios::fixed);
+            const auto precision = os_info.precision(2);
+            os_info << "\t" << std::fixed << comp << "\t" << cont << "\t" << tier
+                    << std::defaultfloat;
+            os_info.precision(precision);
           }
           if (do_tax)
             os_info << "\t" << (taxid >= 0 ? g_taxon_names[taxid] : "unclassified");

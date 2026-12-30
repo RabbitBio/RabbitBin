@@ -38,6 +38,12 @@ if(Python3_Interpreter_FOUND)
                    $<TARGET_FILE:rabbitbin_test_driver>
                    ${CMAKE_BINARY_DIR}/test-abundance-filter-graph)
   find_program(SAMTOOLS_EXECUTABLE samtools)
+  if(SAMTOOLS_EXECUTABLE)
+    add_test(NAME test_output_depth
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_output_depth.py
+                     $<TARGET_FILE:rabbitbin> ${CMAKE_BINARY_DIR}/test-output-depth
+                     ${SAMTOOLS_EXECUTABLE})
+  endif()
   if(SAMTOOLS_EXECUTABLE AND DEFLATE_LIB)
     add_test(NAME test_fragment_depth
              COMMAND ${Python3_EXECUTABLE}

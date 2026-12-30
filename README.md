@@ -168,8 +168,8 @@ rabbitbin bin --assembly contigs.fa --bam-list bams.txt \
 
 | Output | Contents |
 |--------|----------|
-| `results/out.members.tsv` | Contig-to-bin assignments |
-| `results/out.bins.tsv` | Per-bin statistics |
+| `results/out.members.tsv` | Contig-to-bin assignments and `TotalDepth`, the sum of all-read depths across samples |
+| `results/out.bins.tsv` | Per-bin statistics including `LengthWeightedAvgCoveage`, the contig-length-weighted mean of `TotalDepth` |
 | `results/out_bin_001.fa`, etc. | Bin FASTA files, only with `--bin-fasta` |
 | `results/out.unbinned.fa` | Unbinned contigs, only with `--unbinned` |
 
