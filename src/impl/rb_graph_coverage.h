@@ -37,14 +37,13 @@ public:
   GraphCoverage(const float *depth, const float *prepared, size_t n, int m)
       : raw(depth), features(prepared), samples(m), factors(2 * m) {
     if (!n) return;
-    if (!uses_ranks(m)) signal.resize(n);
-    double prior = 0.;
+    const bool rank_profiles = uses_ranks(m);
+    if (!rank_profiles) signal.resize(n);
     for (size_t i = 0; i < n; ++i) {
       const float *row = raw + i * 2 * m;
       for (size_t j = 0; j < factors.size(); ++j) factors[j] += row[j];
-      if (uses_ranks(m)) {
-        for (int j = m; j < 2 * m; ++j) prior += row[j];
-      } else if (observed(row + m, m)) {
+      if (rank_profiles) continue;
+      if (observed(row + m, m)) {
         signal[i] = Signal::with_mapq;
       } else {
         signal[i] = observed(row, m) ? Signal::regular_only : Signal::none;
@@ -54,30 +53,16 @@ public:
       const double mean = factor / n;
       factor = mean > 1e-12 ? std::sqrt(1. / mean) : 0.;
     }
-    if (!uses_ranks(m)) return;
+    if (!rank_profiles) return;
 
-    // Keep the graph's stabilized MAPQ transform, including rounding before
-    // ranking. Using the unregularized shares here can change tied ranks.
-    prior /= n;
-    prior /= m;
+    // Rank the two raw profiles separately so transforms cannot introduce ties.
     ranks.resize(n * 2 * m);
-#pragma omp parallel
-    {
-      std::vector<float> stabilized(m);
-#pragma omp for schedule(dynamic, 64)
-      for (size_t i = 0; i < n; ++i) {
-        const float *row = raw + i * 2 * m;
-        const double total = std::accumulate(row + m, row + 2 * m, prior);
-        if (total > 0.) {
-#pragma omp simd
-          for (int j = 0; j < m; ++j) stabilized[j] = float(std::sqrt(row[m + j] / total));
-        } else {
-          std::fill(stabilized.begin(), stabilized.end(), 0.f);
-        }
-        float *out = ranks.data() + i * 2 * m;
-        project_ranks(row, out, m);
-        project_ranks(stabilized.data(), out + m, m);
-      }
+#pragma omp parallel for schedule(dynamic, 64)
+    for (size_t i = 0; i < n; ++i) {
+      const float *row = raw + i * 2 * m;
+      float *out = ranks.data() + i * 2 * m;
+      project_ranks(row, out, m);
+      project_ranks(row + m, out + m, m);
     }
   }
 

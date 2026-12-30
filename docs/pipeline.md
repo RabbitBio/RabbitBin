@@ -84,13 +84,11 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    so moving relative depth screening before ranking can change the graph.
 4. **Edge weighting.** Compute the mean relative similarity $R_{ij}$ for
    mutual neighbours. For **three or more samples**,
-   rank each channel separately within each contig. Use raw $A$ and
-   the stabilized MAPQ profile $\tilde U_j=\sqrt{U_j/(\lambda+\sum_t U_t)}$,
-   where $\lambda$ is the mean MAPQ depth over large contigs and samples.
-   A zero denominator gives a zero profile. Average tied ranks and assign
-   zero correlation to a comparison involving a constant profile.
+   rank the raw depths across samples separately for each contig and
+   each channel. Average tied ranks and assign zero correlation to a
+   comparison involving a constant profile.
 
-   $$R_{ij}=\frac{\rho(A_i,A_j)+\rho(\tilde U_i,\tilde U_j)}{2}.$$
+   $$R_{ij}=\frac{\rho(A_i,A_j)+\rho(U_i,U_j)}{2}.$$
 
    Here $\rho$ is Spearman correlation. Both correlations keep their signs.
 

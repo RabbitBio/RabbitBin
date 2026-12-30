@@ -47,6 +47,17 @@ static std::vector<float> prepared_roots(const std::vector<float> &raw, int m) {
   return prepared;
 }
 
+static void raw_rank_precision() {
+  // The next float above one is distinct in raw depth but rounds to one
+  // after taking its square root. Both channels must retain the higher rank.
+  const float high = std::nextafter(1.f, 2.f);
+  const std::vector<float> raw = {1, high, 1, 1, high, 1, 1, high, 1, 1, high, 1};
+  const auto prepared = prepared_roots(raw, 3);
+  const rb_coverage::GraphCoverage graph(raw.data(), prepared.data(), 2, 3);
+  if (std::abs(graph.compare(0, 1).relative - 1.) > 1e-6)
+    throw std::runtime_error("rank both raw coverage profiles before rounding can create ties");
+}
+
 static void dual_magnitudes() {
   // The all-read roots agree. The MAPQ roots differ by one in each sample,
   // so that channel alone falls below the cutoff but their mean passes.
@@ -189,6 +200,7 @@ int main() {
   missing_mapq();
   dual_weighted_jaccard();
   dual_ranks();
+  raw_rank_precision();
   dual_magnitudes();
   boundary(114, {31, 102, 111, 113}, false);
   boundary(88, {5, 64, 79, 82}, true);

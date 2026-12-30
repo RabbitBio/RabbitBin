@@ -93,7 +93,6 @@ def check_edges(rows, samples, profiles):
         union = sum(map(max, a, b))
         return sum(map(min, a, b)) / union if union else 1.0
 
-    # The stabilized MAPQ transform preserves within-row order.
     relative_score = spearman if samples >= 3 else weighted_jaccard
     for key, row in rows.items():
         a, b = (profiles[row[n]] for n in ("name_i", "name_j"))
