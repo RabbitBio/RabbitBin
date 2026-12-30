@@ -237,7 +237,7 @@ void exclusive_recruitment() {
     Pmh::Signature signature(8);
     fill_n(signature.data(), matches[group.front()], 1);
     return signature;
-  }, 0.};
+  }, 0};
   const Ranking ranking{&pmh, {{1, 1, 1, 1, 1, 1, 1, 1}}};
   DepthBlocks core(1, weights);
   core.set(0, a);
@@ -253,7 +253,7 @@ void verify_pmh_ranking() {
   const Pmh pmh{[](const vector<size_t> &ids) -> Pmh::Signature {
     if (ids.front() == 2) return {0, 0, 0, 0};
     return {1, 1, 1, 1};
-  }, .25};
+  }, 1};
   const Ranking profiles{&pmh, {{1, 1, 2, 2}, {1, 1, 1, 1}}};
   expect(profiles.similarity({0, 1, 3, 3}, 0) == 0.f, "background match");
   expect(profiles.score(.5f, .25f) == .25f, "PMH weights the Euclidean margin");
@@ -284,6 +284,25 @@ void verify_pmh_ranking() {
   }
 }
 
+void verify_pmh_baseline() {
+  // 382/500 rounds down in float. Equality must fail the positive-score
+  // test, and one more match must survive a direct cast of 1/118.
+  const Pmh background{nullptr, 382};
+  Pmh::Signature target(500);
+  fill_n(target.data(), 500, 1);
+  const Ranking pooled{&background, {target}};
+  auto check = [&](size_t k, double expected) {
+    Pmh::Signature query(500);
+    fill_n(query.data(), k, 1);
+    expect(rabbit_pmh::corrected_similarity(k, 500, 382) == expected, "integer PMH baseline");
+    expect(pooled.similarity(query, 0) == float(expected), "pooled PMH rounding");
+  };
+  check(381, 0.);
+  check(382, 0.);
+  check(383, 1. / 118);
+  check(500, 1. - 1e-6);
+}
+
 void verify_pmh_blocks() {
   // Empty registers and zero padding must not count as matches.
   for (size_t width : {2, 63, 64, 65, 500, 2049}) {
@@ -294,12 +313,12 @@ void verify_pmh_blocks() {
       y.data()[i] = i % 3 ? x.data()[i] : 2;
       matches += x.data()[i] && x.data()[i] == y.data()[i];
     }
-    for (double baseline : {0., .25, 1.}) {
+    for (size_t baseline : {size_t(0), width / 4, width}) {
       const Pmh pmh{nullptr, baseline};
       const Ranking ranking{&pmh, {y}};
-      const double raw = double(matches) / width;
-      const double p = baseline == .25 ? max(0., (raw - baseline) / (1. - baseline)) : raw;
-      expect(ranking.similarity(x, 0) == 1.f - float(1. - p), "PMH uses the unpadded width");
+      const double b = baseline == width ? 0. : double(baseline) / width;
+      const double p = max(0., (double(matches) / width - b) / (1. - b));
+      expect(ranking.similarity(x, 0) == float(p), "PMH uses the unpadded width");
     }
   }
 
@@ -315,7 +334,7 @@ void verify_pmh_blocks() {
   expect(!can_agree_on_depth(centres, query), "the two positive votes need a common target");
   centres.set(n - 1, inside);
   expect(can_agree_on_depth(centres, query), "the last block contains a possible target");
-  const Pmh pmh{[](const vector<size_t> &) -> Pmh::Signature { return {1}; }, 0.};
+  const Pmh pmh{[](const vector<size_t> &) -> Pmh::Signature { return {1}; }, 0};
   const Ranking ranking{&pmh, vector<Pmh::Signature>(n, {1})};
   DepthFeatures m;
   m.d = 4;
@@ -348,7 +367,7 @@ void check_edge_batches() {
 }
 
 void check_merge_order() {
-  const Pmh composition{nullptr, .125};
+  const Pmh composition{nullptr, 1};
   const int count = 259;
   for (int samples : {1, 2, 3, 19}) {
     const vector<float> weights(4 * samples, 1.f);
@@ -394,7 +413,7 @@ void check_merge_order() {
 
 // An observed core can affect either view before the joint radius check.
 void ranking_boundaries() {
-  const Pmh pmh{[](const vector<size_t> &) -> Pmh::Signature { return {1}; }, 0.};
+  const Pmh pmh{[](const vector<size_t> &) -> Pmh::Signature { return {1}; }, 0};
   const Ranking composition{&pmh, {{1}, {1}}};
   const Ranking depth;
   const vector<MarkerSet> marks(1), cores(2);
@@ -513,6 +532,7 @@ int main() {
   verify_signal();
   ranking_boundaries();
   verify_pmh_ranking();
+  verify_pmh_baseline();
   verify_pmh_blocks();
   check_edge_batches();
   check_merge_order();

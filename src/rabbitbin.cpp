@@ -122,20 +122,8 @@ static inline uint32_t pmh_match_bytes(size_t i, size_t j) {
   return count(g_win8.data() + i * blocks, g_win8.data() + j * blocks, blocks);
 }
 
-// Baseline-corrected winner-match estimator.  At small k all contigs share
-// nearly the same k-mer universe, so unrelated contigs already collide on a
-// large fraction b0 of registers (the "globally common" winners).  This packs
-// every real composition difference into the narrow band [b0, 1], crushing the
-// dynamic range that label propagation needs.  We estimate b0 from the
-// median winner-match over random, mostly unrelated pairs and rescale
-//   s' = (s - b0) / (1 - b0)
-// so the unrelated mode maps to ~0 and identical composition to ~1.
-static double g_pmh_baseline = 0.0;       // estimated chance-collision baseline b0
-// Precomputed reciprocals to replace per-pair divisions in the O(N²) hot loop
-// with multiplications.  g_inv_pmh_m = 1/m (m constant); g_inv_one_minus_b0 =
-// 1/(1-b0) (b0 constant after baseline estimation).  Refreshed when either set.
-static double g_inv_pmh_m        = 0.0;   // 1.0 / g_pmh_m
-static double g_inv_one_minus_b0 = 1.0;   // 1.0 / (1.0 - g_pmh_baseline)
+// Shared by graph construction and pooled sketches during refinement.
+static uint32_t g_pmh_baseline_matches = 0;
 
 // ── Assembly-graph (GFA) integration (feature #1) ───────────────────────────
 // The assembler already computed which contigs are physically adjacent in the
@@ -227,33 +215,27 @@ static inline void rb_release_scratch_pages() {
 #endif
 }
 
-// Apply the same background correction to all winner-match counts.
 static inline double pmh_sv_from_count(uint32_t cnt) {
-  double j = (double)cnt * g_inv_pmh_m;
-  if (rabbit_pmh::can_correct(g_pmh_baseline))
-    j = (j - g_pmh_baseline) * g_inv_one_minus_b0;
-  return rabbit_pmh::clip_similarity(j);
+  return rabbit_pmh::corrected_similarity(cnt, g_pmh_m, g_pmh_baseline_matches);
 }
 
-// Estimate the chance-collision baseline b0 = median raw winner-match over
-// random (mostly unrelated) contig pairs.  With ~10^3 genomes the chance two
-// random contigs share a genome is <1%, so the median is firmly the unrelated
-// mode. Cheap (sampled), called once before graph construction.
-static double estimate_pmh_baseline(size_t nobs) {
-  if (nobs < 4) return 0.0;
+// Estimate chance matches once using the upper median over random contig pairs.
+static uint32_t estimate_pmh_baseline_matches(size_t nobs) {
+  if (nobs < 4) return 0;
   const size_t NP = 30000;
-  std::vector<float> vals;
+  std::vector<uint32_t> vals;
   vals.reserve(NP);
   std::mt19937_64 rng(0x9E3779B97F4A7C15ULL);
   std::uniform_int_distribution<size_t> uni(0, nobs - 1);
   for (size_t s = 0; s < NP; ++s) {
     size_t i = uni(rng), j = uni(rng);
     if (i == j) continue;
-    vals.push_back(float(double(pmh_match_bytes(i, j)) * g_inv_pmh_m));
+    vals.push_back(pmh_match_bytes(i, j));
   }
-  if (vals.empty()) return 0.0;
-  std::nth_element(vals.begin(), vals.begin() + vals.size() / 2, vals.end());
-  return (double)vals[vals.size() / 2];
+  if (vals.empty()) return 0;
+  const auto median = vals.begin() + vals.size() / 2;
+  std::nth_element(vals.begin(), median, vals.end());
+  return *median;
 }
 
 static inline double graph_sim(size_t i, size_t j) {
@@ -2327,7 +2309,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                   use_ranks ? "min(mean absolute similarity, mean rank correlation)"
                             : "min(mean absolute similarity, mean weighted Jaccard) with PMH margin scaling",
                   num_depth_samples);
-  g_inv_pmh_m = 1.0 / g_pmh_m;
   // The whole-file decompressor retains sequences for this deferred pass.
   // The mmap and streaming readers already produced their byte sketches.
   if (g_win8.empty()) {
@@ -2355,11 +2336,10 @@ static int rb_cmd_bin(int ac, char *av[]) try {
   // Estimate the winner-match baseline b0 before graph construction so that
   // composition similarities use the corrected scale.
   {
-    g_pmh_baseline = estimate_pmh_baseline(nobs);
-    const bool correct = rabbit_pmh::can_correct(g_pmh_baseline);
-    g_inv_one_minus_b0 = correct ? 1.0 / (1.0 - g_pmh_baseline) : 1.0;
+    g_pmh_baseline_matches = estimate_pmh_baseline_matches(nobs);
+    const bool correct = g_pmh_baseline_matches > 0 && g_pmh_baseline_matches < g_pmh_m;
     verbose_message("PMH baseline b0 = %.4f (median winner-match over random "
-                    "pairs), %s\n", g_pmh_baseline,
+                    "pairs), %s\n", double(g_pmh_baseline_matches) / g_pmh_m,
                     correct ? "similarities rescaled to (s-b0)/(1-b0)" : "using raw match fractions");
   }
 
@@ -2445,7 +2425,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
     }
 
     promote_singleton_bins(cls, 1);
-    const rb_marker::Pmh pmh{pooled_pmh, g_pmh_baseline};
+    const rb_marker::Pmh pmh{pooled_pmh, g_pmh_baseline_matches};
     if (!use_ranks && (seqs.size() != nobs || small_seqs.size() != nobs1))
       throw std::runtime_error("missing contig sequences for pooled sketches");
     auto labels = marker.refine(rb_take_fisher_bins(cls), seed, use_ranks ? nullptr : &pmh);

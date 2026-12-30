@@ -77,8 +77,19 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    depths. Conservative distance bounds skip unnecessary comparisons.
    Pairs near the cutoff use the original double-precision calculation.
    The scan order preserves contig IDs and PMH tie breaks.
-3. **Mutual PMH neighbours.** Rank eligible neighbours by background-corrected
-   PMH similarity. Keep pairs with positive similarity and reciprocal top-N
+3. **Mutual PMH neighbours.** Let $h$ count matching nonempty registers
+   out of $k$ and let $h_0$ be the upper median match count for random
+   pairs of large contigs. Graph construction, merging and recruitment
+   share this integer baseline. For $h_0<k$, the corrected PMH similarity is
+
+   $$p=\mathrm{clip}\left(\frac{h-h_0}{k-h_0},0,1-10^{-6}\right).$$
+
+   Subtracting the counts before division gives exactly zero at $h=h_0$.
+   If $h_0=k$, use the raw fraction $h/k$ with the same upper cap.
+   Edge weights use the double-precision similarity. Neighbour heaps and
+   refinement rankings round that similarity directly to single precision.
+
+   Rank eligible neighbours by $p$. Keep pairs with $p>0$ and reciprocal top-N
    membership (`--max-edges`, default 200). Even a constant profile can occupy
    a slot at this step. Pairs rejected at the next step leave the list shorter,
    so moving relative depth screening before ranking can change the graph.
@@ -115,13 +126,6 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    \end{cases}$$
 
    With one or two samples, PMH scales only the margin above the cutoff.
-   Here $p$ is the fraction of matching nonempty PMH registers corrected
-   for the median random-pair background $b_0$ on large contigs.
-   For $b_0<1$, use $p=\mathrm{clip}((\mathrm{matches}/k-b_0)/(1-b_0),0,1-10^{-6})$
-   with $k$ registers. At $b_0=1$ the correction has a zero denominator,
-   so graph construction, merging and recruitment all use the raw match
-   fraction capped at $1-10^{-6}$. Compute this support in double precision.
-   The single-precision values in the neighbour heaps can round differently.
    Optional GFA links keep their fixed weight.
 
    The fixed cutoff $\tau$ is the neutral point at which two equal-weight

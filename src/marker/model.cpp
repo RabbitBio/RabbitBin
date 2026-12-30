@@ -48,12 +48,7 @@ struct Ranking {
     const auto &y = rows[j];
     static const auto count = rb_winners::counter(false);
     const auto matches = count(x.blocks.data(), y.blocks.data(), x.blocks.size());
-    const double b = pmh->baseline;
-    const double raw = double(matches) / x.width;
-    const double p = rabbit_pmh::clip_similarity(
-        rabbit_pmh::can_correct(b) ? (raw - b) / (1. - b) : raw);
-    // Preserve the float dissimilarity rounding used to rank close ties.
-    return 1.f - float(1. - p);
+    return float(rabbit_pmh::corrected_similarity(matches, x.width, pmh->baseline_matches));
   }
 
   float score(float p, float distance) const {

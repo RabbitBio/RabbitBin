@@ -59,7 +59,7 @@ struct Pmh {
   };
 
   Signature (*build)(const std::vector<size_t> &members);
-  double baseline;
+  size_t baseline_matches;
 };
 
 struct DepthFeatures;

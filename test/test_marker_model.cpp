@@ -172,7 +172,7 @@ static void check_split_to_recruitment() {
     for (auto i : group)
       if (i % 2 != mode) return Pmh::Signature{0};
     return Pmh::Signature{uint8_t(mode + 1)};
-  }, 0.};
+  }, 0};
   std::vector<MarkerSet> marks(9);
   marks[0].set(7);
   marks[8].set(7);
