@@ -137,25 +137,28 @@ Bin summarize(const DepthFeatures &m, const vector<size_t> &members, const vecto
 }
 
 vector<float> dispersion_weights(const DepthFeatures &m, const FisherBins &members,
-                                 const vector<Bin> &bins) {
-  // Singletons cannot estimate within-bin dispersion. Each other
-  // Fisher bin contributes once, using its own n-1 divisor.
-  // Every varying coordinate thus has mean normalized dispersion one.
-  vector<double> scatter(m.d), residual(m.d);
-  size_t count = 0;
-  for (size_t b = 0; b < bins.size(); ++b) {
+                                 const vector<Bin> &bins, int threads) {
+  // Each non-singleton contributes one variance with its own n-1 divisor.
+  // Compute them independently, then reduce in Fisher order to keep rounding.
+  vector<size_t> parents;
+  for (size_t b = 0; b < members.size(); ++b)
+    if (members[b].size() > 1) parents.push_back(b);
+  const size_t count = parents.size();
+  vector<double> scatter(m.d), residual(count * m.d);
+  rb_tasks::dynamic(count, threads, [&](size_t t) {
+    const size_t b = parents[t];
     const auto &group = members[b];
-    if (group.size() < 2) continue;
-    ++count;
-    fill(residual.begin(), residual.end(), 0.);
+    auto *sum = residual.data() + t * m.d;
     for (size_t i : group) {
       for (int j = 0; j < m.d; ++j) {
         const double delta = double(m.row(i)[j]) - bins[b].mean[j];
-        residual[j] += delta * delta;
+        sum[j] += delta * delta;
       }
     }
-    for (int j = 0; j < m.d; ++j) scatter[j] += residual[j] / (group.size() - 1);
-  }
+    for (int j = 0; j < m.d; ++j) sum[j] /= group.size() - 1;
+  });
+  for (size_t t = 0; t < count; ++t)
+    for (int j = 0; j < m.d; ++j) scatter[j] += residual[t * m.d + j];
   // Store 1/(2v) once. Keep the historical fallback for zero scatter.
   vector<float> weights(m.d);
   for (int j = 0; j < m.d; ++j) {
@@ -185,8 +188,14 @@ void split_groups(const DepthFeatures &m, FisherBins &groups, vector<Bin> &bins,
   vector<double> scale(weights.size());
   for (size_t j = 0; j < weights.size(); ++j) scale[j] = sqrt(double(weights[j]));
 
+  // Schedule larger parents first, but flatten children in Fisher order.
+  vector<size_t> order(trials.size());
+  iota(order.begin(), order.end(), 0);
+  sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return groups[trials[a].parent].size() > groups[trials[b].parent].size();
+  });
   rb_tasks::dynamic(trials.size(), threads, [&](size_t i) {
-    auto &trial = trials[i];
+    auto &trial = trials[order[i]];
     // A split would reassign the whole parent. Keep the original parent
     // intact if a point lacks either of the two sources of evidence.
     const auto &members = groups[trial.parent];
@@ -223,6 +232,9 @@ void split_groups(const DepthFeatures &m, FisherBins &groups, vector<Bin> &bins,
   bins = std::move(centres);
 }
 
+// A search can request one view, the joint metric or all three scores.
+enum class Measure { joint, absolute, relative, all };
+
 // A block holds one centre per mask bit. Traverse coordinates in their
 // original order and vectorize across centres, never across the reduction.
 class DepthBlocks {
@@ -245,20 +257,20 @@ public:
   }
 
   // Return complete distances in input order, retaining ties at the boundary.
-  template<bool views = false, class Visit>
+  template<Measure mode = Measure::joint, class Visit>
   void visit(const float *x, int start, float limit, Visit candidate,
              float best_absolute = numeric_limits<float>::infinity(),
              float best_relative = numeric_limits<float>::infinity()) const {
     if (!eligible[start / width]) return;
     const auto *block = columns.data() + size_t(start / width) * d;
     Column sum, absolute, relative;
-    uint32_t mask = distances<views>(block, x, limit, best_absolute, best_relative,
-                                     sum, absolute, relative);
+    uint32_t mask = distances<mode>(block, x, limit, best_absolute, best_relative,
+                                    sum, absolute, relative);
     mask &= eligible[start / width];
     while (mask) {
       const int b = __builtin_ctz(mask);
       if (start + b < count) {
-        if constexpr (views) candidate(start + b, sum[b], absolute[b], relative[b]);
+        if constexpr (mode == Measure::all) candidate(start + b, sum[b], absolute[b], relative[b]);
         else candidate(start + b, sum[b]);
       }
       mask &= mask - 1;
@@ -269,20 +281,19 @@ private:
   struct alignas(64) Column : array<float, width> {};
 
 #if defined(RB_GRAPH_DISPATCH) || defined(__AVX512F__)
-  // Each lane owns one centre. Interleave four independent accumulators
-  // so additions for different blocks do not wait on one another.
-  template<bool views>
+  // Interleave independent sums while keeping the sample order of each one.
+  template<Measure mode>
 #ifdef RB_GRAPH_DISPATCH
   __attribute__((target("avx512f")))
 #endif
-  uint32_t distances512(const Column *block, const float *x, float limit,
-                        float best_absolute, float best_relative,
-                        Column &sum, Column &absolute, Column &relative) const {
-    static_assert(width == 32);
+  void accumulate512(const Column *block, const float *x, int begin, int end,
+                     __m512 (&part)[Layout::blocks][2]) const {
     const int samples = d / Layout::blocks;
-    __m512 part[Layout::blocks][2]{};
-    for (int j = 0; j < samples; ++j) {
-      for (int k = 0; k < Layout::blocks; ++k) {
+    constexpr bool single = mode == Measure::absolute || mode == Measure::relative;
+    constexpr int first = mode == Measure::relative ? Layout::all_share : Layout::all_root;
+    constexpr int stride = single ? 2 : 1;
+    for (int j = begin; j < end; ++j) {
+      for (int k = first; k < Layout::blocks; k += stride) {
         const int i = k * samples + j;
         const auto query = _mm512_set1_ps(x[i]);
         const auto weight = _mm512_set1_ps(weights[i]);
@@ -293,14 +304,43 @@ private:
         }
       }
     }
+  }
+
+  template<Measure mode>
+#ifdef RB_GRAPH_DISPATCH
+  __attribute__((target("avx512f")))
+#endif
+  uint32_t distances512(const Column *block, const float *x, float limit,
+                        float best_absolute, float best_relative,
+                        Column &sum, Column &absolute, Column &relative) const {
+    static_assert(width == 32);
+    const int samples = d / Layout::blocks;
+    constexpr bool single = mode == Measure::absolute || mode == Measure::relative;
+    const auto divisor = _mm512_set1_ps(single ? d / 2 : d);
+    __m512 part[Layout::blocks][2]{};
+    // All contributions are nonnegative. A whole block can be skipped
+    // only if every partial distance already strictly exceeds the limit.
+    const int stop = mode == Measure::all ? 0 : samples / 3;
+    if (stop) {
+      accumulate512<mode>(block, x, 0, stop, part);
+      __mmask16 possible = 0;
+      for (int r = 0; r < 2; ++r) {
+        const auto roots = _mm512_add_ps(part[Layout::all_root][r], part[Layout::mapq_root][r]);
+        const auto shares = _mm512_add_ps(part[Layout::all_share][r], part[Layout::mapq_share][r]);
+        const auto lower = _mm512_div_ps(_mm512_add_ps(roots, shares), divisor);
+        possible |= _mm512_cmple_ps_mask(lower, _mm512_set1_ps(limit));
+      }
+      if (!possible) return 0;
+    }
+    accumulate512<mode>(block, x, stop, samples, part);
     uint32_t mask = 0;
     for (int r = 0; r < 2; ++r) {
       const auto roots = _mm512_add_ps(part[Layout::all_root][r], part[Layout::mapq_root][r]);
       const auto shares = _mm512_add_ps(part[Layout::all_share][r], part[Layout::mapq_share][r]);
-      const auto joint = _mm512_div_ps(_mm512_add_ps(roots, shares), _mm512_set1_ps(d));
-      auto keep = _mm512_cmple_ps_mask(joint, _mm512_set1_ps(limit));
-      _mm512_store_ps(sum.data() + 16 * r, joint);
-      if constexpr (views) {
+      const auto distance = _mm512_div_ps(_mm512_add_ps(roots, shares), divisor);
+      auto keep = _mm512_cmple_ps_mask(distance, _mm512_set1_ps(limit));
+      _mm512_store_ps(sum.data() + 16 * r, distance);
+      if constexpr (mode == Measure::all) {
         const auto a = _mm512_div_ps(roots, _mm512_set1_ps(d / 2));
         const auto q = _mm512_div_ps(shares, _mm512_set1_ps(d / 2));
         keep &= _mm512_cmple_ps_mask(a, _mm512_set1_ps(best_absolute)) |
@@ -314,7 +354,7 @@ private:
   }
 #endif
 
-  template<bool views>
+  template<Measure mode>
   uint32_t distances(const Column *block, const float *x, float limit,
                      float best_absolute, float best_relative,
                      Column &sum, Column &absolute, Column &relative) const {
@@ -322,11 +362,14 @@ private:
 #ifdef RB_GRAPH_DISPATCH
     if (__builtin_cpu_supports("avx512f"))
 #endif
-      return distances512<views>(block, x, limit, best_absolute, best_relative, sum, absolute, relative);
+      return distances512<mode>(block, x, limit, best_absolute, best_relative, sum, absolute, relative);
 #endif
     const int samples = d / Layout::blocks;
+    constexpr bool single = mode == Measure::absolute || mode == Measure::relative;
+    constexpr int first = mode == Measure::relative ? Layout::all_share : Layout::all_root;
+    constexpr int stride = single ? 2 : 1;
     Column part[Layout::blocks]{};
-    for (int k = 0; k < Layout::blocks; ++k) {
+    for (int k = first; k < Layout::blocks; k += stride) {
       for (int j = k * samples; j < (k + 1) * samples; ++j) {
 #pragma omp simd
         for (int b = 0; b < width; ++b)
@@ -338,9 +381,9 @@ private:
     for (int b = 0; b < width; ++b) {
       const float roots = part[Layout::all_root][b] + part[Layout::mapq_root][b];
       const float shares = part[Layout::all_share][b] + part[Layout::mapq_share][b];
-      sum[b] = (roots + shares) / d;
+      sum[b] = (roots + shares) / (single ? d / 2 : d);
       bool keep = sum[b] <= limit;
-      if constexpr (views) {
+      if constexpr (mode == Measure::all) {
         absolute[b] = roots / (d / 2);
         relative[b] = shares / (d / 2);
         // Retain ties in either view.
@@ -374,9 +417,36 @@ void order_edges(Edge *begin, Edge *end, int workers) {
 #pragma omp taskwait
 }
 
-// Partition the full sort by monotone score ranges. These are work
-// buffers, not thresholds: every edge retains its exact score and IDs.
-using EdgeRange = vector<vector<Edge>>;
+// Within a batch the high bits of the endpoint pair are shared, so each
+// candidate needs just one float and a 32-bit offset. Reserve full batches
+// only for dense runs. The encoded pair and score are both lossless.
+struct EdgeBuffer {
+  struct Item { float score; uint32_t offset; };
+  struct Batch { uint64_t prefix; vector<Item> items; };
+  vector<Batch> batches;
+
+  static int id_bits(int n) {
+    return numeric_limits<unsigned>::digits - __builtin_clz(unsigned(max(1, n - 1)));
+  }
+
+  void add(float score, int i, int j, int bits) {
+    constexpr size_t capacity = 1024;
+    const uint64_t pair = (uint64_t(i) << bits) | uint32_t(j);
+    const uint64_t prefix = pair & ~uint64_t(UINT32_MAX);
+    if (batches.empty() || batches.back().prefix != prefix) {
+      batches.push_back({prefix, {}});
+    } else if (batches.back().items.size() == capacity) {
+      batches.push_back({prefix, {}});
+      batches.back().items.reserve(capacity);
+    }
+    batches.back().items.push_back({score, uint32_t(pair)});
+  }
+};
+
+// Monotone score ranges can be processed in sequence without changing
+// the order of the full (score, left ID, right ID) sort.
+using EdgeRange = vector<EdgeBuffer>;
+
 vector<EdgeRange> merge_candidates(const vector<Bin> &bins, const vector<float> &weights,
                                    int threads, const Ranking &ranking) {
   const int n = bins.size();
@@ -384,6 +454,7 @@ vector<EdgeRange> merge_candidates(const vector<Bin> &bins, const vector<float> 
   DepthBlocks index(n, weights);
   for (int i = 0; i < n; ++i) index.set(i, bins[i].mean.data());
 
+  const int bits = EdgeBuffer::id_bits(n);
   const int blocks = (n + width - 1) / width;
   const int ranges = min(64, blocks);
   const int workers = omp_in_parallel() ? omp_get_num_threads() : threads;
@@ -401,7 +472,7 @@ vector<EdgeRange> merge_candidates(const vector<Bin> &bins, const vector<float> 
           if (!(score > ranking.minimum_score())) return;
           const float key = ranking.pmh ? 1.f - score : -score;
           const int range = min(ranges - 1, int(key * ranges));
-          edges[range][worker].emplace_back(-score, i, j);
+          edges[range][worker].add(-score, i, j, bits);
         });
       }
     }
@@ -414,20 +485,28 @@ vector<EdgeRange> merge_candidates(const vector<Bin> &bins, const vector<float> 
 // depth validity can change, so check them only at the actual join.
 vector<Edge> ordered_candidates(EdgeRange &rows, const vector<Bin> &bins,
                                 Labels &parent, int threads) {
-  if (all_of(rows.begin(), rows.end(), [](const auto &row) { return row.empty(); })) return {};
+  if (all_of(rows.begin(), rows.end(), [](const auto &row) { return row.batches.empty(); }))
+    return {};
   for (int i = 0; i < int(parent.size()); ++i) parent[i] = root_of(parent, i);
+  const int bits = EdgeBuffer::id_bits(bins.size());
+  const uint32_t mask = (1u << bits) - 1;
+  vector<vector<Edge>> keep(rows.size());
   rb_tasks::each(rows.size(), threads, [&](size_t r) {
-    auto &row = rows[r];
-    row.erase(remove_if(row.begin(), row.end(), [&](const Edge &edge) {
-      const int a = parent[get<1>(edge)], b = parent[get<2>(edge)];
-      return a == b || !markers_disjoint(bins[a].markers, bins[b].markers);
-    }), row.end());
+    for (const auto &batch : rows[r].batches) {
+      for (const auto &[score, offset] : batch.items) {
+        const int i = int((batch.prefix | offset) >> bits), j = int(offset & mask);
+        const int a = parent[i], b = parent[j];
+        if (a != b && markers_disjoint(bins[a].markers, bins[b].markers))
+          keep[r].emplace_back(score, i, j);
+      }
+    }
+    rows[r].batches.clear();
   });
   size_t count = 0;
-  for (const auto &row : rows) count += row.size();
+  for (const auto &row : keep) count += row.size();
   vector<Edge> edges;
   edges.reserve(count);
-  for (const auto &row : rows) edges.insert(edges.end(), row.begin(), row.end());
+  for (const auto &row : keep) edges.insert(edges.end(), row.begin(), row.end());
   rows.clear();
   if (!edges.empty())
     rb_tasks::run(threads, [&] { order_edges(edges.data(), edges.data() + edges.size(), threads); });
@@ -483,11 +562,58 @@ struct UniqueBest {
 bool can_agree_on_depth(const DepthBlocks &centres, const float *x) {
   bool possible = false;
   for (int k = 0; k < centres.size() && !possible; k += DepthBlocks::width) {
-    centres.visit<true>(x, k, numeric_limits<float>::infinity(), [&](int, float, float a, float q) {
+    centres.visit<Measure::all>(x, k, numeric_limits<float>::infinity(), [&](int, float, float a, float q) {
       possible |= a < max_distance && q < max_distance;
     }, max_distance, max_distance);
   }
   return possible;
+}
+
+// A unique winner in the first view is the only possible shared winner.
+// The other view can stop at the first tie or better competitor.
+int depth_choice(const DepthBlocks &centres, const float *x, float &distance) {
+  constexpr float infinity = numeric_limits<float>::infinity();
+  constexpr int width = DepthBlocks::width;
+  UniqueBest first{-infinity};
+  for (int k = 0; k < centres.size(); k += width)
+    centres.visit<Measure::absolute>(x, k, -first.best, [&](int b, float d) { first.add(b, -d); });
+  if (first.id < 0) return -1;
+  const int block = first.id / width * width;
+  UniqueBest second{-infinity};
+  centres.visit<Measure::all>(x, block, infinity, [&](int b, float joint, float, float q) {
+    if (b == first.id) distance = joint;
+    second.add(b, -q);
+  });
+  if (second.id != first.id || !(distance <= max_distance)) return -1;
+  for (int k = 0; k < centres.size(); k += width) {
+    if (k == block) continue;
+    centres.visit<Measure::relative>(x, k, -second.best, [&](int b, float d) { second.add(b, -d); });
+    if (second.id != first.id) return -1;
+  }
+  return first.id;
+}
+
+int pmh_choice(const DepthBlocks &centres, const float *x, size_t i, const Ranking &ranking,
+               float &distance, float &winner_similarity) {
+  constexpr float infinity = numeric_limits<float>::infinity();
+  if (!can_agree_on_depth(centres, x)) return -1;
+  UniqueBest absolute{ranking.minimum_score()}, relative{ranking.minimum_score()};
+  Pmh::Signature query;
+  // A core outside the joint radius can still win or tie one view.
+  // Skip PMH only if neither view can give a positive score.
+  for (int k = 0; k < centres.size(); k += DepthBlocks::width) {
+    centres.visit<Measure::all>(x, k, infinity, [&](int b, float joint, float a, float q) {
+      if (!query.width) query = ranking.pmh->build({i});
+      const float p = ranking.similarity(query, b);
+      absolute.add(b, ranking.score(p, a));
+      relative.add(b, ranking.score(p, q));
+      if (absolute.id == b) {
+        distance = joint;
+        winner_similarity = p;
+      }
+    }, max_distance, max_distance);
+  }
+  return absolute.id == relative.id ? absolute.id : -1;
 }
 
 void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres, int threads,
@@ -503,47 +629,24 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
     if (labels[i] >= 0) return;
     const auto *x = m.row(i);
     if (!depth_informative(x, m.d)) return;
-    if (ranking.pmh && !can_agree_on_depth(centres, x)) return;
-    UniqueBest absolute{ranking.minimum_score()}, relative{ranking.minimum_score()};
-    float distance = infinity;
-    float winner_similarity = 0.f;
-    Pmh::Signature query;
-    // A core outside the joint radius can still win or tie one view.
-    // Skip PMH only if neither view can give a positive score.
-    for (int k = 0; k < centres.size(); k += DepthBlocks::width) {
-      centres.visit<true>(x, k, infinity, [&](int b, float joint, float a, float q) {
-        if (ranking.pmh && !query.width) query = ranking.pmh->build({i});
-        const float p = ranking.pmh ? ranking.similarity(query, b) : 1.f;
-        absolute.add(b, ranking.score(p, a));
-        relative.add(b, ranking.score(p, q));
-        if (absolute.id == b) {
-          distance = joint;
-          winner_similarity = p;
-        }
-      }, ranking.pmh ? max_distance : -absolute.best,
-         ranking.pmh ? max_distance : -relative.best);
-    }
-    // Apply the joint radius and marker veto only to the selected target.
-    if (absolute.id >= 0 && absolute.id == relative.id &&
-        compatible(distance, marks[i], core_marks[absolute.id])) {
-      labels[i] = absolute.id;
+    float distance = infinity, winner_similarity = 0.f;
+    const int target = ranking.pmh ? pmh_choice(centres, x, i, ranking, distance, winner_similarity)
+                                   : depth_choice(centres, x, distance);
+    if (target >= 0 && compatible(distance, marks[i], core_marks[target])) {
+      labels[i] = target;
       if (marks[i].any()) {
         priority[i] = distance;
         if (ranking.pmh) support[i] = ranking.score(winner_similarity, distance);
       }
     }
   };
-  if (ranking.pmh) {
-    // Length-sorted input concentrates sketch builds among the short
-    // contigs. Hand out small batches to balance work without per-row dispatch.
-    constexpr size_t batch = 16;
-    rb_tasks::dynamic((labels.size() + batch - 1) / batch, threads, [&](size_t b) {
-      const size_t end = min(labels.size(), (b + 1) * batch);
-      for (size_t i = b * batch; i < end; ++i) choose(i);
-    });
-  } else {
-    rb_tasks::each(labels.size(), threads, choose);
-  }
+  // Assigned contigs and PMH work are unevenly distributed in length order.
+  // Schedule contiguous batches, with smaller ones for sketch comparisons.
+  const size_t batch = ranking.pmh ? 16 : 128;
+  rb_tasks::dynamic((labels.size() + batch - 1) / batch, threads, [&](size_t b) {
+    const size_t end = min(labels.size(), (b + 1) * batch);
+    for (size_t i = b * batch; i < end; ++i) choose(i);
+  });
 
   // Claim all groups together by joint support, then distance and contig ID.
   // With depth alone, descending support is already ascending distance.
@@ -579,7 +682,7 @@ Labels refine_partition(const DepthFeatures &m, FisherBins groups, size_t minimu
   rb_tasks::dynamic(groups.size(), threads, [&](size_t b) {
     bins[b] = summarize(m, groups[b], marks);
   });
-  const auto weights = dispersion_weights(m, groups, bins);
+  const auto weights = dispersion_weights(m, groups, bins, threads);
   split_groups(m, groups, bins, marks, weights, minimum, threads, seed);
   rb_tasks::each(groups.size(), threads, [&](size_t b) {
     for (size_t i : groups[b]) labels[i] = int32_t(b);

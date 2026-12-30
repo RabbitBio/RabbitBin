@@ -45,11 +45,11 @@ void batch_reference() {
             expect(d == rb_marker::depth_distance(x.data(), y[j].data(), weights), "radius");
             good.push_back(j);
           });
-          table.visit<true>(x.data(), k, numeric_limits<float>::infinity(),
-                            [&](int j, float d, float a, float b) {
-                              expect(array<float, 3>{d, a, b} == reference(j), "joint and views");
-                              all.push_back(j);
-                            });
+          table.visit<Measure::all>(x.data(), k, numeric_limits<float>::infinity(),
+                                    [&](int j, float d, float a, float b) {
+                                      expect(array<float, 3>{d, a, b} == reference(j), "joint and views");
+                                      all.push_back(j);
+                                    });
         }
         vector<int> seen;
         for (int i = 0; i < n; ++i)
@@ -58,6 +58,18 @@ void batch_reference() {
             seen.push_back(i);
           }
         expect(good == want && all == seen, "mask, tail or traversal");
+        UniqueBest absolute{-numeric_limits<float>::infinity()}, relative = absolute;
+        for (int j : seen) {
+          const auto d = reference(j);
+          absolute.add(j, -d[1]);
+          relative.add(j, -d[2]);
+        }
+        const int target = absolute.id;
+        const bool accept = target >= 0 && target == relative.id && reference(target)[0] <= 1.f;
+        float distance = numeric_limits<float>::infinity();
+        expect(depth_choice(table, x.data(), distance) == (accept ? target : -1) &&
+                   (!accept || distance == reference(target)[0]),
+               "short-circuit vote differs from exhaustive search");
         vector<int> bounded, expected;
         // A tie or improvement in either view must still be visited.
         for (int j : seen) {
@@ -65,8 +77,8 @@ void batch_reference() {
           if (scores[1] <= 0.5f || scores[2] <= 1.f) expected.push_back(j);
         }
         for (int k = 0; k < n; k += DepthBlocks::width)
-          table.visit<true>(x.data(), k, numeric_limits<float>::infinity(),
-                            [&](int j, float, float, float) { bounded.push_back(j); }, 0.5f, 1.f);
+          table.visit<Measure::all>(x.data(), k, numeric_limits<float>::infinity(),
+                                    [&](int j, float, float, float) { bounded.push_back(j); }, 0.5f, 1.f);
         expect(bounded == expected, "view bounds removed a competitor");
       }
     }
@@ -127,8 +139,8 @@ void check_dispersion() {
   const FisherBins groups{{0, 1}, {2, 3, 4}};
   vector<Bin> bins;
   for (const auto &group : groups) bins.push_back(summarize(q, group, marks));
-  const auto weights = dispersion_weights(q, groups, bins);
-  expect(weights == vector<float>(4, .5f),
+  const auto weights = dispersion_weights(q, groups, bins, 4);
+  expect(weights == vector<float>(4, .5f) && weights == dispersion_weights(q, groups, bins, 1),
          "dispersion estimate");
   const auto singleton = summarize(q, {2}, marks);
   expect(bins[0].bp == 5000 && singleton.bp == 2500 && singleton.mean == vector<float>(4, 10.f) &&
@@ -179,7 +191,8 @@ void check_depth_split() {
     auto groups = original;
     vector<Bin> bins;
     for (const auto &g : groups) bins.push_back(summarize(m, g, marks));
-    split_groups(m, groups, bins, marks, dispersion_weights(m, groups, bins), 200000, workers, 42);
+    split_groups(m, groups, bins, marks, dispersion_weights(m, groups, bins, workers),
+                 200000, workers, 42);
     expect(groups.size() == 6 && bins.size() == 6 && groups[0] == original[0] &&
            groups[1] == original[1] && groups[4] == original[3] && groups[5] == original[4],
            "split gate, homogeneous parent or traversal order");
@@ -315,6 +328,25 @@ void verify_pmh_blocks() {
 
 // Compare the actual union sequence with a single global sort. Many
 // equal scores and conflicting roots exercise both kinds of permanent veto.
+void check_edge_batches() {
+  // Cross the 32-bit pair boundary and multiple batches with tied scores.
+  const int n = 65537;
+  vector<Bin> bins(n);
+  Labels parent(n);
+  iota(parent.begin(), parent.end(), 0);
+  EdgeRange rows(2);
+  vector<Edge> expected;
+  for (int i : {0, 32767, 32768, 65535, 1}) {
+    for (int j = i + 1; j <= min(n - 1, i + 2081); ++j) {
+      const float key = (j % 5) * .125f;
+      rows[i % 2].add(key, i, j, EdgeBuffer::id_bits(n));
+      expected.emplace_back(key, i, j);
+    }
+  }
+  sort(expected.begin(), expected.end());
+  expect(ordered_candidates(rows, bins, parent, 4) == expected, "lossless merge pair storage");
+}
+
 void check_merge_order() {
   const Pmh composition{nullptr, .125};
   const int count = 259;
@@ -466,6 +498,13 @@ void cross_block_tie() {
   Labels assigned(3, -1);
   recruit(query, assigned, cores, 4, vector<MarkerSet>(3), vector<MarkerSet>(n));
   expect(assigned == Labels{-1, 0, n - 1}, "cross-block tie or partial block");
+  // Absolute winner in the last block, relative tie in an earlier one.
+  const float other[] = {1, 3, 1, 3};
+  DepthBlocks tied(n, weights);
+  tied.set(0, other);
+  tied.set(n - 1, last);
+  float distance = numeric_limits<float>::infinity();
+  expect(depth_choice(tied, last, distance) == -1, "earlier block tied the second vote");
 }
 } // namespace
 
@@ -475,6 +514,7 @@ int main() {
   ranking_boundaries();
   verify_pmh_ranking();
   verify_pmh_blocks();
+  check_edge_batches();
   check_merge_order();
   exclusive_recruitment();
   check_dispersion();
