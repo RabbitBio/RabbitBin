@@ -8,6 +8,12 @@
 
 namespace rb_coverage {
 
+// Each transformed row has four consecutive blocks, one value per sample.
+// The graph reuses the two unnormalized roots for its absolute similarity.
+struct DepthLayout {
+  enum { all_root, all_share, mapq_root, mapq_share, blocks };
+};
+
 // Neutral point of two equal-weight Fisher supports.
 inline constexpr double cutoff = 0.7153318629591614;
 

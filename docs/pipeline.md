@@ -163,9 +163,16 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
 
 ### A shared distance for refinement
 
-Use $\sqrt{A}$ for all-read depth. The second channel is raw $U$ for
-one or two samples and $\tilde U$ for three or more. Graph ranks and
-column normalization are used only during graph construction.
+For each depth channel $Z\in\{A,U\}$ and every sample count, use the
+square roots of depth and of its share across samples.
+
+$$q_{it}^Z=\frac{Z_{it}}{\sum_s Z_{is}},\qquad
+x_i=(\sqrt{A_i},\sqrt{q_i^A},\sqrt{U_i},\sqrt{q_i^U}).$$
+
+A zero total gives a zero share vector. New assignments require positive
+total depth in each channel. The graph's rank transform and column
+normalization are confined to graph construction.
+
 For cluster $B$, contig lengths $L_i$ and
 coordinate $j$ in either channel, form the length-weighted centre
 
@@ -179,29 +186,30 @@ $$v_j = \frac{1}{|\mathcal F|}\sum_{B\in\mathcal F}
 \frac{\sum_{i\in B}(x_{ij}-\mu_{Bj})^2}{|B|-1}.$$
 
 Use $10^{-8}$ for a zero estimate or when there are no multi-member clusters.
-For $m$ samples, define a distance for each channel $c$ and a joint distance
+For $m$ samples, the absolute view contains the $2m$ depth roots from
+both channels. The relative view contains the $2m$ share roots. For
+either view $V$, and for the joint distance, use
 
-$$D_c(x,y)=\frac{1}{m}\sum_{j\in c}\frac{(x_j-y_j)^2}{2v_j},
-\qquad D(x,y)=\frac{D_A(x,y)+D_U(x,y)}{2}.$$
+$$D_V^2(x,y)=\frac{1}{2m}\sum_{j\in V}\frac{(x_j-y_j)^2}{2v_j},
+\qquad D^2(x,y)=\frac{D_{\mathrm{abs}}^2(x,y)+D_{\mathrm{rel}}^2(x,y)}{2}.$$
 
-The implementation stores $1/(2v_j)$ and accumulates the joint sum in
-coordinate order over all $2m$ terms. The graph cutoff $\tau$ applies
-during graph construction. Refinement uses an inclusive unit radius.
+The implementation stores $1/(2v_j)$ and sums each block in sample order.
+It compares squared distances to the inclusive unit radius. The Fisher
+cutoff $\tau$ applies only to the graph.
 
 ### One depth-based split per eligible Fisher cluster
 
-Consider each Fisher cluster with $n\ge 3$ contigs and a total length
-of at least `--min-bin-size` (default 200,000 bp). Scale the same
-two depth channels using the fixed Fisher dispersions,
-$z_{ij}=x_{ij}/\sqrt{2v_j}$. The joint distance is then
-$D(i,k)=\|z_i-z_k\|_2^2/(2m)$. K-means and its silhouette use these
-coordinates. K-means minimizes squared Euclidean distances, while the
-silhouette uses Euclidean distances $\sqrt{2mD(i,k)}$. The common factor
-cancels in the silhouette ratio. Merging and recruitment evaluate $D$
-using the stored weights. They check MAPQ variation before rescaling.
+Consider a Fisher cluster with $n\ge 3$ contigs and a total length of
+at least `--min-bin-size` (default 200,000 bp). Keep it intact if any
+member lacks signal in either channel. Scale the four blocks using the
+fixed Fisher dispersions, $z_{ij}=x_{ij}/\sqrt{2v_j}$. The joint distance
+satisfies $D^2(i,k)=\|z_i-z_k\|_2^2/(4m)$. K-means uses length-weighted
+centres and inertia. The silhouette uses Euclidean distances in the same
+space, where the common factor $\sqrt{4m}$ cancels in the ratio.
+
 For each $k=2,\ldots,\min(6,n-1)$, run K-means++ with ten starts and up
 to 200 Lloyd iterations per start. Keep the first fit with the smallest
-within-cluster sum of squared distances.
+length-weighted within-cluster sum of squared distances.
 
 For each $k$, score the retained fit by mean Euclidean silhouette on up to
 600 randomly sampled members. A singleton contributes zero. Skip samples containing only one
@@ -234,27 +242,25 @@ For a refinement distance $d$, rank by decreasing support
 
 $$S(P,d)=P(1-d).$$
 
-Merging ranks pairs within the joint radius. Recruitment ranks all
-observed cores before testing the radius, using each channel's distance
-separately when both channels are observed.
+Merging ranks pairs within the joint radius. Recruitment ranks eligible
+cores separately by absolute and relative distance before applying the
+joint radius to the selected core.
 
 | Samples | Refinement ranking key (higher wins) | Score requirement |
 |---|---|---|
 | One or two | $p(1-d)$ | Strictly positive |
-| Three or more | $-d$ | No per-channel cutoff |
+| Three or more | $-d^2$ | No per-view cutoff |
 
-Empty registers never match. A nonpositive ranking score $S(P,d)$ cannot
-win in the PMH path. For depth alone the implementation drops the constant
-one from $1-d$ to avoid rounding distinct distances to a tie. In both modes, the
-final joint radius and marker veto still apply. The graph and refinement
-use different depth scales.
+Empty registers never match. For depth alone, ranking by squared distance
+preserves the ordering and avoids rounding distinct distances to a tie
+when subtracting from one.
 
 ### Marker-constrained merging
 
 The global merge includes unsplit clusters, split children and isolated large contigs.
 A join requires distinct roots within $D\le 1$ and
-disjoint marker sets. With at least three samples, each current centre
-must also have a nonconstant MAPQ channel. A successful join updates the
+disjoint marker sets. Each current centre must have signal in both
+channels. A successful join updates the
 length-weighted centre and unions the marker sets. Recheck the current
 roots before each join, since earlier joins can change either condition.
 
@@ -271,22 +277,17 @@ groups. The ordered merge still checks the current centres at each join.
 
 ### Marker-constrained recruitment
 
-Freeze all cores reaching the minimum output length (default 200,000 bp),
-including those with constant MAPQ. Short contigs and members of smaller
-components enter one parallel recruitment pass. Queries with no depth
-are ineligible. For three or more samples, queries with constant MAPQ
-are also ineligible.
+Freeze all cores reaching the minimum output length (default 200,000 bp).
+Short contigs and members of smaller components enter one parallel
+recruitment pass. Both query and core must have signal in both channels.
 
-1. Rank all observed cores. With one or two samples, the same core must
-   uniquely maximize both $S(p,D_A)$ and $S(p,D_U)$ with positive scores.
-   For a query without MAPQ signal, use the unique positive maximum of
-   $S(p,D)$ instead. With three or more samples, both channels must
-   select the same unique nearest core.
+1. Require the same unique winner for both views. With one or two samples,
+   both $S(p,D_{\mathrm{abs}})$ and $S(p,D_{\mathrm{rel}})$ must be positive.
+   With three or more samples, each view chooses the nearest core.
 2. Test only that target. Require $D\le 1$ and disjoint marker groups.
-   With three or more samples a core with constant MAPQ still competes
-   in the search but cannot accept a recruit.
 
-Even a core with $D>1$ can win or tie one channel and prevent agreement.
-Ties in the core search, channel disagreements and marker conflicts
-leave the query unassigned. Recruitment never retries a different target.
-Core centres stay fixed throughout the pass.
+Even a core with $D>1$ can win or tie one view and prevent agreement.
+Ties, disagreements and marker conflicts leave the query unassigned.
+Recruitment never retries a different target. Core centres stay fixed.
+Competing marker claims on a core are processed by decreasing joint
+support, then by increasing joint distance and contig ID.

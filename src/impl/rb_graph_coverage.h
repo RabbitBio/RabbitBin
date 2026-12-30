@@ -5,13 +5,17 @@
 
 namespace rb_coverage {
 
-// Only long contigs participate in graph normalization. Reuse the all-read
-// roots from refinement, but take MAPQ magnitudes from unscaled depths.
+// Graph normalization uses only long contigs. Raw rows have two channels,
+// while prepared rows contain both the root and the root share of each.
 class GraphCoverage {
   const float *raw, *features;
   int samples;
   std::vector<double> factors;
-  std::vector<float> mapq_roots, ranks;
+  std::vector<float> ranks;
+
+  const float *roots(size_t i, int block) const {
+    return features + (i * DepthLayout::blocks + block) * samples;
+  }
 
   double relative(size_t i, size_t j) const {
     const size_t x = i * 2 * samples, y = j * 2 * samples;
@@ -23,36 +27,54 @@ class GraphCoverage {
 
 public:
   GraphCoverage(const float *depth, const float *prepared, size_t n, int m)
-      : raw(depth), features(prepared), samples(m), factors(2 * m), mapq_roots(n * m) {
+      : raw(depth), features(prepared), samples(m), factors(2 * m) {
     if (!n) return;
-    for (size_t i = 0; i < n; ++i)
-      for (size_t j = 0; j < factors.size(); ++j)
-        factors[j] += raw[i * 2 * m + j];
+    double prior = 0.;
+    for (size_t i = 0; i < n; ++i) {
+      const float *row = raw + i * 2 * m;
+      for (size_t j = 0; j < factors.size(); ++j) factors[j] += row[j];
+      if (uses_ranks(m))
+        for (int j = m; j < 2 * m; ++j) prior += row[j];
+    }
     for (double &factor : factors) {
       const double mean = factor / n;
       factor = mean > 1e-12 ? std::sqrt(1. / mean) : 0.;
     }
-    if (uses_ranks(m)) ranks.resize(n * 2 * m);
-#pragma omp parallel for schedule(dynamic, 64)
-    for (size_t i = 0; i < n; ++i) {
-      const float *row = raw + i * 2 * m;
-      for (int j = 0; j < m; ++j) mapq_roots[i * m + j] = std::sqrt(row[m + j]);
-      if (uses_ranks(m)) {
+    if (!uses_ranks(m)) return;
+
+    // Keep the graph's stabilized MAPQ transform, including rounding before
+    // ranking. Using the unregularized shares here can change tied ranks.
+    prior /= n;
+    prior /= m;
+    ranks.resize(n * 2 * m);
+#pragma omp parallel
+    {
+      std::vector<float> stabilized(m);
+#pragma omp for schedule(dynamic, 64)
+      for (size_t i = 0; i < n; ++i) {
+        const float *row = raw + i * 2 * m;
+        const double total = std::accumulate(row + m, row + 2 * m, prior);
+        if (total > 0.) {
+#pragma omp simd
+          for (int j = 0; j < m; ++j) stabilized[j] = float(std::sqrt(row[m + j] / total));
+        } else {
+          std::fill(stabilized.begin(), stabilized.end(), 0.f);
+        }
         float *out = ranks.data() + i * 2 * m;
         project_ranks(row, out, m);
-        project_ranks(prepared + i * 2 * m + m, out + m, m);
+        project_ranks(stabilized.data(), out + m, m);
       }
     }
   }
 
   std::pair<double, double> normalized(size_t i, size_t j) const {
-    return {features[i * 2 * samples + j] * factors[j],
-            mapq_roots[i * samples + j] * factors[samples + j]};
+    return {roots(i, DepthLayout::all_root)[j] * factors[j],
+            roots(i, DepthLayout::mapq_root)[j] * factors[samples + j]};
   }
 
   double absolute(size_t i, size_t j) const {
-    return mean_absolute_similarity(features + i * 2 * samples, features + j * 2 * samples,
-                                    mapq_roots.data() + i * samples, mapq_roots.data() + j * samples,
+    return mean_absolute_similarity(roots(i, DepthLayout::all_root), roots(j, DepthLayout::all_root),
+                                    roots(i, DepthLayout::mapq_root), roots(j, DepthLayout::mapq_root),
                                     factors.data(), samples);
   }
 

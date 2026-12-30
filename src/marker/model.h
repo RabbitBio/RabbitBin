@@ -1,12 +1,13 @@
 #pragma once
 #include "pipeline.h"
+#include <boost/container/vector.hpp>
 
 namespace rb_marker {
 struct DepthFeatures {
   int d = 0;
   Names names;
   std::vector<uint64_t> lengths;
-  std::vector<float> x;
+  boost::container::vector<float> x;
   const float *row(size_t i) const { return x.data() + i * d; }
 };
 

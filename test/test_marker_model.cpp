@@ -8,6 +8,7 @@
 #include <future>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 
 using namespace rb_marker;
@@ -59,22 +60,32 @@ static void check_shared_workers() {
 
 static void check_depth() {
   rb_tasks::InputPool pool(2);
-  float large[] = {4, 9, 0, 4, 1, 0, 0, 0}, small[] = {0, 16, 1, 2};
-  Inputs input{{nullptr, nullptr, 2}, {2500, 3000, 1500}, large, small, 2};
-  const auto depth = prepare_depth(input, pool);
-  const std::vector<float> expected = {2, 3, 0, 4, 1, 0, 0, 0, 0, 4, 1, 2};
-  if (depth.d != 4 || depth.x != expected)
-    throw std::runtime_error("low-sample depth transform");
-
-  // Three samples use the long rows for the prior and damp the short row too.
-  float a[] = {4,9,0, 0,3,0}, b[] = {0,16,1, 1,2,0};
-  Inputs multi{{nullptr, nullptr, 1}, {2500,1500}, a, b, 3};
-  const auto profiles = prepare_depth(multi, pool);
-  if (profiles.x != std::vector<float>{2,3,0, 0,float(std::sqrt(.75)),0,
-                                       0,4,1, .5f,float(std::sqrt(.5)),0})
-    throw std::runtime_error("MAPQ proportions");
-  a[4] = 0;
-  if (prepare_depth(multi, pool).x[4] != 0) throw std::runtime_error("zero MAPQ total");
+  // Compare all four blocks against scalar roots, including short rows,
+  // identical channels, a zero denominator and partial SIMD vectors.
+  for (size_t samples : {1, 2, 3, 8, 17, 23, 100}) {
+    std::vector<float> raw(8 * samples);
+    for (size_t i = 0; i < raw.size(); ++i) raw[i] = float((i * 7 + 5) % 23) / 3;
+    std::copy_n(raw.data(), samples, raw.data() + samples);
+    std::fill_n(raw.data() + 3 * samples, samples, 0.f);
+    std::fill_n(raw.data() + 4 * samples, samples, 0.f);
+    Inputs input{{nullptr, nullptr, 2, 2}, {2500, 3000, 1500, 1000},
+                 raw.data(), raw.data() + 4 * samples, samples};
+    const auto depth = prepare_depth(input, pool);
+    if (size_t(depth.d) != 4 * samples || depth.x.size() != 4 * size_t(depth.d))
+      throw std::runtime_error("invalid feature dimensions");
+    for (size_t i = 0; i < 8; ++i) {
+      const auto *row = raw.data() + i * samples;
+      const double total = std::accumulate(row, row + samples, 0.);
+      const auto *out = depth.x.data() + 2 * i * samples;
+      for (size_t j = 0; j < samples; ++j) {
+        const float share = total ? float(std::sqrt(double(row[j]) / total)) : 0.f;
+        if (out[j] != std::sqrt(row[j]) || out[samples + j] != share)
+          throw std::runtime_error("depth or proportion root changed");
+      }
+    }
+  }
+  float large[] = {4, 9, 0, 4}, small[] = {0, 16, 1, 2};
+  Inputs input{{nullptr, nullptr, 1, 1}, {2500, 1500}, large, small, 2};
   for (float invalid : {-1.f, std::numeric_limits<float>::infinity(),
                         std::numeric_limits<float>::quiet_NaN()}) {
     small[2] = invalid;
@@ -90,15 +101,17 @@ static void check_cores_and_queries() {
   // Means (2,2), (4,4). Marker 9 keeps the two roots separate.
   // Equal-distance queries f and k compete for group 11. The lower row ID wins.
   const DepthFeatures depth{
-      2,
+      4,
       {lg, sm, 4, 9},
       {2500, 2500, 2500, 2500, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000},
-      {1, 1, 3, 3, 3, 3, 5, 5, 2, 2, 2, 2, 3, 2, 2, 4, 4, 4, 0, 0, 2, 2, 2, 0, 10, 10}};
+      {1,1,1,1, 3,3,3,3, 3,3,3,3, 5,5,5,5,
+       2,2,2,2, 2,2,2,2, 3,2,3,2, 2,4,2,4, 4,4,4,4,
+       0,0,0,0, 2,2,2,2, 2,2,0,0, 10,10,10,10}};
   const auto marks = marker_presence(depth.names, "a 9 7\nc 9\ne 7\nf 11\nk 11\n");
   for (int n : {1, 4}) {
     const auto ids = refine_partition(depth, {{0, 1}, {2, 3}}, 5000, n, marks, 42);
-    if (ids != Labels{0, 0, 1, 1, -1, 0, -1, -1, 1, -1, -1, 0, -1})
-      throw std::runtime_error("frozen cores, veto, tied or conflicting channel");
+    if (ids != Labels{0, 0, 1, 1, -1, 0, -1, -1, 1, -1, -1, -1, -1})
+      throw std::runtime_error("frozen cores, veto, tied or conflicting view");
     if (refine_partition(depth, {}, 5000, n, marks, 42) != Labels(13, -1) ||
         refine_partition(depth, {{0, 1}, {2, 3}}, 5001, n, marks, 42) != Labels(13, -1))
       throw std::runtime_error("empty core set");
@@ -123,11 +136,13 @@ static void check_cores_and_queries() {
 static void check_split_restarts() {
   // Exercise both the 600-member silhouette sample and parallel restarts.
   DepthFeatures m;
-  m.d = 2;
-  const std::vector<double> scale{.5, 3.};
+  m.d = 4;
+  m.lengths.assign(1026, 2500);
+  const std::vector<double> scale{.5, 3., .5, 3.};
   std::vector<size_t> members;
   for (size_t i = 0; i < 1026; ++i) {
-    m.x.insert(m.x.end(), {i % 2 ? 99.f : 2.f, 1.f});
+    const float x = i % 2 ? 99.f : 2.f;
+    m.x.insert(m.x.end(), {x, 1.f, x, 1.f});
     members.push_back(i);
   }
   const auto expected = split_by_depth(m, members, scale, 3, 42);
@@ -174,7 +189,7 @@ static void check_ordered_merges() {
   constexpr size_t n = 640;
   for (int samples : {1, 3, 17}) {
     DepthFeatures depth;
-    depth.d = samples * 2;
+    depth.d = samples * 4;
     std::vector<std::string> names;
     std::string hits;
     FisherBins groups(n);
@@ -183,9 +198,9 @@ static void check_ordered_merges() {
       if (i % 3) hits += names.back() + " " + std::to_string(i % 11) + "\n";
       groups[i].push_back(i);
       depth.lengths.push_back(2500 + i * 89 % 1500);
-      for (int j = 0; j < samples; ++j)
+      for (int j = 0; j < 2 * samples; ++j)
         depth.x.push_back(.01f * (30 + (47 * i + j * i) % 97));
-      for (int j = 0; j < samples; ++j)
+      for (int j = 0; j < 2 * samples; ++j)
         depth.x.push_back(1.f + j + .1f * ((i * j + 3 * i) % 15));
     }
     depth.names = {names.data(), nullptr, n};

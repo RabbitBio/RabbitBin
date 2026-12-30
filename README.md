@@ -21,8 +21,9 @@ splits eligible clusters when the best mean silhouette reaches 0.70.
 RabbitBin then merges compatible groups and recruits unassigned contigs
 into fixed cores. With one or two samples, PMH similarity also weights
 graph edges and ranks merge and recruitment candidates. With three or more
-samples, depth alone determines these weights and rankings. Both observed
-channels must agree on a unique target. Marker groups remain exclusive
+samples, depth alone determines these weights and rankings. For recruitment, absolute
+depth and relative share must agree on a unique target. Both use the
+two depth channels. Marker groups remain exclusive
 across contigs, including those recruited in the same pass.
 Binning works offline without Python or external `samtools`.
 

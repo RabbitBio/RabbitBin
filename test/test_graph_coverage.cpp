@@ -38,12 +38,21 @@ static void dual_ranks() {
   project(5, down, down, -1.);
 }
 
+// Independently construct the row layout consumed by the graph. Fill the
+// shares with sentinels so accidental use for graph magnitudes is visible.
+static std::vector<float> prepared_roots(const std::vector<float> &raw, int m) {
+  std::vector<float> prepared(raw.size() * 2, -1.f);
+  for (size_t i = 0; i < raw.size(); ++i)
+    prepared[(i / m) * 2 * m + i % m] = std::sqrt(raw[i]);
+  return prepared;
+}
+
 static void dual_magnitudes() {
   // The all-read roots agree. The MAPQ roots differ by one in each sample,
   // so that channel alone falls below the cutoff but their mean passes.
-  const float raw[] = {36, 49, 64, 9, 16, 25, 36, 49, 64, 4, 9, 16};
-  const float prepared[] = {6, 7, 8, .3f, .4f, .5f, 6, 7, 8, .2f, .3f, .4f};
-  const rb_coverage::GraphCoverage graph(raw, prepared, 2, 3);
+  const std::vector<float> raw = {36, 49, 64, 9, 16, 25, 36, 49, 64, 4, 9, 16};
+  const auto prepared = prepared_roots(raw, 3);
+  const rb_coverage::GraphCoverage graph(raw.data(), prepared.data(), 2, 3);
   const double u = 1. - (1. / std::sqrt(6.5) + 1. / std::sqrt(12.5) + 1. / std::sqrt(20.5)) / 3;
   const double mean = (1. + u) * .5;
   if (u >= rb_coverage::cutoff || mean < rb_coverage::cutoff ||
@@ -53,23 +62,24 @@ static void dual_magnitudes() {
 
 static void dual_weighted_jaccard() {
   // The two channels have different total depths but equal weight.
-  const float raw[] = {4, 8, 4, 0, 4, 4, 2, 0};
-  const float prepared[] = {2, std::sqrt(8.f), 4, 0, 2, 2, 2, 0};
-  const rb_coverage::GraphCoverage graph(raw, prepared, 2, 2);
+  const std::vector<float> raw = {4, 8, 4, 0, 4, 4, 2, 0};
+  const auto prepared = prepared_roots(raw, 2);
+  const rb_coverage::GraphCoverage graph(raw.data(), prepared.data(), 2, 2);
   const double expected = .5 * (8. / 12. + 2. / 4.);
   if (graph.compare(0, 1).relative != expected || graph.edge_weight(1, 0) != expected)
     throw std::runtime_error("average the two depth Jaccards after summing over samples");
 
   // Clip each magnitude separately, even when the MAPQ discrepancy exceeds one.
-  const float single[] = {16, 16, 16, 0}, roots[] = {4, 16, 4, 0};
-  const rb_coverage::GraphCoverage one(single, roots, 2, 1);
+  const std::vector<float> single{16, 16, 16, 0};
+  const auto roots = prepared_roots(single, 1);
+  const rb_coverage::GraphCoverage one(single.data(), roots.data(), 2, 1);
   if (one.compare(0, 1).absolute != .5 || one.compare(0, 1).relative != .5)
     throw std::runtime_error("clip within channels before averaging");
 }
 
 static void empty_profiles() {
   for (int m : {1, 2, 3, 5}) {
-    std::vector<float> empty(4 * m);
+    std::vector<float> empty(8 * m);
     rb_coverage::GraphCoverage graph(empty.data(), empty.data(), 2, m);
     if (graph.edge_weight(0, 1) != 0.)
       throw std::runtime_error("joint absence cannot support an edge");
@@ -82,8 +92,7 @@ static void empty_profiles() {
 // original double-precision test, including on partial or overlapping tiles.
 static void check_screen(const std::vector<float> &raw, int m) {
   const size_t n = raw.size() / (2 * m);
-  std::vector<float> prepared(raw.size());
-  std::transform(raw.begin(), raw.end(), prepared.begin(), [](float x) { return std::sqrt(x); });
+  const auto prepared = prepared_roots(raw, m);
   const rb_coverage::GraphCoverage coverage(raw.data(), prepared.data(), n, m);
   const rb_coverage::AbsoluteScreen screen(coverage, n, m);
   std::vector<int> seen(n * n);

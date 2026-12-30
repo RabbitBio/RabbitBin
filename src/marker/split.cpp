@@ -25,6 +25,7 @@ constexpr double split_threshold = .70;
 struct Profiles {
   size_t n, d;
   vector<float> values;
+  vector<uint64_t> bp;
 
   const float *row(size_t i) const { return values.data() + i * d; }
 };
@@ -53,7 +54,7 @@ double squared_avx(const float *a, const float *b, size_t d) {
 
 // Subtract in input precision and widen before squaring. Keep the same
 // reduction order for seeding, Lloyd assignments and silhouette distances.
-double squared_distance(const float *a, const float *b, size_t d) {
+double block_square(const float *a, const float *b, size_t d) {
   if (d == 2) {
     const double x = a[0] - b[0], y = a[1] - b[1];
     return x * x + y * y;
@@ -88,6 +89,12 @@ double squared_distance(const float *a, const float *b, size_t d) {
     sum += delta * delta;
   }
   return sum;
+}
+
+// Swapping the two depth blocks only exchanges the two operands.
+double squared_distance(const float *a, const float *b, size_t d) {
+  const size_t m = d / 2;
+  return block_square(a, b, m) + block_square(a + m, b + m, m);
 }
 
 // K-means++ samples in proportion to squared distance to the nearest seed.
@@ -137,7 +144,7 @@ Fit lloyd(const Profiles &x, int k, float *centres) {
   for (int iteration = 0; iteration < max_iterations; ++iteration) {
     bool changed = false;
     fill(sums.begin(), sums.end(), 0.);
-    array<size_t, max_clusters> count{};
+    array<uint64_t, max_clusters> mass{};
     for (size_t i = 0; i < x.n; ++i) {
       const float *row = x.row(i);
       int best = fit.labels[i];
@@ -162,28 +169,28 @@ Fit lloyd(const Profiles &x, int k, float *centres) {
         if (fit.labels[i] != best) changed = true;
         fit.labels[i] = best;
       }
-      ++count[best];
+      mass[best] += x.bp[i];
       double *sum = sums.data() + best * x.d;
-      for (size_t j = 0; j < x.d; ++j) sum[j] += row[j];
+      for (size_t j = 0; j < x.d; ++j) sum[j] += double(x.bp[i]) * row[j];
     }
     double shift2 = 0.;
     for (int c = 0; c < k; ++c) {
-      if (!count[c]) continue;
-      double moved = 0.;
+      if (!mass[c]) continue;
+      double moved[2]{};
       for (size_t j = 0; j < x.d; ++j) {
         const auto u = c * x.d + j;
-        const float value = float(sums[u] / count[c]);
+        const float value = float(sums[u] / mass[c]);
         const double delta = double(value) - centres[u];
-        moved += delta * delta;
+        moved[j >= x.d / 2] += delta * delta;
         centres[u] = value;
       }
-      shift2 = max(shift2, moved);
+      shift2 = max(shift2, moved[0] + moved[1]);
     }
     twice_shift = 2. * sqrt(shift2);
     if (!changed) break;
   }
   for (size_t i = 0; i < x.n; ++i)
-    fit.inertia += squared_distance(x.row(i), centres + fit.labels[i] * x.d, x.d);
+    fit.inertia += double(x.bp[i]) * squared_distance(x.row(i), centres + fit.labels[i] * x.d, x.d);
   return fit;
 }
 
@@ -249,8 +256,9 @@ FisherBins split_by_depth(const DepthFeatures &depth, const vector<size_t> &memb
                           const vector<double> &scale, size_t parent, uint64_t seed) {
   const size_t n = members.size(), d = depth.d;
   if (n < 3) return {};
-  Profiles x{n, d, vector<float>(n * d)};
+  Profiles x{n, d, vector<float>(n * d), vector<uint64_t>(n)};
   for (size_t i = 0; i < n; ++i) {
+    x.bp[i] = depth.lengths[members[i]];
     const float *row = depth.row(members[i]);
     for (size_t j = 0; j < d; ++j) x.values[i * d + j] = float(row[j] * scale[j]);
   }

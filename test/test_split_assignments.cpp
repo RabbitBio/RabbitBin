@@ -11,7 +11,7 @@ static void compare(const Profiles &x, int k, vector<float> centres) {
   vector<int> labels(x.n);
   for (int iteration = 0; iteration < max_iterations; ++iteration) {
     vector<double> sums(k * x.d);
-    vector<size_t> count(k);
+    vector<uint64_t> mass(k);
     auto previous = labels;
     for (size_t i = 0; i < x.n; ++i) {
       double best = numeric_limits<double>::infinity();
@@ -22,25 +22,30 @@ static void compare(const Profiles &x, int k, vector<float> centres) {
           best = distance;
         }
       }
-      ++count[labels[i]];
-      for (size_t j = 0; j < x.d; ++j) sums[labels[i] * x.d + j] += x.row(i)[j];
+      mass[labels[i]] += x.bp[i];
+      for (size_t j = 0; j < x.d; ++j) sums[labels[i] * x.d + j] += double(x.bp[i]) * x.row(i)[j];
     }
     for (size_t j = 0; j < sums.size(); ++j)
-      if (count[j / x.d]) centres[j] = float(sums[j] / count[j / x.d]);
+      if (mass[j / x.d]) centres[j] = float(sums[j] / mass[j / x.d]);
     if (labels == previous) break;
   }
-  if (fit.labels != labels || actual != centres)
+  double inertia = 0.;
+  for (size_t i = 0; i < x.n; ++i)
+    inertia += double(x.bp[i]) * squared_distance(x.row(i), centres.data() + labels[i] * x.d, x.d);
+  if (fit.labels != labels || actual != centres || fit.inertia != inertia)
     throw runtime_error("skipping a Lloyd update changed the result");
 }
 
 int main() {
   // The middle point is equidistant. Perturb it by one float step on each side.
   for (float t : {1.f, nextafter(1.f, 0.f), nextafter(1.f, 2.f)})
-    compare({6, 2, {0, 0, 0, 0, t, 0, 2, 0, 2, 0, 5, 0}}, 3, {0, 0, 2, 0, 2, 0});
+    compare({6, 2, {0, 0, 0, 0, t, 0, 2, 0, 2, 0, 5, 0}, {1, 1, 1, 1, 1, 1}},
+            3, {0, 0, 2, 0, 2, 0});
 
   mt19937 rng(42);
-  for (size_t d : {2, 4, 6, 16, 18, 46, 200}) {
-    Profiles x{151, d, vector<float>(151 * d)};
+  for (size_t d : {4, 8, 12, 16, 36, 92, 400}) {
+    Profiles x{151, d, vector<float>(151 * d), vector<uint64_t>(151)};
+    for (auto &bp : x.bp) bp = 1000 + rng() % 40000;
     for (auto &v : x.values) v = float(log1p(rng() % 37));
     for (int k = 2; k <= max_clusters; ++k) {
       vector<float> centres(x.values.begin(), x.values.begin() + k * d);

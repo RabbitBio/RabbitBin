@@ -26,6 +26,7 @@ void Bin::join(const Bin &other) {
 }
 
 namespace {
+using Layout = rb_coverage::DepthLayout;
 using rb_coverage::observed;
 constexpr float max_distance = 1.f;
 
@@ -56,9 +57,9 @@ struct Ranking {
   }
 
   float score(float p, float distance) const {
-    // Nonpositive PMH scores cannot win, so no clipping is needed.
-    // With depth alone, drop the constant 1 to avoid rounding distinct distances to a tie.
-    return pmh ? p * (max_distance - distance) : -distance;
+    // PMH multiplies the standardized Euclidean margin. With depth alone
+    // rank by squared distance to preserve all ordering and exact ties.
+    return pmh ? float(double(p) * (1. - sqrt(double(distance)))) : -distance;
   }
 
   float minimum_score() const { return pmh ? 0.f : -numeric_limits<float>::infinity(); }
@@ -68,11 +69,11 @@ bool compatible(float distance, const MarkerSet &a, const MarkerSet &b) {
   return distance <= max_distance && markers_disjoint(a, b);
 }
 
-// A constant multi-sample profile provides no rank evidence on the graph.
-// Require variation for new links too. Existing cores remain eligible for output.
-bool mapq_informative(const float *x, int d) {
-  const int m = d / 2;
-  return !rb_coverage::uses_ranks(m) || any_of(x + m + 1, x + d, [v = x[m]](float u) { return u != v; });
+// Require observed signal in both channels for every sample count.
+bool depth_informative(const float *x, int d) {
+  const int samples = d / Layout::blocks;
+  return observed(x + Layout::all_root * samples, samples) &&
+         observed(x + Layout::mapq_root * samples, samples);
 }
 
 // Fixed per-coordinate weights are shared by every post-Fisher comparison.
@@ -80,11 +81,17 @@ inline float contribution(float delta, float weight) {
   return delta * delta * weight;
 }
 
+// Sum each block in sample order, then pair like views across the two
+// channels. The centre search uses this same reduction order for ties.
 float depth_distance(const float *x, const float *y, const vector<float> &weights) {
-  float sum = 0;
-  for (size_t j = 0; j < weights.size(); ++j)
-    sum += contribution(x[j] - y[j], weights[j]);
-  return sum / weights.size();
+  const int samples = int(weights.size()) / Layout::blocks;
+  float part[Layout::blocks]{};
+  for (int k = 0; k < Layout::blocks; ++k)
+    for (int j = k * samples; j < (k + 1) * samples; ++j)
+      part[k] += contribution(x[j] - y[j], weights[j]);
+  const float absolute = part[Layout::all_root] + part[Layout::mapq_root];
+  const float relative = part[Layout::all_share] + part[Layout::mapq_share];
+  return (absolute + relative) / weights.size();
 }
 
 int root_of(Labels &parent, int i) {
@@ -98,8 +105,8 @@ int root_of(Labels &parent, int i) {
 bool try_join(vector<Bin> &bins, Labels &parent, int a, int b, const vector<float> &weights) {
   const int i = root_of(parent, a), j = root_of(parent, b);
   if (i == j || !markers_disjoint(bins[i].markers, bins[j].markers) ||
-      !mapq_informative(bins[i].mean.data(), weights.size()) ||
-      !mapq_informative(bins[j].mean.data(), weights.size())) return false;
+      !depth_informative(bins[i].mean.data(), weights.size()) ||
+      !depth_informative(bins[j].mean.data(), weights.size())) return false;
   if (!(depth_distance(bins[i].mean.data(), bins[j].mean.data(), weights) <= max_distance))
     return false;
   bins[i].join(bins[j]);
@@ -180,7 +187,13 @@ void split_groups(const DepthFeatures &m, FisherBins &groups, vector<Bin> &bins,
 
   rb_tasks::dynamic(trials.size(), threads, [&](size_t i) {
     auto &trial = trials[i];
-    trial.children = split_by_depth(m, groups[trial.parent], scale, trial.parent, seed);
+    // A split would reassign the whole parent. Keep the original parent
+    // intact if a point lacks either of the two sources of evidence.
+    const auto &members = groups[trial.parent];
+    if (!all_of(members.begin(), members.end(), [&](size_t j) {
+          return depth_informative(m.row(j), m.d);
+        })) return;
+    trial.children = split_by_depth(m, members, scale, trial.parent, seed);
     for (const auto &child : trial.children)
       trial.summaries.push_back(summarize(m, child, marks));
   });
@@ -218,37 +231,34 @@ public:
 
   DepthBlocks(int n, const vector<float> &metric)
       : count(n), d(metric.size()), columns(size_t((n + width - 1) / width) * d),
-        valid((n + width - 1) / width), eligible(valid.size()), weights(metric) {}
+        eligible((n + width - 1) / width), weights(metric) {}
 
   int size() const { return count; }
   bool accepts(int i) const { return (eligible[i / width] >> (i % width)) & 1u; }
 
   void set(int i, const float *x) {
-    // Keep existing all-zero cores but never infer new membership
-    // from an unobserved centre.
-    if (!observed(x, d)) return;
-    const uint32_t bit = uint32_t(1) << (i % width);
-    valid[i / width] |= bit;
-    if (mapq_informative(x, d)) eligible[i / width] |= bit;
+    // Keep the core in the output, but compare only centres that can accept a match.
+    if (!depth_informative(x, d)) return;
+    eligible[i / width] |= uint32_t(1) << (i % width);
     auto *block = columns.data() + size_t(i / width) * d;
     for (int j = 0; j < d; ++j) block[j][i % width] = x[j];
   }
 
   // Return complete distances in input order, retaining ties at the boundary.
-  template<bool channels = false, class Visit>
+  template<bool views = false, class Visit>
   void visit(const float *x, int start, float limit, Visit candidate,
-             float best_all = numeric_limits<float>::infinity(),
-             float best_mapped = numeric_limits<float>::infinity()) const {
+             float best_absolute = numeric_limits<float>::infinity(),
+             float best_relative = numeric_limits<float>::infinity()) const {
+    if (!eligible[start / width]) return;
     const auto *block = columns.data() + size_t(start / width) * d;
-    Column sum, all, mapped;
-    uint32_t mask = distances<channels>(block, x, limit, best_all, best_mapped, sum, all, mapped);
-    // Merging needs only eligible endpoints. Recruitment needs the
-    // independent channel winners over all observed cores.
-    mask &= channels ? valid[start / width] : eligible[start / width];
+    Column sum, absolute, relative;
+    uint32_t mask = distances<views>(block, x, limit, best_absolute, best_relative,
+                                     sum, absolute, relative);
+    mask &= eligible[start / width];
     while (mask) {
       const int b = __builtin_ctz(mask);
       if (start + b < count) {
-        if constexpr (channels) candidate(start + b, sum[b], all[b], mapped[b]);
+        if constexpr (views) candidate(start + b, sum[b], absolute[b], relative[b]);
         else candidate(start + b, sum[b]);
       }
       mask &= mask - 1;
@@ -259,45 +269,44 @@ private:
   struct alignas(64) Column : array<float, width> {};
 
 #if defined(RB_GRAPH_DISPATCH) || defined(__AVX512F__)
-  // Each vector lane owns one centre. Accumulate in the same order as
-  // the portable loop, including the independent second-channel sum.
-  template<bool channels>
+  // Each lane owns one centre. Interleave four independent accumulators
+  // so additions for different blocks do not wait on one another.
+  template<bool views>
 #ifdef RB_GRAPH_DISPATCH
   __attribute__((target("avx512f")))
 #endif
   uint32_t distances512(const Column *block, const float *x, float limit,
-                        float best_all, float best_mapped,
-                        Column &sum, Column &all, Column &mapped) const {
+                        float best_absolute, float best_relative,
+                        Column &sum, Column &absolute, Column &relative) const {
     static_assert(width == 32);
-    __m512 total[2]{}, first[2]{}, second[2]{};
-    const int m = d / 2;
-    for (int c = 0; c < 2; ++c) {
-      for (int j = c * m; j < (c + 1) * m; ++j) {
-        const auto query = _mm512_set1_ps(x[j]);
-        const auto weight = _mm512_set1_ps(weights[j]);
+    const int samples = d / Layout::blocks;
+    __m512 part[Layout::blocks][2]{};
+    for (int j = 0; j < samples; ++j) {
+      for (int k = 0; k < Layout::blocks; ++k) {
+        const int i = k * samples + j;
+        const auto query = _mm512_set1_ps(x[i]);
+        const auto weight = _mm512_set1_ps(weights[i]);
         for (int r = 0; r < 2; ++r) {
-          const auto dx = _mm512_sub_ps(query, _mm512_load_ps(block[j].data() + 16 * r));
+          const auto dx = _mm512_sub_ps(query, _mm512_load_ps(block[i].data() + 16 * r));
           const auto term = _mm512_mul_ps(_mm512_mul_ps(dx, dx), weight);
-          total[r] = _mm512_add_ps(total[r], term);
-          if (channels && c == 1) second[r] = _mm512_add_ps(second[r], term);
+          part[k][r] = _mm512_add_ps(part[k][r], term);
         }
-      }
-      if (channels && c == 0) {
-        for (int r = 0; r < 2; ++r) first[r] = total[r];
       }
     }
     uint32_t mask = 0;
     for (int r = 0; r < 2; ++r) {
-      const auto joint = _mm512_div_ps(total[r], _mm512_set1_ps(d));
+      const auto roots = _mm512_add_ps(part[Layout::all_root][r], part[Layout::mapq_root][r]);
+      const auto shares = _mm512_add_ps(part[Layout::all_share][r], part[Layout::mapq_share][r]);
+      const auto joint = _mm512_div_ps(_mm512_add_ps(roots, shares), _mm512_set1_ps(d));
       auto keep = _mm512_cmple_ps_mask(joint, _mm512_set1_ps(limit));
       _mm512_store_ps(sum.data() + 16 * r, joint);
-      if (channels) {
-        const auto a = _mm512_div_ps(first[r], _mm512_set1_ps(m));
-        const auto u = _mm512_div_ps(second[r], _mm512_set1_ps(m));
-        keep &= _mm512_cmple_ps_mask(a, _mm512_set1_ps(best_all)) |
-                _mm512_cmple_ps_mask(u, _mm512_set1_ps(best_mapped));
-        _mm512_store_ps(all.data() + 16 * r, a);
-        _mm512_store_ps(mapped.data() + 16 * r, u);
+      if constexpr (views) {
+        const auto a = _mm512_div_ps(roots, _mm512_set1_ps(d / 2));
+        const auto q = _mm512_div_ps(shares, _mm512_set1_ps(d / 2));
+        keep &= _mm512_cmple_ps_mask(a, _mm512_set1_ps(best_absolute)) |
+                _mm512_cmple_ps_mask(q, _mm512_set1_ps(best_relative));
+        _mm512_store_ps(absolute.data() + 16 * r, a);
+        _mm512_store_ps(relative.data() + 16 * r, q);
       }
       mask |= uint32_t(keep) << (16 * r);
     }
@@ -305,44 +314,37 @@ private:
   }
 #endif
 
-  template<bool channels>
+  template<bool views>
   uint32_t distances(const Column *block, const float *x, float limit,
-                     float best_all, float best_mapped,
-                     Column &sum, Column &all, Column &mapped) const {
+                     float best_absolute, float best_relative,
+                     Column &sum, Column &absolute, Column &relative) const {
 #if defined(RB_GRAPH_DISPATCH) || defined(__AVX512F__)
 #ifdef RB_GRAPH_DISPATCH
     if (__builtin_cpu_supports("avx512f"))
 #endif
-      return distances512<channels>(block, x, limit, best_all, best_mapped, sum, all, mapped);
+      return distances512<views>(block, x, limit, best_absolute, best_relative, sum, absolute, relative);
 #endif
-    sum.fill(0.f);
-    if constexpr (channels) mapped.fill(0.f);
-    // The first half is the same prefix of the joint sum. Copy it
-    // once and continue in order to preserve joint-distance rounding.
-    for (int j = 0; j < d / 2; ++j) {
+    const int samples = d / Layout::blocks;
+    Column part[Layout::blocks]{};
+    for (int k = 0; k < Layout::blocks; ++k) {
+      for (int j = k * samples; j < (k + 1) * samples; ++j) {
 #pragma omp simd
-      for (int b = 0; b < width; ++b)
-        sum[b] += contribution(x[j] - block[j][b], weights[j]);
-    }
-    if constexpr (channels) all = sum;
-    for (int j = d / 2; j < d; ++j) {
-#pragma omp simd
-      for (int b = 0; b < width; ++b) {
-        const float term = contribution(x[j] - block[j][b], weights[j]);
-        sum[b] += term;
-        if constexpr (channels) mapped[b] += term;
+        for (int b = 0; b < width; ++b)
+          part[k][b] += contribution(x[j] - block[j][b], weights[j]);
       }
     }
     uint32_t mask = 0;
 #pragma omp simd reduction(|:mask)
     for (int b = 0; b < width; ++b) {
-      sum[b] /= d;
+      const float roots = part[Layout::all_root][b] + part[Layout::mapq_root][b];
+      const float shares = part[Layout::all_share][b] + part[Layout::mapq_share][b];
+      sum[b] = (roots + shares) / d;
       bool keep = sum[b] <= limit;
-      if constexpr (channels) {
-        all[b] /= d / 2;
-        mapped[b] /= d / 2;
-        // Retain ties in either channel.
-        keep &= (all[b] <= best_all) | (mapped[b] <= best_mapped);
+      if constexpr (views) {
+        absolute[b] = roots / (d / 2);
+        relative[b] = shares / (d / 2);
+        // Retain ties in either view.
+        keep &= (absolute[b] <= best_absolute) | (relative[b] <= best_relative);
       }
       if (keep) mask |= uint32_t(1) << b;
     }
@@ -351,7 +353,7 @@ private:
 
   int count, d;
   vector<Column> columns;
-  vector<uint32_t> valid, eligible;
+  vector<uint32_t> eligible;
   const vector<float> &weights;
 };
 
@@ -409,7 +411,7 @@ vector<EdgeRange> merge_candidates(const vector<Bin> &bins, const vector<float> 
 
 // A union never loses a marker or separates a component. Drop these
 // permanent vetoes before sorting the next range. Centre distances and
-// MAPQ validity can change, so check them only at the actual join.
+// depth validity can change, so check them only at the actual join.
 vector<Edge> ordered_candidates(EdgeRange &rows, const vector<Bin> &bins,
                                 Labels &parent, int threads) {
   if (all_of(rows.begin(), rows.end(), [](const auto &row) { return row.empty(); })) return {};
@@ -481,8 +483,8 @@ struct UniqueBest {
 bool can_agree_on_depth(const DepthBlocks &centres, const float *x) {
   bool possible = false;
   for (int k = 0; k < centres.size() && !possible; k += DepthBlocks::width) {
-    centres.visit<true>(x, k, numeric_limits<float>::infinity(), [&](int, float, float a, float u) {
-      possible |= a < max_distance && u < max_distance;
+    centres.visit<true>(x, k, numeric_limits<float>::infinity(), [&](int, float, float a, float q) {
+      possible |= a < max_distance && q < max_distance;
     }, max_distance, max_distance);
   }
   return possible;
@@ -492,42 +494,39 @@ void recruit(const DepthFeatures &m, Labels &labels, const DepthBlocks &centres,
              const vector<MarkerSet> &marks, vector<MarkerSet> core_marks,
              const Ranking &ranking = {}) {
   if (centres.size() == 0) return;
-  // First choose a unique target against the frozen centres. Only
-  // candidates carrying markers need to compete with other recruits.
+  // Magnitude and share must independently choose the same unique core.
+  // Both votes use the all-read and MAPQ-filtered channels.
   constexpr float infinity = numeric_limits<float>::infinity();
   vector<float> priority(labels.size(), infinity);
   vector<float> support(ranking.pmh ? labels.size() : 0);
   auto choose = [&](size_t i) {
     if (labels[i] >= 0) return;
     const auto *x = m.row(i);
-    if (!observed(x, m.d) || !mapq_informative(x, m.d)) return;
-    const bool dual = observed(x + m.d / 2, m.d / 2);
-    if (ranking.pmh && dual && !can_agree_on_depth(centres, x)) return;
-    // With no MAPQ signal the PMH vote uses only the joint score.
-    const float joint_limit = ranking.pmh && !dual ? max_distance : infinity;
-    const float channel_limit = dual ? max_distance : infinity;
-    UniqueBest first{ranking.minimum_score()}, mapped{ranking.minimum_score()};
+    if (!depth_informative(x, m.d)) return;
+    if (ranking.pmh && !can_agree_on_depth(centres, x)) return;
+    UniqueBest absolute{ranking.minimum_score()}, relative{ranking.minimum_score()};
     float distance = infinity;
     float winner_similarity = 0.f;
     Pmh::Signature query;
-    // A core outside the joint radius can still win or tie one channel.
-    // Skip PMH only if neither channel can give a positive score.
+    // A core outside the joint radius can still win or tie one view.
+    // Skip PMH only if neither view can give a positive score.
     for (int k = 0; k < centres.size(); k += DepthBlocks::width) {
-      centres.visit<true>(x, k, joint_limit, [&](int b, float joint, float a, float u) {
+      centres.visit<true>(x, k, infinity, [&](int b, float joint, float a, float q) {
         if (ranking.pmh && !query.width) query = ranking.pmh->build({i});
         const float p = ranking.pmh ? ranking.similarity(query, b) : 1.f;
-        first.add(b, ranking.score(p, dual ? a : joint));
-        if (dual) mapped.add(b, ranking.score(p, u));
-        if (first.id == b) {
+        absolute.add(b, ranking.score(p, a));
+        relative.add(b, ranking.score(p, q));
+        if (absolute.id == b) {
           distance = joint;
           winner_similarity = p;
         }
-      }, ranking.pmh ? channel_limit : -first.best, ranking.pmh ? channel_limit : -mapped.best);
+      }, ranking.pmh ? max_distance : -absolute.best,
+         ranking.pmh ? max_distance : -relative.best);
     }
     // Apply the joint radius and marker veto only to the selected target.
-    if (first.id >= 0 && (!dual || first.id == mapped.id) && centres.accepts(first.id) &&
-        compatible(distance, marks[i], core_marks[first.id])) {
-      labels[i] = first.id;
+    if (absolute.id >= 0 && absolute.id == relative.id &&
+        compatible(distance, marks[i], core_marks[absolute.id])) {
+      labels[i] = absolute.id;
       if (marks[i].any()) {
         priority[i] = distance;
         if (ranking.pmh) support[i] = ranking.score(winner_similarity, distance);
@@ -570,7 +569,7 @@ Labels refine_partition(const DepthFeatures &m, FisherBins groups, size_t minimu
                         const vector<MarkerSet> &marks, uint64_t seed, const Pmh *pmh) {
   Labels labels(m.lengths.size(), -1);
   if (groups.empty()) return labels;
-  if (m.d <= 0 || m.d % 2 || m.x.size() != m.lengths.size() * size_t(m.d))
+  if (m.d <= 0 || m.d % Layout::blocks || m.x.size() != m.lengths.size() * size_t(m.d))
     throw invalid_argument("invalid dual-depth matrix dimensions");
   if (marks.size() != labels.size()) throw runtime_error("missing contig marker sets");
 

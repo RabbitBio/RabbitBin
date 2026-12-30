@@ -30,12 +30,11 @@ label. [Post-clustering](pipeline.md#post-clustering) estimates depth
 variation before testing eligible clusters for a single K-means split.
 Global merging and recruitment share the same distance. With one or two
 samples, PMH similarity also affects both rankings. Recruitment ranks all
-observed cores before checking the joint distance of the selected target.
-The two channels must agree on a unique core when the query has MAPQ
-signal. With one or two samples and no MAPQ signal, the query uses the
-joint score. With three or more samples, constant MAPQ profiles cannot
-form new links. A shared marker vetoes recruitment after the target is
-chosen. Core centres stay fixed.
+eligible cores before checking the joint distance of the selected target.
+The absolute depth and relative share of coverage must agree on a unique
+core. Each uses both depth channels, which must have positive totals.
+A shared marker vetoes recruitment after the target is chosen. Core
+centres stay fixed.
 
 Binning requires sorted BAMs, including when marker hits are cached. A depth
 TSV can still be exported for use by other tools.
