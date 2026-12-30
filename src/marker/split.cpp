@@ -26,6 +26,12 @@ struct Profiles {
   size_t n, d;
   vector<float> values;
   vector<uint64_t> bp;
+  // A seed is a row of this matrix until the first Lloyd update.
+  vector<double> squared{};
+
+  const double *distances(size_t i) const {
+    return squared.empty() ? nullptr : squared.data() + i * n;
+  }
 
   const float *row(size_t i) const { return values.data() + i * d; }
 };
@@ -91,21 +97,58 @@ double block_square(const float *a, const float *b, size_t d) {
   return sum;
 }
 
+#if defined(RB_GRAPH_DISPATCH) && !defined(__AVX512F__)
+// Process both depth blocks in parallel, preserving the four partial sums
+// in each half and the scalar order of the last two coordinates.
+__attribute__((target("avx512f")))
+double paired_square(const float *a, const float *b, size_t m) {
+  __m512d sums = _mm512_setzero_pd();
+  size_t i = 0;
+  for (; i + 4 <= m; i += 4) {
+    const auto x = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(a + i)),
+                                        _mm_loadu_ps(a + m + i), 1);
+    const auto y = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(b + i)),
+                                        _mm_loadu_ps(b + m + i), 1);
+    const auto delta = _mm512_cvtps_pd(_mm256_sub_ps(x, y));
+    sums = _mm512_add_pd(sums, _mm512_mul_pd(delta, delta));
+  }
+  const auto pairs = _mm256_hadd_pd(_mm512_castpd512_pd256(sums), _mm512_extractf64x4_pd(sums, 1));
+  auto total = _mm_add_pd(_mm256_castpd256_pd128(pairs), _mm256_extractf128_pd(pairs, 1));
+  for (; i < m; ++i) {
+    const auto delta = _mm_set_pd(a[m + i] - b[m + i], a[i] - b[i]);
+    total = _mm_add_pd(total, _mm_mul_pd(delta, delta));
+  }
+  return _mm_cvtsd_f64(total) + _mm_cvtsd_f64(_mm_unpackhi_pd(total, total));
+}
+#endif
+
 // Swapping the two depth blocks only exchanges the two operands.
 double squared_distance(const float *a, const float *b, size_t d) {
   const size_t m = d / 2;
+#if defined(RB_GRAPH_DISPATCH) && !defined(__AVX512F__)
+  if (m >= 4 && __builtin_cpu_supports("avx512f")) return paired_square(a, b, m);
+#endif
   return block_square(a, b, m) + block_square(a + m, b + m, m);
 }
 
+using SeedRows = array<const double *, max_clusters>;
+
 // K-means++ samples in proportion to squared distance to the nearest seed.
-void initialize(const Profiles &x, int k, mt19937 &rng, float *centres, vector<double> &nearest) {
+void initialize(const Profiles &x, int k, mt19937 &rng, float *centres,
+                vector<double> &nearest, SeedRows &seeds) {
   uniform_int_distribution<size_t> uniform(0, x.n - 1);
-  copy_n(x.row(uniform(rng)), x.d, centres);
+  const auto first = uniform(rng);
+  seeds[0] = x.distances(first);
+  copy_n(x.row(first), x.d, centres);
   fill(nearest.begin(), nearest.end(), numeric_limits<double>::infinity());
   for (int c = 1; c < k; ++c) {
-    const float *last = centres + (c - 1) * x.d;
-    for (size_t i = 0; i < x.n; ++i)
-      nearest[i] = min(nearest[i], squared_distance(x.row(i), last, x.d));
+    if (const auto *dist = seeds[c - 1]) {
+      for (size_t i = 0; i < x.n; ++i) nearest[i] = min(nearest[i], dist[i]);
+    } else {
+      const float *last = centres + (c - 1) * x.d;
+      for (size_t i = 0; i < x.n; ++i)
+        nearest[i] = min(nearest[i], squared_distance(x.row(i), last, x.d));
+    }
     const double total = accumulate(nearest.begin(), nearest.end(), 0.);
     size_t pick = x.n - 1;
     if (total > 0.) {
@@ -121,6 +164,7 @@ void initialize(const Profiles &x, int k, mt19937 &rng, float *centres, vector<d
     } else {
       pick = uniform(rng);
     }
+    seeds[c] = x.distances(pick);
     copy_n(x.row(pick), x.d, centres + c * x.d);
   }
 }
@@ -130,7 +174,20 @@ struct Fit {
   double inertia = 0.;
 };
 
-Fit lloyd(const Profiles &x, int k, float *centres) {
+#if defined(RB_GRAPH_DISPATCH) && !defined(__AVX512F__)
+__attribute__((target("avx512f")))
+void add_row_avx512(double *sums, const float *row, double bp, size_t d) {
+  const auto weight = _mm512_set1_pd(bp);
+  size_t j = 0;
+  for (; j + 8 <= d; j += 8) {
+    const auto y = _mm512_cvtps_pd(_mm256_loadu_ps(row + j));
+    _mm512_storeu_pd(sums + j, _mm512_add_pd(_mm512_loadu_pd(sums + j), _mm512_mul_pd(y, weight)));
+  }
+  for (; j < d; ++j) sums[j] += bp * row[j];
+}
+#endif
+
+Fit lloyd(const Profiles &x, int k, float *centres, const SeedRows &seeds = {}) {
   Fit fit;
   fit.labels.resize(x.n);
   vector<double> sums(k * x.d);
@@ -142,9 +199,7 @@ Fit lloyd(const Profiles &x, int k, float *centres) {
   const double error = 8 * (numeric_limits<float>::epsilon() +
                             (x.d + max_iterations) * numeric_limits<double>::epsilon());
   for (int iteration = 0; iteration < max_iterations; ++iteration) {
-    bool changed = false;
-    fill(sums.begin(), sums.end(), 0.);
-    array<uint64_t, max_clusters> mass{};
+    unsigned changed = 0;
     for (size_t i = 0; i < x.n; ++i) {
       const float *row = x.row(i);
       int best = fit.labels[i];
@@ -153,10 +208,14 @@ Fit lloyd(const Profiles &x, int k, float *centres) {
       gap[i] -= twice_shift;
       if (!(gap[i] > 0.)) {
         best = 0;
-        double distance = squared_distance(row, centres, x.d);
+        auto dist = [&](int c) {
+          if (iteration == 0 && seeds[c]) return seeds[c][i];
+          return squared_distance(row, centres + c * x.d, x.d);
+        };
+        double distance = dist(0);
         double runner = numeric_limits<double>::infinity();
         for (int c = 1; c < k; ++c) {
-          const double candidate = squared_distance(row, centres + c * x.d, x.d);
+          const double candidate = dist(c);
           if (candidate < distance) {
             runner = distance;
             best = c;
@@ -166,11 +225,28 @@ Fit lloyd(const Profiles &x, int k, float *centres) {
           }
         }
         gap[i] = sqrt(runner) * (1. - error) - sqrt(distance);
-        if (fit.labels[i] != best) changed = true;
+        if (fit.labels[i] != best)
+          changed |= (1u << fit.labels[i]) | (1u << best);
         fit.labels[i] = best;
       }
+    }
+    // Once initialized, an unchanged set of members has exactly the same
+    // centre. Rebuild only changed centres, still in original member order.
+    if (iteration && !changed) break;
+    fill(sums.begin(), sums.end(), 0.);
+    array<uint64_t, max_clusters> mass{};
+    for (size_t i = 0; i < x.n; ++i) {
+      const int best = fit.labels[i];
+      if (iteration && !(changed & (1u << best))) continue;
       mass[best] += x.bp[i];
       double *sum = sums.data() + best * x.d;
+      const float *row = x.row(i);
+#if defined(RB_GRAPH_DISPATCH) && !defined(__AVX512F__)
+      if (x.d >= 8 && __builtin_cpu_supports("avx512f")) {
+        add_row_avx512(sum, row, x.bp[i], x.d);
+        continue;
+      }
+#endif
       for (size_t j = 0; j < x.d; ++j) sum[j] += double(x.bp[i]) * row[j];
     }
     double shift2 = 0.;
@@ -199,10 +275,13 @@ vector<int> kmeans(const Profiles &x, int k, mt19937 &rng) {
   // independent Lloyd fits can share the existing OpenMP team.
   vector<float> centres(restarts * k * x.d);
   vector<double> nearest(x.n);
+  array<SeedRows, restarts> seeds{};
   for (int r = 0; r < restarts; ++r)
-    initialize(x, k, rng, centres.data() + r * k * x.d, nearest);
+    initialize(x, k, rng, centres.data() + r * k * x.d, nearest, seeds[r]);
   array<Fit, restarts> fits;
-  auto fit = [&](size_t r) { fits[r] = lloyd(x, k, centres.data() + r * k * x.d); };
+  auto fit = [&](size_t r) {
+    fits[r] = lloyd(x, k, centres.data() + r * k * x.d, seeds[r]);
+  };
   if (x.n >= 1024 && omp_in_parallel())
     rb_tasks::each(restarts, omp_get_num_threads(), fit);
   else
@@ -230,9 +309,10 @@ double silhouette(const Profiles &x, const vector<int> &labels, int k, mt19937 &
   vector<double> sums(n * k);
   for (size_t i = 0; i < n; ++i) {
     const size_t a = sample[i];
+    const auto *cached = x.distances(a);
     for (size_t j = i + 1; j < n; ++j) {
       const size_t b = sample[j];
-      const double distance = sqrt(squared_distance(x.row(a), x.row(b), x.d));
+      const double distance = sqrt(cached ? cached[b] : squared_distance(x.row(a), x.row(b), x.d));
       sums[i * k + labels[b]] += distance;
       sums[j * k + labels[a]] += distance;
     }
@@ -267,6 +347,18 @@ FisherBins split_by_depth(const DepthFeatures &depth, const vector<size_t> &memb
   double best = -1.;
   int best_k = 1;
   vector<int> assignment;
+  // Share exact distances across restarts and K without changing sampling.
+  // Bound the cache by the work of the sampled silhouette trials. Large
+  // parents continue to compute distances on demand.
+  constexpr size_t budget = (max_clusters - 1) * silhouette_limit * silhouette_limit;
+  if (n > 3 && n <= budget / n) {
+    x.squared.resize(n * n);
+    for (size_t i = 0; i < n; ++i)
+      for (size_t j = i + 1; j < n; ++j) {
+        const auto sq = squared_distance(x.row(i), x.row(j), d);
+        x.squared[i * n + j] = x.squared[j * n + i] = sq;
+      }
+  }
   for (int k = 2; k <= min(max_clusters, int(n) - 1); ++k) {
     auto labels = kmeans(x, k, rng);
     if (all_of(labels.begin(), labels.end(), [&](int c) { return c == labels.front(); })) continue;

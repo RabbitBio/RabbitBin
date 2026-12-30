@@ -47,7 +47,23 @@ int main() {
     Profiles x{151, d, vector<float>(151 * d), vector<uint64_t>(151)};
     for (auto &bp : x.bp) bp = 1000 + rng() % 40000;
     for (auto &v : x.values) v = float(log1p(rng() % 37));
+    Profiles cached = x;
+    cached.squared.resize(x.n * x.n);
+    for (size_t i = 0; i < x.n; ++i)
+      for (size_t j = 0; j < x.n; ++j) {
+        const auto *a = x.row(i), *b = x.row(j);
+        const double split = block_square(a, b, d / 2) + block_square(a + d / 2, b + d / 2, d / 2);
+        if (squared_distance(a, b, d) != split)
+          throw runtime_error("paired distance changed the order of summation");
+        cached.squared[i * x.n + j] = split;
+      }
     for (int k = 2; k <= max_clusters; ++k) {
+      mt19937 first(29), second(29);
+      auto direct = kmeans(x, k, first);
+      auto reused = kmeans(cached, k, second);
+      if (direct != reused || silhouette(x, direct, k, first) != silhouette(cached, reused, k, second)
+          || first != second)
+        throw runtime_error("distance reuse changed the split or random sequence");
       vector<float> centres(x.values.begin(), x.values.begin() + k * d);
       compare(x, k, centres);
       copy_n(centres.begin(), d, centres.begin() + d);
