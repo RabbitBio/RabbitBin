@@ -1499,7 +1499,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       ("qc", po::value<bool>(&g_qc_annotate)->zero_tokens(), "Annotate bins.tsv with SCG completeness/contamination + MIMAG tier (needs --markers)")
       ("taxonomy", po::value<std::string>(&g_taxonomy_file), "Contig->lineage TSV; annotate each bin with its length-weighted majority lineage")
       ("bioboxes", po::value<bool>(&g_write_bioboxes)->zero_tokens(), "Also write a CAMI bioboxes <prefix>.binning file")
-      ("long-read", po::value<bool>(&g_long_read)->zero_tokens(), "Long-read (ONT/PacBio) coverage preset for --bam input")
+      ("long-read", po::value<bool>(&g_long_read)->zero_tokens(), "Long-read (ONT/PacBio) preset (percent-identity default 80)")
       ("quiet,q", po::value<bool>(&quiet)->zero_tokens(), "Less verbose")
       ("bam", po::value<std::vector<std::string>>(&fuse_bams)->multitoken(),
        "Coordinate-sorted BAM(s), also accepted positionally. Required unless --bam-list is used.")
@@ -1527,6 +1527,7 @@ static int rb_cmd_bin(int ac, char *av[]) try {
                 .style(po::command_line_style::default_style & ~po::command_line_style::allow_guessing)
                 .run(), vm);
   po::notify(vm);
+  if (g_long_read && vm["percent-identity"].defaulted()) fuse_pctid = 80;
 
   // --bam-list: append each non-blank line (a BAM path) to the BAM vector so the
   // fuse path treats it identically to repeated --bam / positional args.
@@ -1664,7 +1665,6 @@ static int rb_cmd_bin(int ac, char *av[]) try {
       // runs concurrently with the FASTA decompression + sketch pass below.
       // num_depth_samples is already set.
       std::vector<std::string> bams = fuse_bams;
-      if (g_long_read && fuse_pctid == 97) fuse_pctid = 80;   // long-read preset
       float pctid = (float)fuse_pctid / 100.0f;
       // Raising this to min_small_contig arms the compact contig index, letting a
       // shard drop a read before caldepth instead of accumulating depth rows that

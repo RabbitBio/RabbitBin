@@ -37,6 +37,11 @@ def main():
             for name, size in lengths.items():
                 f.write(f"@SQ\tSN:{name}\tLN:{size}\n")
             for name, size in lengths.items():
+                if name == "empty" and sample == 0:
+                    # At 90% and 96% identity neither read passes the ordinary 97% default.
+                    for pct in (90, 96):
+                        nm = size * (100 - pct) // 100
+                        f.write(f"read{pct}\t0\t{name}\t1\t0\t{size}M\t*\t0\t0\t{'A'*size}\t*\tNM:i:{nm}\n")
                 for i in range(counts[name][sample]):
                     mq = 60 if name != "regular_only" and i % 3 == 0 else 0
                     # One partial alignment gives a known fractional depth.
@@ -66,6 +71,19 @@ def main():
             mean = sum(lengths[k] * totals[k] for k in names) / bp
             assert int(row["TotalLength"]) == bp
             assert math.isclose(float(row["LengthWeightedAvgCoveage"]), mean, rel_tol=5.1e-6), row
+
+    # Depth counts matching bases, so accepting both full-length reads gives 0.90 + 0.96.
+    for case, args, expected in [
+        ("preset", ["--long-read"], 1.86),
+        ("explicit97", ["--long-read", "--percent-identity", "97"], 0),
+        ("explicit95", ["--percent-identity", "95", "--long-read"], 0.96),
+    ]:
+        prefix = work / case
+        subprocess.run([binary, "bin", "-a", fasta, "--bam", bams[0], "-o", prefix,
+                        "-t", "2", "--min-bin-size", "5000", "--max-edge-bases", "0",
+                        "--markers", markers, *args], env=env, check=True, timeout=60)
+        depths = {r["SequenceName"]: float(r["TotalDepth"]) for r in table(prefix, ".members.tsv")}
+        assert depths["empty"] == expected, (args, depths)
 
 
 if __name__ == "__main__":
