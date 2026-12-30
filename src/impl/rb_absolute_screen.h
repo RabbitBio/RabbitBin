@@ -14,7 +14,7 @@ namespace rb_coverage {
 
 // At a cutoff above 1/2, a clipped channel rules out a two-channel
 // match. The mean similarity test reduces to an L1 radius on the
-// normalised roots. An all-read-only match uses half that radius.
+// normalised roots.
 class AbsoluteScreen {
   static_assert(cutoff > .5);
   static constexpr double scale = 32.;
@@ -34,25 +34,22 @@ class AbsoluteScreen {
   std::vector<float> roots;
   double radius, tolerance = 0.;
   std::vector<Bounds> errors;
-  std::vector<uint32_t> missing_mapq_masks;
   uint16_t low = 0, high = 0;
 
   // Refine byte comparisons in scan order. Use the exact score near the cutoff.
-  bool confirm(size_t i, size_t j, bool regular_only) const {
+  bool confirm(size_t i, size_t j) const {
     const float *x = roots.data() + i * dimensions;
     const float *y = roots.data() + j * dimensions;
     float distance = 0.f;
-    double limit = radius;
     if (dimensions <= 4) {
-      if (regular_only) limit *= .5;
       distance = std::abs(x[0] - y[0]) + std::abs(x[1] - y[1]);
       if (dimensions == 4) distance += std::abs(x[2] - y[2]) + std::abs(x[3] - y[3]);
     } else {
 #pragma omp simd reduction(+:distance)
       for (size_t k = 0; k < dimensions; ++k) distance += std::abs(x[k] - y[k]);
     }
-    if (distance < limit - tolerance) return true;
-    if (distance > limit + tolerance) return false;
+    if (distance < radius - tolerance) return true;
+    if (distance > radius + tolerance) return false;
     return coverage.absolute(order[i], order[j]) >= cutoff;
   }
 
@@ -139,14 +136,20 @@ class AbsoluteScreen {
   }
 
 public:
-  AbsoluteScreen(const GraphCoverage &g, size_t n, size_t m)
-      : coverage(g), words((m + 7) / 8), dimensions(2 * m), order(n), stop(n),
-        radius(dimensions * (1. - cutoff)) {
+  AbsoluteScreen(const GraphCoverage &g, size_t count, size_t m)
+      : coverage(g), words((m + 7) / 8), dimensions(2 * m), radius(dimensions * (1. - cutoff)) {
+    // Compact only the search space. Ineligible contigs keep their graph IDs
+    // without competing for a place in either endpoint's PMH neighbours.
+    order.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+      if (g.eligible(i)) order.push_back(uint32_t(i));
+    const size_t n = order.size();
     if (!n) return;
-    std::vector<double> totals(n);
+    stop.resize(n);
+    std::vector<double> totals(count);
 #pragma omp parallel for schedule(static)
-    for (size_t i = 0; i < n; ++i) {
-      order[i] = uint32_t(i);
+    for (size_t pos = 0; pos < n; ++pos) {
+      const auto i = order[pos];
       for (size_t j = 0; j < m; ++j) {
         const auto x = g.normalized(i, j);
         totals[i] += x.first + x.second;
@@ -175,12 +178,10 @@ public:
     low = uint16_t(std::ceil((radius - guard) * scale));
     high = uint16_t((radius + guard) * scale);
     errors.resize((n + width - 1) / width);
-    if (!uses_ranks(m)) missing_mapq_masks.resize(errors.size());
     packed.resize(errors.size() * words);
 #pragma omp parallel for schedule(static)
     for (size_t b = 0; b < errors.size(); ++b) {
       for (size_t i = b * width; i < std::min(n, (b + 1) * width); ++i) {
-        if (g.missing_mapq(order[i])) missing_mapq_masks[b] |= 1u << (i % width);
         // Summing channels and clipping to a byte range are contractions
         // in L1. For an upper bound, lift the code back to two equal halves.
         double lower = 0., upper = 0.;
@@ -207,6 +208,7 @@ public:
     return limit < width ? limit : limit - limit % width;
   }
 
+  size_t size() const { return order.size(); }
   uint32_t id(size_t position) const { return order[position]; }
 
   bool overlaps(size_t end, size_t left) const { return end && left < stop[end - 1]; }
@@ -233,18 +235,12 @@ public:
                      uint16_t(low - std::min(low, e.upper[i % width]))};
       run(packed.data() + i / width * words, lane(i), packed.data() + b * words, errors.data() + b,
           blocks, words, t, result.data());
-      // Two empty MAPQ profiles give zero MAPQ difference. Recheck those
-      // lanes at the smaller radius even if the packed scan accepted them.
-      const bool missing = coverage.missing_mapq(order[i]);
       for (size_t k = 0; k < blocks; ++k) {
-        const uint32_t regular_only = missing ? missing_mapq_masks[b + k] : 0;
-        const uint32_t check = result[k].check | regular_only;
         for (auto bits = result[k].pass; bits; bits &= bits - 1) {
           const unsigned bit = __builtin_ctz(bits);
           const size_t j = (b + k) * width + bit;
           if (j < start || j >= last) continue;
-          if ((check & (1u << bit)) && !confirm(i, j, regular_only & (1u << bit)))
-            continue;
+          if ((result[k].check & (1u << bit)) && !confirm(i, j)) continue;
           emit(i, j);
         }
       }

@@ -24,6 +24,14 @@ inline bool observed(const float *row, int d) {
   return std::any_of(row, row + d, [](float x) { return x > 0; });
 }
 
+// In prepared contig and bin profiles, a positive root in each channel
+// is equivalent to two positive totals across samples.
+inline bool depth_informative(const float *x, int d) {
+  const int samples = d / DepthLayout::blocks;
+  return observed(x + DepthLayout::all_root * samples, samples) &&
+         observed(x + DepthLayout::mapq_root * samples, samples);
+}
+
 // Reject by depth before reading any PMH registers. With ranks there is
 // no adjustment: returning w directly preserves its original rounding.
 template<class PmhSimilarity>
@@ -61,24 +69,24 @@ inline void project_ranks(const float *row, float *out, int samples) {
 // corresponding sample mean, then clip each channel before averaging.
 inline double absolute_similarity(const float *ax, const float *ay,
                                   const float *ux, const float *uy,
-                                  const double *factors, int samples, bool regular_only) {
+                                  const double *factors, int samples) {
   double a = 0., u = 0.;
   for (int j = 0; j < samples; ++j) {
     a += std::abs(double(ax[j]) - ay[j]) * factors[j];
-    if (!regular_only) u += std::abs(double(ux[j]) - uy[j]) * factors[j + samples];
+    u += std::abs(double(ux[j]) - uy[j]) * factors[j + samples];
   }
   const double regular = std::max(0., 1. - a / samples);
-  return regular_only ? regular : .5 * (regular + std::max(0., 1. - u / samples));
+  return .5 * (regular + std::max(0., 1. - u / samples));
 }
 
-// Sum raw depths within one channel. Joint absence gives full agreement.
+// Sum raw depths within one channel.
 inline double weighted_jaccard(const float *x, const float *y, int samples) {
   double intersection = 0., union_depth = 0.;
   for (int j = 0; j < samples; ++j) {
     intersection += std::min(x[j], y[j]);
     union_depth += std::max(x[j], y[j]);
   }
-  return union_depth > 0. ? intersection / union_depth : 1.;
+  return union_depth > 0. ? intersection / union_depth : 0.;
 }
 
 struct Similarity {

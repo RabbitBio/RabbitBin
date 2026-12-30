@@ -41,9 +41,11 @@ def check_graph(count):
         else:
             values = [x + rng.choice((-1, 0, 0, 1)) for x in patterns[i % 5]]
         profiles[name] = values
+    # Include regular-only profiles with low IDs that could win PMH ties.
+    low_mapq = set(names[1:203:11])
     bams = [work / f"sample-{s}.bam" for s in range(dims)]
     for sample, bam in enumerate(bams):
-        write_bam(bam, sequence, sample, profiles)
+        write_bam(bam, sequence, sample, profiles, low_mapq=low_mapq)
 
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("RABBIT_", "RB_", "OMP_"))}
@@ -65,6 +67,7 @@ def check_graph(count):
                         for r in csv.DictReader(stream, delimiter="\t")}
 
         full = pairs(count, 1)
+        assert all(names[i] not in low_mapq and names[j] not in low_mapq for i, j in full)
         neighbours = [[] for _ in names]
         for (i, j), row in full.items():
             score = float(row["sComp"])
@@ -80,7 +83,8 @@ def check_graph(count):
     # Compute Q independently. Include all large contigs in column means,
     # even the empty sketches padding the larger assembly. Every third read
     # passes the MAPQ filter in write_bam.
-    depth = {k: v + [(x + 2) // 3 for x in v] for k, v in profiles.items()}
+    depth = {k: v + [0 if k in low_mapq else (x + 2) // 3 for x in v]
+             for k, v in profiles.items()}
     absolute = absolute_score(depth, dims)
 
     def eligible_pair(i, j):

@@ -81,46 +81,30 @@ static void dual_weighted_jaccard() {
     throw std::runtime_error("average the two depth Jaccards after summing over samples");
 
   // Clip each magnitude separately, even when the MAPQ discrepancy exceeds one.
-  const std::vector<float> single{16, 16, 16, 0};
+  const std::vector<float> single{16, 16, 16, 1};
   const auto roots = prepared_roots(single, 1);
   const rb_coverage::GraphCoverage one(single.data(), roots.data(), 2, 1);
-  if (one.compare(0, 1).absolute != .5 || one.compare(0, 1).relative != .5)
+  if (one.compare(0, 1).absolute != .5 || one.compare(0, 1).relative != 17. / 32.)
     throw std::runtime_error("clip within channels before averaging");
 }
 
-static void empty_profiles() {
+static void profile_eligibility() {
   for (int m : {1, 2, 3, 5}) {
-    std::vector<float> empty(8 * m);
-    rb_coverage::GraphCoverage graph(empty.data(), empty.data(), 2, m);
-    if (graph.edge_weight(0, 1) != 0.)
-      throw std::runtime_error("joint absence cannot support an edge");
-    if (graph.absolute(0, 1) != 1.)
-      throw std::runtime_error("empty columns contribute zero absolute difference");
-  }
-}
-
-static void missing_mapq() {
-  for (int m : {1, 2, 3}) {
-    // The all-read similarity alone fails, but its mean with 1 would pass.
-    std::vector<float> raw(4 * m);
-    std::fill_n(raw.begin(), m, 4.f);
-    std::fill_n(raw.begin() + 2 * m, m, 9.f);
+    // Empty, regular only, MAPQ only, both observed, both constant positive.
+    std::vector<float> raw(5 * 2 * m);
+    raw[2 * m] = raw[5 * m] = 1;
+    raw[6 * m] = raw[8 * m - 1] = 1;
+    std::fill(raw.begin() + 8 * m, raw.end(), 1.f);
     const auto prepared = prepared_roots(raw, m);
-    const rb_coverage::GraphCoverage graph(raw.data(), prepared.data(), 2, m);
-    const auto sim = graph.compare(0, 1);
-    const double regular = 1. - 1. / std::sqrt(6.5);
-    const double expected = m <= 2 ? regular : .5 * (regular + 1.);
-    if (std::abs(sim.absolute - expected) > 1e-12 ||
-        sim.relative != (m <= 2 ? 4. / 9. : 0.))
-      throw std::runtime_error("jointly missing MAPQ must not reward small-sample pairs");
+    const rb_coverage::GraphCoverage graph(raw.data(), prepared.data(), 5, m);
+    for (size_t i = 0; i < 5; ++i) {
+      if (graph.eligible(i) != (i >= 3))
+        throw std::runtime_error("both profiles need positive totals across samples");
+      for (size_t j = 0; j < 5; ++j)
+        if ((i < 3 || j < 3) && graph.edge_weight(i, j) != 0.)
+          throw std::runtime_error("a missing profile cannot support an edge");
+    }
   }
-
-  // Even a single MAPQ observation on just one endpoint keeps both channels.
-  const std::vector<float> raw{10, 12, 0, 0, 10, 12, 0, 1};
-  const auto prepared = prepared_roots(raw, 2);
-  const rb_coverage::GraphCoverage graph(raw.data(), prepared.data(), 2, 2);
-  if (graph.compare(0, 1).relative != .5 || graph.compare(1, 0).relative != .5)
-    throw std::runtime_error("partially observed MAPQ must contribute");
 }
 
 // Every unordered pair has to appear exactly once if it passes the
@@ -130,13 +114,21 @@ static void check_screen(const std::vector<float> &raw, int m) {
   const auto prepared = prepared_roots(raw, m);
   const rb_coverage::GraphCoverage coverage(raw.data(), prepared.data(), n, m);
   const rb_coverage::AbsoluteScreen screen(coverage, n, m);
+  std::vector<bool> valid(n);
+  for (size_t i = 0; i < n; ++i) {
+    const auto start = raw.begin() + i * 2 * m;
+    valid[i] = std::accumulate(start, start + m, 0.) > 0. &&
+               std::accumulate(start + m, start + 2 * m, 0.) > 0.;
+  }
+  const size_t rows = std::count(valid.begin(), valid.end(), true);
+  if (screen.size() != rows) throw std::runtime_error("unexpected PMH search size");
   std::vector<int> seen(n * n);
-  for (size_t i = 0; i < n; i += 41) {
-    const size_t end = std::min(n, i + 41);
-    for (size_t j = 0; j < n; j += 19) {
+  for (size_t i = 0; i < rows; i += 41) {
+    const size_t end = std::min(rows, i + 41);
+    for (size_t j = 0; j < rows; j += 19) {
       if (!screen.overlaps(end, j)) continue;
-      screen.visit(i, end, j, std::min(n, j + 19), [&](size_t a, size_t b) {
-        if (a >= n || b >= n || a >= b) throw std::runtime_error("invalid screen positions");
+      screen.visit(i, end, j, std::min(rows, j + 19), [&](size_t a, size_t b) {
+        if (a >= rows || b >= rows || a >= b) throw std::runtime_error("invalid screen positions");
         a = screen.id(a);
         b = screen.id(b);
         if (a >= n || b >= n || a == b) throw std::runtime_error("invalid screen endpoints");
@@ -147,12 +139,14 @@ static void check_screen(const std::vector<float> &raw, int m) {
   }
   for (size_t i = 0; i < n; ++i)
     for (size_t j = i + 1; j < n; ++j)
-      if (seen[i * n + j] != int(coverage.absolute(i, j) >= rb_coverage::cutoff))
+      if (seen[i * n + j] != int(valid[i] && valid[j] &&
+                                    coverage.absolute(i, j) >= rb_coverage::cutoff))
         throw std::runtime_error("screen changed the PMH candidate pool");
 }
 
 static void screening() {
   check_screen({}, 3);
+  check_screen({1.f, 0.f, 1.f, 1.f, 0.f, 0.f}, 1);
   std::mt19937 rng(42);
   for (int m : {1, 2, 3, 7, 8, 9, 16, 17, 24, 25, 32, 33, 257, 258}) {
     std::vector<float> raw(133 * 2 * m);
@@ -165,12 +159,10 @@ static void screening() {
       }
     }
     check_screen(raw, m);
-    if (m <= 2) {
-      // Mix empty and observed MAPQ profiles across full and partial blocks.
-      for (int i = 0; i < 133; ++i)
-        if (i % 3) std::fill_n(raw.begin() + (2 * i + 1) * m, m, 0.f);
-      check_screen(raw, m);
-    }
+    // Mix empty and observed MAPQ profiles across full and partial blocks.
+    for (int i = 0; i < 133; ++i)
+      if (i % 3) std::fill_n(raw.begin() + (2 * i + 1) * m, m, 0.f);
+    check_screen(raw, m);
     std::fill(raw.begin(), raw.end(), 0.f);
     check_screen(raw, m);
   }
@@ -196,8 +188,7 @@ static void screening() {
 
 int main() {
   screening();
-  empty_profiles();
-  missing_mapq();
+  profile_eligibility();
   dual_weighted_jaccard();
   dual_ranks();
   raw_rank_precision();

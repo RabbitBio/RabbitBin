@@ -52,10 +52,11 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    This encoding distinguishes all canonical words exactly. The empirical
    background correction still accounts for unrelated contigs that share
    genuine winners.
-2. **Absolute depth screening.** At every sample count $m$, compute the
-   absolute similarity of large contigs $i$ and $j$ in each raw depth channel
-   $Z\in\{A,U\}$. Here $A$ denotes all-read depth, $U$ denotes MAPQ-filtered
-   depth and $\bar Z_t$ is the mean over large contigs in sample $t$.
+2. **Absolute depth screening.** Each large contig must have positive total
+   depth across samples in both the all-read ($A$) and MAPQ-filtered ($U$)
+   channels to enter the PMH neighbour search. Other contigs retain their
+   graph IDs. Compute the absolute similarity in each channel $Z\in\{A,U\}$
+   using the sample mean $\bar Z_t$ over all large contigs.
 
    $$Q_Z(i,j)=\max\left(0,1-\frac1m\sum_{t=1}^m
    \frac{|\sqrt{Z_{it}}-\sqrt{Z_{jt}}|}{\sqrt{\bar Z_t}}\right).$$
@@ -66,10 +67,6 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    Average the two absolute similarities **after** clipping each one.
 
    $$Q_{ij}=\frac{Q_A(i,j)+Q_U(i,j)}{2}.$$
-
-   With one or two samples, if both MAPQ profiles are zero across all
-   samples, use $Q_{ij}=Q_A(i,j)$ before selecting PMH neighbours.
-   A single positive MAPQ depth on either contig keeps both channels.
 
    A pair must satisfy $Q_{ij}\ge\tau$ to enter the PMH neighbour search,
    where $\tau=0.7153318629591614$ is the Fisher cutoff.
@@ -90,9 +87,8 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    refinement rankings round that similarity directly to single precision.
 
    Rank eligible neighbours by $p$. Keep pairs with $p>0$ and reciprocal top-N
-   membership (`--max-edges`, default 200). Even a constant profile can occupy
-   a slot at this step. Pairs rejected at the next step leave the list shorter,
-   so moving relative depth screening before ranking can change the graph.
+   membership (`--max-edges`, default 200). A positive constant profile can
+   occupy a slot. Rejection by relative similarity leaves that slot unfilled.
 4. **Edge weighting.** Compute the mean relative similarity $R_{ij}$ for
    mutual neighbours. For **three or more samples**,
    rank the raw depths across samples separately for each contig and
@@ -111,9 +107,6 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
         {\sum_{t=1}^{m}\max(Z_{it},Z_{jt})},
    \qquad R_{ij}=\frac{R_A(i,j)+R_U(i,j)}{2}.$$
 
-   When both MAPQ profiles are zero, use $R_{ij}=R_A(i,j)$ as in the
-   absolute screen. A zero union within a channel gives $R_Z=1$.
-   Discard the pair if both contigs have zero depth in both channels.
    At every sample count, require both similarities to reach the cutoff.
 
    $$C=\min(Q_{ij},R_{ij}),\qquad C\ge\tau.$$

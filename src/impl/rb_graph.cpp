@@ -9,15 +9,16 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
                                                         const float *prepared) {
   rb_coverage::GraphCoverage coverage(&depth_matrix(0, 0), prepared, nobs, g_coverage_samples);
   const rb_coverage::AbsoluteScreen screen(coverage, nobs, g_coverage_samples);
+  const size_t rows = screen.size();
   const bool use_ranks = rb_coverage::uses_ranks(g_coverage_samples);
   using rb_winners::WinnerBlock;
   const size_t blocks = rb_winners::blocks_per_row(g_pmh_m);
   // Keep sketch loads contiguous in screen order. With one or two
   // samples the weighting pass still needs sketches in original ID order.
   if (use_ranks) {
-    std::vector<WinnerBlock> ordered(g_win8.size());
+    std::vector<WinnerBlock> ordered(rows * blocks);
 #pragma omp parallel for schedule(static)
-    for (size_t i = 0; i < nobs; ++i)
+    for (size_t i = 0; i < rows; ++i)
       std::copy_n(g_win8.data() + screen.id(i) * blocks, blocks, ordered.data() + i * blocks);
     ordered.swap(g_win8);
   }
@@ -104,8 +105,8 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
       return Edge32{thresh_key.load(std::memory_order_relaxed)}.sv();
     }
   };
-  std::vector<RowSync> rowsync(nobs);
-  for (size_t r = 0; r < nobs; ++r) {
+  std::vector<RowSync> rowsync(rows);
+  for (size_t r = 0; r < rows; ++r) {
     rowsync[r].thresh_key.store(Edge32::pack(0.f, 0), std::memory_order_relaxed);
     rowsync[r].spin.store(0, std::memory_order_relaxed);
   }
@@ -171,14 +172,14 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
     // the height below: b blocks per axis give b*(b+1)/2 tasks.
     if (!getenv("RABBIT_TILE") && !getenv("RABBIT_JTILE")) {
       const size_t blocks_per_axis = size_t(std::ceil(std::sqrt(2.0 * want_tiles)));
-      const size_t side = (nobs + blocks_per_axis - 1) / blocks_per_axis;
+      const size_t side = (rows + blocks_per_axis - 1) / blocks_per_axis;
       J_TILE = std::min(J_TILE, std::max<size_t>(10, side));
     }
-    const size_t nj_tiles = (nobs + J_TILE - 1) / J_TILE;
+    const size_t nj_tiles = (rows + J_TILE - 1) / J_TILE;
     if (nj_tiles > 0) {
       size_t min_i_tiles = (want_tiles + nj_tiles - 1) / nj_tiles;
       if (min_i_tiles < 1) min_i_tiles = 1;
-      size_t cap = (nobs + min_i_tiles - 1) / min_i_tiles;
+      size_t cap = (rows + min_i_tiles - 1) / min_i_tiles;
       if (cap < J_TILE) cap = J_TILE;
       if (I_TILE > cap) I_TILE = cap;
     }
@@ -187,23 +188,19 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
   // Keep upper-triangle tiles that overlap the sorted depth band.
   std::vector<std::pair<uint32_t, uint32_t>> tilepairs;
   {
-    const size_t ni_tiles = (nobs + I_TILE - 1) / I_TILE;
-    const size_t nj_tiles = (nobs + J_TILE - 1) / J_TILE;
+    const size_t ni_tiles = (rows + I_TILE - 1) / I_TILE;
+    const size_t nj_tiles = (rows + J_TILE - 1) / J_TILE;
     tilepairs.reserve(ni_tiles * nj_tiles);
     // Traverse diagonals so concurrent tiles do not all contend for the same rows.
     for (size_t offset = 0; offset < nj_tiles; ++offset) {
-      for (size_t ii = 0; ii < nobs; ii += I_TILE) {
+      for (size_t ii = 0; ii < rows; ii += I_TILE) {
         const size_t jj = ((ii + 1) / J_TILE + offset) * J_TILE;
-        if (jj >= nobs) break;
-        if (!screen.overlaps(std::min(ii + I_TILE, nobs), jj)) continue;
+        if (jj >= rows) break;
+        if (!screen.overlaps(std::min(ii + I_TILE, rows), jj)) continue;
         tilepairs.emplace_back(uint32_t(ii), uint32_t(jj));
       }
     }
   }
-
-  verbose_message(
-      "Fused graph (triangle): nobs=%zu I_TILE=%zu J_TILE=%zu tilepairs=%zu\n",
-      nobs, I_TILE, J_TILE, tilepairs.size());
 
   // Keep the same correction and float tie handling for scores and bounds.
   std::vector<StoredDistance> pmh_count_scores(size_t(g_pmh_m) + 1);
@@ -280,10 +277,8 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
 
     const size_t ii = tilepairs[p].first;
     const size_t jj = tilepairs[p].second;
-    const size_t i_stop = std::min(ii + I_TILE, nobs);
-    const size_t j_stop = std::min(jj + J_TILE, nobs);
-    // Only absolute depth limits the PMH ranking pool. Even constant
-    // profiles can occupy a slot before relative depth is tested.
+    const size_t i_stop = std::min(ii + I_TILE, rows);
+    const size_t j_stop = std::min(jj + J_TILE, rows);
     screen.visit(ii, std::min(i_stop, j_stop), jj, j_stop, process_pair);
   };
   pool.submit(rb_tasks::InputPool::graph, tilepairs.size(), pass).get();
@@ -291,22 +286,18 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
   // One and two samples still need the full-precision PMH score for edge weights.
   if (use_ranks) std::vector<WinnerBlock>().swap(g_win8);
 
-  // Emit positive-similarity top-k candidates; no absolute PMH cutoff.
-  verbose_message("Selecting mutual PMH neighbours. "
-                  "nobs=%zu maxEdges=%zu\n", nobs, maxEdges);
-
   // Every pair was offered symmetrically with the same float score.
   // A full row's final weakest key defines its entire top-k set among
   // those offers, including ties. An unfilled row keeps every positive
   // offer. Gather thresholds by original ID to test the reverse key
   // without touching the other heap or changing the output order.
   std::vector<uint64_t> weakest(nobs);
-  for (size_t row = 0; row < nobs; ++row)
+  for (size_t row = 0; row < rows; ++row)
     weakest[screen.id(row)] = rowsync[row].thresh_key.load(std::memory_order_relaxed);
 
   std::vector<size_t> offsets(nobs + 1);
 #pragma omp parallel for num_threads(numThreads) schedule(dynamic, 64)
-  for (size_t pos = 0; pos < nobs; ++pos) {
+  for (size_t pos = 0; pos < rows; ++pos) {
     const auto i = screen.id(pos);
     auto &row = rowsync[pos].heap.v;
     row.erase(std::remove_if(row.begin(), row.end(), [&](const Edge32 &edge) {
@@ -325,7 +316,7 @@ static rb_coverage::GraphCoverage build_candidate_graph(Graph &g, rb_tasks::Inpu
   g.to.resize(offsets.back());
   g.sComp.resize(offsets.back());
 #pragma omp parallel for num_threads(numThreads) schedule(static)
-  for (size_t pos = 0; pos < nobs; ++pos) {
+  for (size_t pos = 0; pos < rows; ++pos) {
     const auto i = screen.id(pos);
     size_t out = offsets[i];
     for (const auto &edge : rowsync[pos].heap.v) {

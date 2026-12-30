@@ -27,7 +27,7 @@ void Bin::join(const Bin &other) {
 
 namespace {
 using Layout = rb_coverage::DepthLayout;
-using rb_coverage::observed;
+using rb_coverage::depth_informative;
 constexpr float max_distance = 1.f;
 
 // Both searches maximize the same score. Only the composition-assisted
@@ -62,13 +62,6 @@ struct Ranking {
 
 bool compatible(float distance, const MarkerSet &a, const MarkerSet &b) {
   return distance <= max_distance && markers_disjoint(a, b);
-}
-
-// Require observed signal in both channels for every sample count.
-bool depth_informative(const float *x, int d) {
-  const int samples = d / Layout::blocks;
-  return observed(x + Layout::all_root * samples, samples) &&
-         observed(x + Layout::mapq_root * samples, samples);
 }
 
 // Fixed per-coordinate weights are shared by every post-Fisher comparison.

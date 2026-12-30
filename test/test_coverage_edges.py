@@ -58,12 +58,6 @@ def near(actual, expected, label):
         raise AssertionError(f"{label}: got {actual}, expected {expected}")
 
 
-def channel_mean(x, y, samples, regular, mapq):
-    if samples <= 2 and not any(x[samples:]) and not any(y[samples:]):
-        return regular
-    return (regular + mapq) / 2
-
-
 def absolute_score(profiles, samples):
     dimensions = len(next(iter(profiles.values())))
     means = [sum(p[s] for p in profiles.values()) / len(profiles) or 1.0
@@ -75,7 +69,9 @@ def absolute_score(profiles, samples):
         return max(0.0, 1.0 - diff / samples)
 
     def score(x, y):
-        return channel_mean(x, y, samples, magnitude(x, y, 0), magnitude(x, y, samples))
+        if any(not any(p[:samples]) or not any(p[samples:]) for p in (x, y)):
+            return 0.0
+        return (magnitude(x, y, 0) + magnitude(x, y, samples)) / 2
 
     return score
 
@@ -91,15 +87,15 @@ def check_edges(rows, samples, profiles):
 
     def weighted_jaccard(a, b):
         union = sum(map(max, a, b))
-        return sum(map(min, a, b)) / union if union else 1.0
+        return sum(map(min, a, b)) / union
 
     relative_score = spearman if samples >= 3 else weighted_jaccard
     for key, row in rows.items():
         a, b = (profiles[row[n]] for n in ("name_i", "name_j"))
         absolute = score(a, b)
-        relative = channel_mean(a, b, samples, relative_score(a[:samples], b[:samples]),
-                                relative_score(a[samples:], b[samples:]))
-        raw = min(absolute, relative) if any(a) or any(b) else 0.0
+        relative = (relative_score(a[:samples], b[:samples]) +
+                    relative_score(a[samples:], b[samples:])) / 2
+        raw = min(absolute, relative)
         weight = raw if raw >= DEFAULT_EDGE_CUTOFF else 0.0
         if samples <= 2 and weight:
             weight = DEFAULT_EDGE_CUTOFF + float(row["sComp"]) * (weight - DEFAULT_EDGE_CUTOFF)
@@ -176,11 +172,6 @@ def main():
             weak = rows["seven_reads", "six_reads"]
             near(float(weak["raw"]), (6 / 7 + 2 / 3) / 2, "joint depth support")
             assert float(weak["weight"]) >= DEFAULT_EDGE_CUTOFF
-            missing = rows[low_mapq]
-            all_read = 10 / 11 if samples == 1 else 22 / 24
-            near(float(missing["relative"]), all_read, "jointly absent MAPQ")
-            assert float(missing["weight"]) > 0
-            assert float(rows["zero", "zero_again"]["weight"]) == 0
             if samples == 2:
                 uneven = rows["uneven_left", "uneven_right"]
                 near(float(uneven["relative"]), (95 / 110 + 32 / 38) / 2,
@@ -212,6 +203,20 @@ def main():
             assert (work / "exact_bin_001.fa").read_text().count(">") == 2
         else:
             assert rows == []
+
+    # Screening may leave zero or one searchable contig. Both graph IDs
+    # must still be available as independent, output-sized singletons.
+    for n, missing in enumerate([("left", "right"), ("left",)]):
+        prefix = work / f"isolated{n}"
+        single = prefix.with_suffix(".bam")
+        write_bam(single, sequence, 0, {"left": (2,), "right": (2,)}, low_mapq=missing)
+        subprocess.run([str(binary), "bin", "-a", str(fasta), "--bam", str(single),
+                        "-t", "2", "--min-bin-size", "100000", "-o", str(prefix)],
+                       env=env, check=True, timeout=60)
+        with prefix.with_suffix(".members.tsv").open() as stream:
+            bins = list(csv.DictReader(stream, delimiter="\t"))
+        assert sorted(row["SequenceName"] for row in bins) == ["left", "right"]
+        assert len({row["BinNum"] for row in bins}) == 2
 
     # The confidence report needs the original graph after refinement.
     subprocess.run([str(binary), "bin", "-a", str(fasta), "--bam", str(bam),

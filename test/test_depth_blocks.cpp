@@ -5,6 +5,7 @@
 
 using namespace std;
 using namespace rb_marker;
+using rb_coverage::observed;
 
 namespace {
 int checks = 0;
