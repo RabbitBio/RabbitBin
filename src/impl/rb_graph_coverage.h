@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rb_coverage.h"
+#include <cstdint>
 #include <utility>
 
 namespace rb_coverage {
@@ -12,29 +13,42 @@ class GraphCoverage {
   int samples;
   std::vector<double> factors;
   std::vector<float> ranks;
+  enum class Signal : uint8_t { none, regular_only, with_mapq };
+  std::vector<Signal> signal;
 
   const float *roots(size_t i, int block) const {
     return features + (i * DepthLayout::blocks + block) * samples;
+  }
+
+  bool regular_only(size_t i, size_t j) const {
+    return missing_mapq(i) && missing_mapq(j);
   }
 
   double relative(size_t i, size_t j) const {
     const size_t x = i * 2 * samples, y = j * 2 * samples;
     if (uses_ranks(samples))
       return mean_rank_similarity(ranks.data() + x, ranks.data() + y, samples);
-    return .5 * (weighted_jaccard(raw + x, raw + y, samples) +
-                 weighted_jaccard(raw + x + samples, raw + y + samples, samples));
+    const double regular = weighted_jaccard(raw + x, raw + y, samples);
+    if (regular_only(i, j)) return regular;
+    return .5 * (regular + weighted_jaccard(raw + x + samples, raw + y + samples, samples));
   }
 
 public:
   GraphCoverage(const float *depth, const float *prepared, size_t n, int m)
       : raw(depth), features(prepared), samples(m), factors(2 * m) {
     if (!n) return;
+    if (!uses_ranks(m)) signal.resize(n);
     double prior = 0.;
     for (size_t i = 0; i < n; ++i) {
       const float *row = raw + i * 2 * m;
       for (size_t j = 0; j < factors.size(); ++j) factors[j] += row[j];
-      if (uses_ranks(m))
+      if (uses_ranks(m)) {
         for (int j = m; j < 2 * m; ++j) prior += row[j];
+      } else if (observed(row + m, m)) {
+        signal[i] = Signal::with_mapq;
+      } else {
+        signal[i] = observed(row, m) ? Signal::regular_only : Signal::none;
+      }
     }
     for (double &factor : factors) {
       const double mean = factor / n;
@@ -72,10 +86,16 @@ public:
             roots(i, DepthLayout::mapq_root)[j] * factors[samples + j]};
   }
 
+  // With one or two samples, two empty MAPQ profiles provide no evidence
+  // of agreement in either the absolute screen or weighted Jaccard.
+  bool missing_mapq(size_t i) const {
+    return !uses_ranks(samples) && signal[i] != Signal::with_mapq;
+  }
+
   double absolute(size_t i, size_t j) const {
-    return mean_absolute_similarity(roots(i, DepthLayout::all_root), roots(j, DepthLayout::all_root),
-                                    roots(i, DepthLayout::mapq_root), roots(j, DepthLayout::mapq_root),
-                                    factors.data(), samples);
+    return absolute_similarity(roots(i, DepthLayout::all_root), roots(j, DepthLayout::all_root),
+                               roots(i, DepthLayout::mapq_root), roots(j, DepthLayout::mapq_root),
+                               factors.data(), samples, regular_only(i, j));
   }
 
   Similarity compare(size_t i, size_t j) const {
@@ -83,9 +103,7 @@ public:
   }
 
   double edge_weight(size_t i, size_t j) const {
-    const int d = 2 * samples;
-    // Empty profiles agree in both Jaccard terms but cannot support an edge.
-    if (!uses_ranks(samples) && !observed(raw + i * d, d) && !observed(raw + j * d, d)) return 0.;
+    if (!uses_ranks(samples) && signal[i] == Signal::none && signal[j] == Signal::none) return 0.;
     const auto sim = compare(i, j);
     return std::min(sim.absolute, sim.relative);
   }

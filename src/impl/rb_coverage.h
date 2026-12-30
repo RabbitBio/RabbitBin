@@ -59,15 +59,16 @@ inline void project_ranks(const float *row, float *out, int samples) {
 
 // Square roots retain the input precision. Normalize differences by the
 // corresponding sample mean, then clip each channel before averaging.
-inline double mean_absolute_similarity(const float *ax, const float *ay,
-                                       const float *ux, const float *uy,
-                                       const double *factors, int samples) {
+inline double absolute_similarity(const float *ax, const float *ay,
+                                  const float *ux, const float *uy,
+                                  const double *factors, int samples, bool regular_only) {
   double a = 0., u = 0.;
   for (int j = 0; j < samples; ++j) {
     a += std::abs(double(ax[j]) - ay[j]) * factors[j];
-    u += std::abs(double(ux[j]) - uy[j]) * factors[j + samples];
+    if (!regular_only) u += std::abs(double(ux[j]) - uy[j]) * factors[j + samples];
   }
-  return .5 * (std::max(0., 1. - a / samples) + std::max(0., 1. - u / samples));
+  const double regular = std::max(0., 1. - a / samples);
+  return regular_only ? regular : .5 * (regular + std::max(0., 1. - u / samples));
 }
 
 // Sum raw depths within one channel. Joint absence gives full agreement.

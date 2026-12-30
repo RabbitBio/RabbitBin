@@ -12,9 +12,9 @@
 
 namespace rb_coverage {
 
-// For a cutoff above 1/2, either channel clipping to zero rules out an
-// edge. Otherwise the two absolute similarities reduce to one L1 radius
-// on the normalised roots. Only the order of the search is changed.
+// At a cutoff above 1/2, a clipped channel rules out a two-channel
+// match. The mean similarity test reduces to an L1 radius on the
+// normalised roots. An all-read-only match uses half that radius.
 class AbsoluteScreen {
   static_assert(cutoff > .5);
   static constexpr double scale = 32.;
@@ -34,18 +34,25 @@ class AbsoluteScreen {
   std::vector<float> roots;
   double radius, tolerance = 0.;
   std::vector<Bounds> errors;
+  std::vector<uint32_t> missing_mapq_masks;
   uint16_t low = 0, high = 0;
 
-  // Refine an uncertain byte comparison on both channels in scan
-  // order. Never let a rounded float sum decide a borderline pair.
-  bool confirm(size_t i, size_t j) const {
+  // Refine byte comparisons in scan order. Use the exact score near the cutoff.
+  bool confirm(size_t i, size_t j, bool regular_only) const {
     const float *x = roots.data() + i * dimensions;
     const float *y = roots.data() + j * dimensions;
     float distance = 0.f;
+    double limit = radius;
+    if (dimensions <= 4) {
+      if (regular_only) limit *= .5;
+      distance = std::abs(x[0] - y[0]) + std::abs(x[1] - y[1]);
+      if (dimensions == 4) distance += std::abs(x[2] - y[2]) + std::abs(x[3] - y[3]);
+    } else {
 #pragma omp simd reduction(+:distance)
-    for (size_t k = 0; k < dimensions; ++k) distance += std::abs(x[k] - y[k]);
-    if (distance < radius - tolerance) return true;
-    if (distance > radius + tolerance) return false;
+      for (size_t k = 0; k < dimensions; ++k) distance += std::abs(x[k] - y[k]);
+    }
+    if (distance < limit - tolerance) return true;
+    if (distance > limit + tolerance) return false;
     return coverage.absolute(order[i], order[j]) >= cutoff;
   }
 
@@ -168,10 +175,12 @@ public:
     low = uint16_t(std::ceil((radius - guard) * scale));
     high = uint16_t((radius + guard) * scale);
     errors.resize((n + width - 1) / width);
+    if (!uses_ranks(m)) missing_mapq_masks.resize(errors.size());
     packed.resize(errors.size() * words);
 #pragma omp parallel for schedule(static)
     for (size_t b = 0; b < errors.size(); ++b) {
       for (size_t i = b * width; i < std::min(n, (b + 1) * width); ++i) {
+        if (g.missing_mapq(order[i])) missing_mapq_masks[b] |= 1u << (i % width);
         // Summing channels and clipping to a byte range are contractions
         // in L1. For an upper bound, lift the code back to two equal halves.
         double lower = 0., upper = 0.;
@@ -224,12 +233,17 @@ public:
                      uint16_t(low - std::min(low, e.upper[i % width]))};
       run(packed.data() + i / width * words, lane(i), packed.data() + b * words, errors.data() + b,
           blocks, words, t, result.data());
+      // Two empty MAPQ profiles give zero MAPQ difference. Recheck those
+      // lanes at the smaller radius even if the packed scan accepted them.
+      const bool missing = coverage.missing_mapq(order[i]);
       for (size_t k = 0; k < blocks; ++k) {
+        const uint32_t regular_only = missing ? missing_mapq_masks[b + k] : 0;
+        const uint32_t check = result[k].check | regular_only;
         for (auto bits = result[k].pass; bits; bits &= bits - 1) {
           const unsigned bit = __builtin_ctz(bits);
           const size_t j = (b + k) * width + bit;
           if (j < start || j >= last) continue;
-          if ((result[k].check & (1u << bit)) && !confirm(i, j))
+          if ((check & (1u << bit)) && !confirm(i, j, regular_only & (1u << bit)))
             continue;
           emit(i, j);
         }

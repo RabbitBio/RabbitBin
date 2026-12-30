@@ -88,6 +88,30 @@ static void empty_profiles() {
   }
 }
 
+static void missing_mapq() {
+  for (int m : {1, 2, 3}) {
+    // The all-read similarity alone fails, but its mean with 1 would pass.
+    std::vector<float> raw(4 * m);
+    std::fill_n(raw.begin(), m, 4.f);
+    std::fill_n(raw.begin() + 2 * m, m, 9.f);
+    const auto prepared = prepared_roots(raw, m);
+    const rb_coverage::GraphCoverage graph(raw.data(), prepared.data(), 2, m);
+    const auto sim = graph.compare(0, 1);
+    const double regular = 1. - 1. / std::sqrt(6.5);
+    const double expected = m <= 2 ? regular : .5 * (regular + 1.);
+    if (std::abs(sim.absolute - expected) > 1e-12 ||
+        sim.relative != (m <= 2 ? 4. / 9. : 0.))
+      throw std::runtime_error("jointly missing MAPQ must not reward small-sample pairs");
+  }
+
+  // Even a single MAPQ observation on just one endpoint keeps both channels.
+  const std::vector<float> raw{10, 12, 0, 0, 10, 12, 0, 1};
+  const auto prepared = prepared_roots(raw, 2);
+  const rb_coverage::GraphCoverage graph(raw.data(), prepared.data(), 2, 2);
+  if (graph.compare(0, 1).relative != .5 || graph.compare(1, 0).relative != .5)
+    throw std::runtime_error("partially observed MAPQ must contribute");
+}
+
 // Every unordered pair has to appear exactly once if it passes the
 // original double-precision test, including on partial or overlapping tiles.
 static void check_screen(const std::vector<float> &raw, int m) {
@@ -130,6 +154,12 @@ static void screening() {
       }
     }
     check_screen(raw, m);
+    if (m <= 2) {
+      // Mix empty and observed MAPQ profiles across full and partial blocks.
+      for (int i = 0; i < 133; ++i)
+        if (i % 3) std::fill_n(raw.begin() + (2 * i + 1) * m, m, 0.f);
+      check_screen(raw, m);
+    }
     std::fill(raw.begin(), raw.end(), 0.f);
     check_screen(raw, m);
   }
@@ -146,14 +176,17 @@ static void screening() {
   // a few float ULPs. A large projection error must not decide either case.
   const double d = 1. - rb_coverage::cutoff;
   const float h = float(d * std::sqrt(1. - d * d / 4));
-  for (float e : {h - 1e-6f, h + 1e-6f})
+  for (float e : {h - 1e-6f, h + 1e-6f}) {
     check_screen({1.f + e, 1.f + e, 1.f - e, 1.f - e}, 1);
+    check_screen({1.f + e, 0.f, 1.f - e, 0.f}, 1);
+  }
   check_screen({2.f, 0.f, 0.f, 2.f}, 1);
 }
 
 int main() {
   screening();
   empty_profiles();
+  missing_mapq();
   dual_weighted_jaccard();
   dual_ranks();
   dual_magnitudes();

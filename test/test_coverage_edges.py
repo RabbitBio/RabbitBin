@@ -58,6 +58,12 @@ def near(actual, expected, label):
         raise AssertionError(f"{label}: got {actual}, expected {expected}")
 
 
+def channel_mean(x, y, samples, regular, mapq):
+    if samples <= 2 and not any(x[samples:]) and not any(y[samples:]):
+        return regular
+    return (regular + mapq) / 2
+
+
 def absolute_score(profiles, samples):
     dimensions = len(next(iter(profiles.values())))
     means = [sum(p[s] for p in profiles.values()) / len(profiles) or 1.0
@@ -69,7 +75,7 @@ def absolute_score(profiles, samples):
         return max(0.0, 1.0 - diff / samples)
 
     def score(x, y):
-        return (magnitude(x, y, 0) + magnitude(x, y, samples)) / 2
+        return channel_mean(x, y, samples, magnitude(x, y, 0), magnitude(x, y, samples))
 
     return score
 
@@ -92,8 +98,8 @@ def check_edges(rows, samples, profiles):
     for key, row in rows.items():
         a, b = (profiles[row[n]] for n in ("name_i", "name_j"))
         absolute = score(a, b)
-        relative = (relative_score(a[:samples], b[:samples]) +
-                    relative_score(a[samples:], b[samples:])) / 2
+        relative = channel_mean(a, b, samples, relative_score(a[:samples], b[:samples]),
+                                relative_score(a[samples:], b[samples:]))
         raw = min(absolute, relative) if any(a) or any(b) else 0.0
         weight = raw if raw >= DEFAULT_EDGE_CUTOFF else 0.0
         if samples <= 2 and weight:
@@ -173,7 +179,7 @@ def main():
             assert float(weak["weight"]) >= DEFAULT_EDGE_CUTOFF
             missing = rows[low_mapq]
             all_read = 10 / 11 if samples == 1 else 22 / 24
-            near(float(missing["relative"]), (all_read + 1) / 2, "jointly absent MAPQ")
+            near(float(missing["relative"]), all_read, "jointly absent MAPQ")
             assert float(missing["weight"]) > 0
             assert float(rows["zero", "zero_again"]["weight"]) == 0
             if samples == 2:

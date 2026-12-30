@@ -63,10 +63,13 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
    A column with $\bar Z_t\le 10^{-12}$ contributes zero to the sum.
    The denominator remains $m$.
 
-   At every sample count, average the two absolute similarities **after**
-   clipping each one. Both use raw depths, including the MAPQ channel.
+   Average the two absolute similarities **after** clipping each one.
 
    $$Q_{ij}=\frac{Q_A(i,j)+Q_U(i,j)}{2}.$$
+
+   With one or two samples, if both MAPQ profiles are zero across all
+   samples, use $Q_{ij}=Q_A(i,j)$ before selecting PMH neighbours.
+   A single positive MAPQ depth on either contig keeps both channels.
 
    A pair must satisfy $Q_{ij}\ge\tau$ to enter the PMH neighbour search,
    where $\tau=0.7153318629591614$ is the Fisher cutoff.
@@ -99,9 +102,10 @@ Both bounds are user-settable: `--min-contig` accepts any value ≥ 1500 and
         {\sum_{t=1}^{m}\max(Z_{it},Z_{jt})},
    \qquad R_{ij}=\frac{R_A(i,j)+R_U(i,j)}{2}.$$
 
-   If both profiles are zero throughout a channel, set $R_Z=1$.
+   When both MAPQ profiles are zero, use $R_{ij}=R_A(i,j)$ as in the
+   absolute screen. A zero union within a channel gives $R_Z=1$.
    Discard the pair if both contigs have zero depth in both channels.
-   At every sample count, require both means to reach the cutoff.
+   At every sample count, require both similarities to reach the cutoff.
 
    $$C=\min(Q_{ij},R_{ij}),\qquad C\ge\tau.$$
 
